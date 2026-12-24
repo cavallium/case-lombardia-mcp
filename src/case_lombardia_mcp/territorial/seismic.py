@@ -18,7 +18,12 @@ from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS, LOMBARDIA_PROVINCE_CODES
 from case_lombardia_mcp.models import SeismicHazard
-from case_lombardia_mcp.shared_utils import normalize_istat_code, strip_accents
+from case_lombardia_mcp.shared_utils import (
+    clean_arcgis_value,
+    normalize_istat_code,
+    pick_arcgis_attr,
+    strip_accents,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -358,27 +363,51 @@ class SeismicService:
                 layer_id = item.get("layerId")
                 attrs = item.get("attributes") or {}
                 if layer_id == 64:
-                    z = attrs.get("zona_sism") or attrs.get("ZONA_SISM") or attrs.get("ZONA")
-                    norm_z = _normalize_seismic_zone(z)
+                    z = pick_arcgis_attr(
+                        attrs,
+                        "zona sismica",
+                        "zona sism",
+                        "zona",
+                    )
+                    norm_z = _normalize_seismic_zone(z) or _normalize_seismic_zone(
+                        clean_arcgis_value(item.get("value"))
+                    )
                     if norm_z:
                         out["zona_sism"] = norm_z
-                    c = attrs.get("COMUNE") or attrs.get("NOME_COM") or attrs.get("DEN_COM")
+                    c = pick_arcgis_attr(
+                        attrs,
+                        "comune",
+                        "nome com",
+                        "nome comune",
+                        "den com",
+                        "denominazione comune",
+                    )
                     if c:
                         out["comune"] = str(c).strip()
-                    ist = attrs.get("COD_ISTAT") or attrs.get("PRO_COM") or attrs.get("ISTAT")
+                    ist = pick_arcgis_attr(
+                        attrs,
+                        "cod istat",
+                        "codice istat",
+                        "pro com",
+                        "istat",
+                    )
                     norm_ist = normalize_istat_code(ist)
                     if norm_ist:
                         out["cod_istat"] = norm_ist
                 elif layer_id == 65:
-                    eff = (
-                        attrs.get("EFFETTI_SCENARIO")
-                        or attrs.get("SCENARIO")
-                        or attrs.get("DESCRIZIONE")
+                    eff = pick_arcgis_attr(
+                        attrs,
+                        "effetti scenario",
+                        "scenario",
+                        "descrizione",
                     )
                     if eff:
                         eff_s = str(eff).strip()
                         if eff_s and eff_s not in amps:
                             amps.append(eff_s)
+                    val_code = clean_arcgis_value(item.get("value"))
+                    if val_code and val_code not in amps:
+                        amps.append(val_code)
             out["local_amplification"] = amps
         else:
             out["degraded"].append("rl_attestato_seismic_unavailable")

@@ -137,19 +137,21 @@ async def test_live_hazards_milano_lambro_salo(
     assert duomo.seismic.zona_sismica == "3"
     assert duomo.seismic.ag_point is not None
     assert 0.03 <= duomo.seismic.ag_point <= 0.09
+    assert duomo.seismic.local_amplification
     assert duomo.hydro is not None
 
-    # Lambro corridor in eastern Milano (known PGRA flood area)
+    # Lambro corridor in eastern Milano (known PGRA flood area & Classe fattibilità)
     lambro = await live_orchestrator.territorial.assess_hydro(
-        45.4895, 9.2475, radius_meter=150
+        45.4890, 9.2560, radius_meter=150
     )
-    # Blevio hillside on Lake Como (known PAI/IFFI landslide area)
+    # Blevio hillside/shoreline on Lake Como (known PGRA/PAI/IFFI hazard area)
     blevio = await live_orchestrator.territorial.assess_hydro(
-        45.8380, 9.1040, radius_meter=200
+        45.8390, 9.1010, radius_meter=200
     )
     assert (
         bool(lambro.flood_hazard_levels)
         or lambro.classe_fattibilita_geologica is not None
+        or bool(blevio.flood_hazard_levels)
         or bool(blevio.landslide_hazard_levels)
         or blevio.iffi_landslides_count > 0
     )

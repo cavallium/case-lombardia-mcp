@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from case_lombardia_mcp.models import HazardRiskTier
@@ -297,3 +297,43 @@ def combine_risk_tiers(*tiers: str) -> HazardRiskTier:
             best = t_norm  # type: ignore[assignment]
             best_rank = rank
     return best
+
+
+_ARCGIS_NULL_VALUES: frozenset[str] = frozenset({"", "null", "none", "n/a", "<null>"})
+
+
+def clean_arcgis_value(raw: Any) -> str | None:
+    """Normalize an ArcGIS /identify scalar value, filtering empty and literal 'Null' strings."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if s.lower() in _ARCGIS_NULL_VALUES:
+        return None
+    return s
+
+
+def pick_arcgis_attr(attrs: Any, *normalized_keys: str) -> Any:
+    """Pick the first non-empty ArcGIS attribute matching any accent-folded, lowercased key.
+
+    Supports both `/query` DB column names (e.g. `CLASSE_FATTIBILITA`, `EFFETTI_SCENARIO`)
+    and `/identify` Italian field aliases (e.g. `Classe fattibilità`, `Effetti scenario`).
+    """
+    if not isinstance(attrs, Mapping):
+        return None
+    norm_map: dict[str, Any] = {}
+    for k, v in attrs.items():
+        nk = re.sub(r"[^a-z0-9]+", " ", strip_accents(str(k)).lower()).strip()
+        if nk and nk not in norm_map:
+            norm_map[nk] = v
+    for target in normalized_keys:
+        if target in norm_map:
+            val = norm_map[target]
+            if val is None:
+                continue
+            if isinstance(val, str):
+                cleaned = clean_arcgis_value(val)
+                if cleaned is None:
+                    continue
+                return cleaned
+            return val
+    return None

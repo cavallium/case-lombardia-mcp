@@ -2210,4 +2210,124 @@ async def test_r2_1_territorial_cancelled_error_propagates(
         await seismic.assess_seismic(lat=45.4642, lon=9.1900)
 
 
+@pytest.mark.asyncio
+async def test_rl_attestato_live_identify_field_aliases_hydro_and_seismic(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """Verify live RL attestato_territorio_master /identify Italian field aliases & item.value fallback."""
+    # 1. Hydro: exact live /identify payloads for Layer 4 (PGRA Flood) and Layer 10 (Classe fattibilità)
+    hydro = HydroService(http_client, db)
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            side_effect=httpx.ReadTimeout("idrogeo slow")
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 4,
+                            "layerName": "Dir. alluvioni - Aree allagabili sul reticolo principale",
+                            "value": "M",
+                            "attributes": {
+                                "OBJECTID": "41",
+                                "Shape": "Polygon",
+                                "Scenario di rischio": "M",
+                            },
+                        },
+                        {
+                            "layerId": 10,
+                            "layerName": "Classe fattibilità geologica",
+                            "value": "classe 2",
+                            "attributes": {
+                                "OBJECTID": "96449",
+                                "Shape": "Polygon",
+                                "Classe fattibilità": "classe 2",
+                                "Info classe di fattibilità": "fattibilita' con modeste limitazioni",
+                                "Problematica geologica": "non specificata",
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        h_res = await hydro.assess_hydro(45.4890, 9.2560, radius_meter=150)
+        assert h_res.flood_hazard_levels == ["P2"]
+        assert h_res.max_flood_level == "P2"
+        assert h_res.classe_fattibilita_geologica == "classe 2"
+        assert h_res.classe_fattibilita_info == "fattibilita' con modeste limitazioni"
+        assert h_res.risk_tier == "high"
+
+    # 1b. Hydro Layer 7 where item.value is basin ('ADDA') while attributes has 'Scenario di rischio': 'H'/'L'
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            side_effect=httpx.ReadTimeout("idrogeo slow")
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 7,
+                            "layerName": "Dir. alluvioni - Aree allagabili aree costiere lacuali",
+                            "value": "ADDA",
+                            "attributes": {"Scenario di rischio": "H"},
+                        },
+                        {
+                            "layerId": 7,
+                            "layerName": "Dir. alluvioni - Aree allagabili aree costiere lacuali",
+                            "value": "ADDA",
+                            "attributes": {"Scenario di rischio": "L"},
+                        },
+                    ]
+                },
+            )
+        )
+        h_blevio = await hydro.assess_hydro(45.8390, 9.1010, radius_meter=200)
+        assert h_blevio.flood_hazard_levels == ["P1", "P3"]
+        assert h_blevio.max_flood_level == "P3"
+        assert h_blevio.risk_tier == "very_high"
+
+    # 2. Seismic: exact live /identify payloads for Layer 64 (Zona sismica) and Layer 65 (PSL)
+    seismic = SeismicService(http_client, db)
+    with respx.mock:
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"attributes": {"Classify.Pixel Value": "0.0546"}}]},
+            )
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 64,
+                            "layerName": "Zona sismica",
+                            "value": "3",
+                            "attributes": {"OBJECTID": "2", "Zona sismica": "3"},
+                        },
+                        {
+                            "layerId": 65,
+                            "layerName": "Pericolosità sismica locale",
+                            "value": "Z4a",
+                            "attributes": {
+                                "OBJECTID": "31548",
+                                "Effetti scenario": "amplificazioni litologiche e geometriche",
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        s_res = await seismic.assess_seismic(lat=45.4642, lon=9.1900)
+        assert s_res.zona_sismica == "3"
+        assert "amplificazioni litologiche e geometriche" in s_res.local_amplification
+        assert "Z4a" in s_res.local_amplification
+
+
 

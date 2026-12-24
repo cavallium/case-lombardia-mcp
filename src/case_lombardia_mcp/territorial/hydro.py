@@ -12,7 +12,11 @@ from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS
 from case_lombardia_mcp.models import HazardRiskTier, HydroHazard
-from case_lombardia_mcp.shared_utils import normalize_istat_code
+from case_lombardia_mcp.shared_utils import (
+    clean_arcgis_value,
+    normalize_istat_code,
+    pick_arcgis_attr,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -385,17 +389,36 @@ class HydroService:
                 attrs = item.get("attributes") or {}
 
                 if layer_id in (4, 5, 6, 7):
-                    scenar = (
-                        attrs.get("CODSCENAR")
-                        or attrs.get("SCENARIO")
-                        or attrs.get("PERICOLOSITA")
+                    scenar = pick_arcgis_attr(
+                        attrs,
+                        "scenario di rischio",
+                        "codscenar",
+                        "cod scenar",
+                        "scenario",
+                        "pericolosita",
                     )
-                    mapped = _map_flood_code(scenar)
+                    mapped = _map_flood_code(scenar) or _map_flood_code(
+                        clean_arcgis_value(item.get("value"))
+                    )
                     if mapped:
                         flood_levels.add(mapped)
                 elif layer_id == 10:
-                    cf = attrs.get("CLASSE_FATTIBILITA") or attrs.get("CLASSE")
-                    cf_info = attrs.get("INFO_CLASSE_FATTIB") or attrs.get("DESCRIZIONE")
+                    cf = pick_arcgis_attr(
+                        attrs,
+                        "classe fattibilita",
+                        "classe di fattibilita",
+                        "classe fattibilita geologica",
+                        "classe",
+                    )
+                    if cf is None:
+                        cf = clean_arcgis_value(item.get("value"))
+                    cf_info = pick_arcgis_attr(
+                        attrs,
+                        "info classe di fattibilita",
+                        "info classe fattibilita",
+                        "info classe fattib",
+                        "descrizione",
+                    )
                     if cf:
                         cf_str = str(cf).strip()
                         cf_rank = _parse_feasibility_class_rank(cf_str)
@@ -408,12 +431,28 @@ class HydroService:
                     elif cf_info and not classe_fatt_info:
                         classe_fatt_info = str(cf_info).strip()
                 elif isinstance(layer_id, int) and 11 <= layer_id <= 23:
+                    id_frana = pick_arcgis_attr(
+                        attrs,
+                        "id frana",
+                        "cod frana",
+                        "codice frana",
+                        "codice",
+                    ) or clean_arcgis_value(item.get("value"))
+                    tipo_mov = pick_arcgis_attr(
+                        attrs,
+                        "tipo mov",
+                        "tipo movimento",
+                        "tipo di movimento",
+                        "tipologia movimento",
+                        "movimento",
+                        "tipologia",
+                    )
                     entry = {
                         "source": "rl_iffi",
                         "layer_id": layer_id,
                         "layer_name": layer_name,
-                        "id_frana": attrs.get("ID_FRANA") or attrs.get("COD_FRANA"),
-                        "tipo_movimento": attrs.get("TIPO_MOV") or attrs.get("MOVIMENTO"),
+                        "id_frana": id_frana,
+                        "tipo_movimento": tipo_mov,
                     }
                     iffi_landslides.append(entry)
                 elif layer_id == 24:
