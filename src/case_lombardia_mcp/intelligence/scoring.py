@@ -1,0 +1,585 @@
+"""Buyer profile CRUD, deterministic 0-100 composite cluster scoring & Italian shortlist manager."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from datetime import UTC, datetime
+from typing import Any
+
+from case_lombardia_mcp.db import Database
+from case_lombardia_mcp.intelligence.normalizer import normalize_ape_class
+from case_lombardia_mcp.models import (
+    BuyerProfile,
+    ClusterScore,
+    ContractType,
+    EvaluationContext,
+    PropertyCluster,
+    RedFlag,
+    ShortlistItem,
+    ShortlistStatus,
+)
+
+DEFAULT_SOFT_WEIGHTS: dict[str, float] = {
+    "price_vs_omi": 22.0,
+    "quietness": 18.0,
+    "walkability": 16.0,
+    "commute": 14.0,
+    "ape_epbd": 10.0,
+    "hazards": 8.0,
+    "red_flags": 7.0,
+    "building_features": 5.0,
+}
+
+DEFAULT_HARD_RULES_SALE: dict[str, Any] = {
+    "max_price_eur": None,
+    "min_sqm": None,
+    "min_rooms": None,
+    "max_condo_fees_monthly": None,
+    "min_ape_class": None,
+    "forbid_ground_or_basement": False,
+    "require_elevator_above_floor": 2,
+    "forbid_nuda_proprieta": True,
+    "forbid_auction": True,
+    "forbid_non_residential": True,
+    "forbid_occupied": True,
+    "forbid_abuso_agibilita": True,
+    "forbid_diritto_superficie": False,
+    "max_hydro_risk": "high",
+    "max_commute_min": None,
+    "max_dti_pct": None,
+    "forbid_red_flags": [],
+}
+
+DEFAULT_HARD_RULES_RENT: dict[str, Any] = {
+    "max_price_eur": None,
+    "min_sqm": None,
+    "min_rooms": None,
+    "max_condo_fees_monthly": None,
+    "min_ape_class": None,
+    "forbid_ground_or_basement": False,
+    "require_elevator_above_floor": 2,
+    "forbid_nuda_proprieta": True,
+    "forbid_auction": True,
+    "forbid_non_residential": True,
+    "forbid_occupied": False,
+    "forbid_abuso_agibilita": False,
+    "forbid_diritto_superficie": False,
+    "max_hydro_risk": "high",
+    "max_commute_min": None,
+    "max_dti_pct": None,
+    "forbid_red_flags": [],
+}
+
+DEFAULT_ITALIAN_VISIT_CHECKLIST: dict[str, dict[str, Any]] = {
+    "verbali_assemblea_2_anni": {
+        "label": "Verbali assemblea condominiale ultimi 2 anni (lavori straordinari / morosità)",
+        "checked": False,
+        "note": "",
+    },
+    "ape_valido": {
+        "label": "APE valido con codice identificativo CENED Lombardia",
+        "checked": False,
+        "note": "",
+    },
+    "visura_conformita_catastale_urbanistica": {
+        "label": "Visura/planimetria catastale e conformità urbanistica + agibilità",
+        "checked": False,
+        "note": "",
+    },
+    "certificazioni_impianti": {
+        "label": "Certificazioni impianti elettrico e gas/termico (DiCo/DiRi) + libretto CURIT",
+        "checked": False,
+        "note": "",
+    },
+    "spese_condominiali_termovalvole": {
+        "label": "Consuntivo/preventivo spese condominiali, millesimi e termovalvole",
+        "checked": False,
+        "note": "",
+    },
+    "provenienza_ipoteche": {
+        "label": "Atto di provenienza (attenzione a donazioni) e assenza ipoteche/pignoramenti",
+        "checked": False,
+        "note": "",
+    },
+}
+
+_APE_RANK: dict[str, int] = {
+    "G": 1,
+    "F": 2,
+    "E": 3,
+    "D": 4,
+    "C": 5,
+    "B": 6,
+    "A1": 7,
+    "A2": 8,
+    "A3": 9,
+    "A4": 10,
+}
+
+_APE_SCORE: dict[str, float] = {
+    "A4": 100.0,
+    "A3": 96.0,
+    "A2": 92.0,
+    "A1": 88.0,
+    "B": 80.0,
+    "C": 68.0,
+    "D": 52.0,
+    "E": 38.0,
+    "F": 22.0,
+    "G": 10.0,
+}
+
+_HYDRO_RANK: dict[str, int] = {"low": 1, "moderate": 2, "high": 3, "very_high": 4}
+_HYDRO_SCORE: dict[str, float] = {"low": 100.0, "moderate": 70.0, "high": 35.0, "very_high": 5.0}
+
+_FLAG_RULE_MAP: tuple[tuple[str, str], ...] = (
+    ("forbid_nuda_proprieta", "NUDA_PROPRIETA"),
+    ("forbid_auction", "ASTA_GIUDIZIARIA"),
+    ("forbid_non_residential", "NON_RESIDENTIAL_CAT"),
+    ("forbid_occupied", "OCCUPATO_A_REDDITO"),
+    ("forbid_abuso_agibilita", "ABUSO_AGIBILITA"),
+    ("forbid_diritto_superficie", "DIRITTO_SUPERFICIE"),
+)
+
+
+def default_visit_checklist() -> dict[str, dict[str, Any]]:
+    """Return a fresh copy of the standard Italian due-diligence property visit checklist."""
+    return deepcopy(DEFAULT_ITALIAN_VISIT_CHECKLIST)
+
+
+def build_default_profile(
+    *,
+    profile_id: str | None = None,
+    name: str | None = None,
+    contract_type: ContractType = "sale",
+    is_default: bool = True,
+) -> BuyerProfile:
+    """Create a sensible default picky-buyer profile for Lombardia sale or rent searches."""
+    pid = profile_id or f"default-picky-{contract_type}"
+    pname = name or (
+        "Picky Lombardia Buyer (Acquisto)"
+        if contract_type == "sale"
+        else "Picky Lombardia Renter (Affitto)"
+    )
+    hard_rules = deepcopy(
+        DEFAULT_HARD_RULES_SALE if contract_type == "sale" else DEFAULT_HARD_RULES_RENT
+    )
+    return BuyerProfile(
+        profile_id=pid,
+        name=pname,
+        contract_type=contract_type,
+        is_default=is_default,
+        hard_rules=hard_rules,
+        soft_weights=dict(DEFAULT_SOFT_WEIGHTS),
+        commute_pois=[],
+        financial_ctx={"prima_casa": True, "max_dti_pct": 33.0},
+    )
+
+
+def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, val))
+
+
+def _score_price_vs_omi(fair_price_ratio: float) -> float:
+    if fair_price_ratio <= 0.85:
+        return 100.0
+    if fair_price_ratio <= 1.00:
+        return 100.0 - ((fair_price_ratio - 0.85) / 0.15) * 18.0
+    if fair_price_ratio <= 1.15:
+        return 82.0 - ((fair_price_ratio - 1.00) / 0.15) * 22.0
+    if fair_price_ratio <= 1.35:
+        return 60.0 - ((fair_price_ratio - 1.15) / 0.20) * 35.0
+    if fair_price_ratio <= 1.50:
+        return 25.0 - ((fair_price_ratio - 1.35) / 0.15) * 25.0
+    return 0.0
+
+
+def _score_commute_leg(duration_min: float, max_min: float) -> float:
+    target = max(5.0, max_min)
+    if duration_min <= 0.5 * target:
+        return 100.0
+    if duration_min <= target:
+        return 100.0 - ((duration_min - 0.5 * target) / (0.5 * target)) * 35.0
+    if duration_min <= 1.5 * target:
+        return 65.0 - ((duration_min - target) / (0.5 * target)) * 45.0
+    return _clamp(20.0 - (duration_min - 1.5 * target) * 2.0)
+
+
+def _score_seismic_zone(zona_sismica: str | None) -> float | None:
+    if not zona_sismica:
+        return None
+    z = zona_sismica.strip().upper()
+    if z.startswith("4"):
+        return 100.0
+    if z.startswith("3"):
+        return 85.0
+    if z.startswith("2"):
+        return 60.0
+    if z.startswith("1"):
+        return 25.0
+    return None
+
+
+class BuyerIntelligenceService:
+    """Manages BuyerProfiles, on-demand 0-100 deterministic scoring, and Italian shortlists."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------
+    # BuyerProfile CRUD
+    # ------------------------------------------------------------------
+
+    async def save_profile(self, profile: BuyerProfile) -> BuyerProfile:
+        return await self.db.upsert_buyer_profile(profile)
+
+    async def get_profile(self, profile_id: str) -> BuyerProfile | None:
+        return await self.db.get_buyer_profile(profile_id)
+
+    async def get_default_profile(self, contract_type: ContractType = "sale") -> BuyerProfile:
+        existing = await self.db.get_default_buyer_profile(contract_type=contract_type)
+        if existing is not None:
+            return existing
+        return build_default_profile(contract_type=contract_type, is_default=True)
+
+    async def list_profiles(self) -> list[BuyerProfile]:
+        return await self.db.list_buyer_profiles()
+
+    async def delete_profile(self, profile_id: str) -> bool:
+        return await self.db.delete_buyer_profile(profile_id)
+
+    # ------------------------------------------------------------------
+    # Deterministic On-Demand 0-100 Composite Evaluator
+    # ------------------------------------------------------------------
+
+    def evaluate_cluster(
+        self,
+        cluster: PropertyCluster,
+        profile: BuyerProfile,
+        eval_ctx: EvaluationContext | None = None,
+    ) -> ClusterScore:
+        """Evaluate a PropertyCluster against a BuyerProfile and optional EvaluationContext."""
+        ctx = eval_ctx or EvaluationContext()
+        rules = profile.hard_rules or {}
+        failed_rules: list[str] = []
+
+        # Collect red flags from cluster + evaluation context (deduplicated by code)
+        rf_map: dict[str, RedFlag] = {rf.code: rf for rf in cluster.red_flags}
+        if ctx.red_flag_report is not None:
+            for rf in ctx.red_flag_report.red_flags:
+                rf_map.setdefault(rf.code, rf)
+        all_flags = list(rf_map.values())
+
+        # Determine effective APE class
+        eff_ape = normalize_ape_class(
+            ctx.ape_report.ape_class
+            if (ctx.ape_report is not None and ctx.ape_report.ape_class)
+            else cluster.ape_class
+        )
+
+        # ---- 1. Hard Dealbreakers ----
+        max_price = rules.get("max_price_eur")
+        if (
+            max_price is not None
+            and cluster.min_price_eur is not None
+            and cluster.min_price_eur > float(max_price)
+        ):
+            failed_rules.append(
+                f"max_price_eur: asking €{cluster.min_price_eur:,.0f} exceeds cap €{float(max_price):,.0f}"
+            )
+
+        min_sqm = rules.get("min_sqm")
+        if min_sqm is not None and cluster.sqm is not None and cluster.sqm < float(min_sqm):
+            failed_rules.append(f"min_sqm: {cluster.sqm:g} m² below minimum {float(min_sqm):g} m²")
+
+        min_rooms = rules.get("min_rooms")
+        if min_rooms is not None and cluster.rooms is not None and cluster.rooms < int(min_rooms):
+            failed_rules.append(f"min_rooms: {cluster.rooms} below minimum {int(min_rooms)}")
+
+        max_condo = rules.get("max_condo_fees_monthly")
+        if (
+            max_condo is not None
+            and cluster.condo_fees_monthly is not None
+            and cluster.condo_fees_monthly > float(max_condo)
+        ):
+            failed_rules.append(
+                f"max_condo_fees_monthly: €{cluster.condo_fees_monthly:,.0f}/mo exceeds €{float(max_condo):,.0f}/mo"
+            )
+
+        min_ape = normalize_ape_class(rules.get("min_ape_class"))
+        if min_ape is not None and eff_ape is not None:
+            if _APE_RANK.get(eff_ape, 0) < _APE_RANK.get(min_ape, 0):
+                failed_rules.append(f"min_ape_class: APE {eff_ape} worse than required {min_ape}")
+
+        if rules.get("forbid_ground_or_basement") and cluster.floor_num is not None and cluster.floor_num <= 0.0:
+            failed_rules.append(
+                f"forbid_ground_or_basement: floor_num={cluster.floor_num:g} is ground or basement"
+            )
+
+        elev_above = rules.get("require_elevator_above_floor")
+        if (
+            elev_above is not None
+            and cluster.floor_num is not None
+            and cluster.floor_num > float(elev_above)
+            and cluster.has_elevator is False
+        ):
+            failed_rules.append(
+                f"require_elevator_above_floor: floor {cluster.floor_num:g} without elevator (limit > {elev_above})"
+            )
+
+        # Red-flag hard dealbreakers
+        forbidden_codes: set[str] = {str(c).upper() for c in rules.get("forbid_red_flags") or []}
+        for rule_key, flag_code in _FLAG_RULE_MAP:
+            if rules.get(rule_key):
+                forbidden_codes.add(flag_code)
+        for rf in all_flags:
+            if rf.code in forbidden_codes:
+                failed_rules.append(f"forbidden_red_flag:{rf.code} ({rf.matched_phrase})")
+
+        # Hydro hazard dealbreaker
+        max_hydro = rules.get("max_hydro_risk")
+        if (
+            max_hydro
+            and ctx.hydro_hazard is not None
+            and ctx.hydro_hazard.risk_tier in _HYDRO_RANK
+            and str(max_hydro) in _HYDRO_RANK
+        ):
+            if _HYDRO_RANK[ctx.hydro_hazard.risk_tier] > _HYDRO_RANK[str(max_hydro)]:
+                failed_rules.append(
+                    f"max_hydro_risk: tier '{ctx.hydro_hazard.risk_tier}' exceeds allowed '{max_hydro}'"
+                )
+
+        # Commute dealbreakers (global or per-POI max_min)
+        poi_max_map = {
+            str(p.get("name", "")).strip().lower(): float(p["max_min"])
+            for p in (profile.commute_pois or [])
+            if p.get("name") and p.get("max_min") is not None
+        }
+        global_max_commute = rules.get("max_commute_min")
+        if ctx.commute_results is not None:
+            for leg in ctx.commute_results.legs:
+                if leg.status != "ok" or leg.duration_min is None:
+                    continue
+                poi_limit = poi_max_map.get(leg.destination_name.strip().lower())
+                limit = poi_limit if poi_limit is not None else (
+                    float(global_max_commute) if global_max_commute is not None else None
+                )
+                if limit is not None and leg.duration_min > limit:
+                    failed_rules.append(
+                        f"max_commute_min:{leg.destination_name} ({leg.duration_min:.1f}m > {limit:.1f}m)"
+                    )
+
+        # Financial DTI dealbreaker
+        max_dti = rules.get("max_dti_pct")
+        if max_dti is not None and ctx.tco_summary is not None and ctx.tco_summary.stress_tests:
+            base_dti = ctx.tco_summary.stress_tests[0].get("dti_pct")
+            if base_dti is not None and float(base_dti) > float(max_dti):
+                failed_rules.append(
+                    f"max_dti_pct: base mortgage DTI {base_dti:.1f}% exceeds {float(max_dti):.1f}%"
+                )
+
+        passed_hard = len(failed_rules) == 0
+
+        # ---- 2. Soft Subscores (0-100 over available dimensions) ----
+        subscores: dict[str, float] = {}
+
+        if ctx.omi_valuation is not None and ctx.omi_valuation.fair_price_ratio is not None:
+            subscores["price_vs_omi"] = round(
+                _clamp(_score_price_vs_omi(ctx.omi_valuation.fair_price_ratio)), 2
+            )
+
+        if ctx.neighborhood_audit is not None:
+            subscores["quietness"] = round(_clamp(ctx.neighborhood_audit.quietness_score), 2)
+            subscores["walkability"] = round(_clamp(ctx.neighborhood_audit.walkability_score), 2)
+
+        if ctx.commute_results is not None:
+            poi_weights = {
+                str(p.get("name", "")).strip().lower(): float(p.get("weight", 1.0))
+                for p in (profile.commute_pois or [])
+                if p.get("name")
+            }
+            leg_w_sum = 0.0
+            leg_score_sum = 0.0
+            for leg in ctx.commute_results.legs:
+                if leg.status != "ok" or leg.duration_min is None:
+                    continue
+                key = leg.destination_name.strip().lower()
+                target_min = poi_max_map.get(
+                    key, float(global_max_commute) if global_max_commute is not None else 30.0
+                )
+                w = max(0.1, poi_weights.get(key, 1.0))
+                leg_score_sum += _score_commute_leg(leg.duration_min, target_min) * w
+                leg_w_sum += w
+            if leg_w_sum > 0:
+                subscores["commute"] = round(_clamp(leg_score_sum / leg_w_sum), 2)
+
+        if eff_ape is not None and eff_ape in _APE_SCORE:
+            subscores["ape_epbd"] = _APE_SCORE[eff_ape]
+
+        hazard_parts: list[tuple[float, float]] = []
+        if ctx.hydro_hazard is not None and ctx.hydro_hazard.risk_tier in _HYDRO_SCORE:
+            hazard_parts.append((_HYDRO_SCORE[ctx.hydro_hazard.risk_tier], 0.65))
+        if ctx.seismic_hazard is not None:
+            seis_s = _score_seismic_zone(ctx.seismic_hazard.zona_sismica)
+            if seis_s is not None:
+                hazard_parts.append((seis_s, 0.35))
+        if hazard_parts:
+            hw = sum(w for _, w in hazard_parts)
+            subscores["hazards"] = round(
+                _clamp(sum(s * w for s, w in hazard_parts) / hw), 2
+            )
+
+        # Red-flag subscore (always available)
+        total_rf_penalty = sum(rf.score_penalty for rf in all_flags)
+        subscores["red_flags"] = round(_clamp(100.0 - total_rf_penalty), 2)
+
+        # Building features subscore
+        bf_score = 50.0
+        has_bf_signal = False
+        if cluster.has_elevator is True:
+            bf_score += 15.0
+            has_bf_signal = True
+        elif cluster.has_elevator is False and cluster.floor_num is not None and cluster.floor_num >= 2.0:
+            bf_score -= 20.0
+            has_bf_signal = True
+        if cluster.is_top_floor:
+            bf_score += 10.0
+            has_bf_signal = True
+        if cluster.floor_num is not None:
+            has_bf_signal = True
+            if cluster.floor_num >= 2.0:
+                bf_score += 10.0
+            elif cluster.floor_num <= 0.0:
+                bf_score -= 15.0
+        if cluster.heating_type:
+            has_bf_signal = True
+            ht = cluster.heating_type.lower()
+            if "autonom" in ht or "pompa" in ht:
+                bf_score += 10.0
+            elif "central" in ht:
+                bf_score -= 3.0
+        if cluster.listings:
+            if any(x.has_terrace for x in cluster.listings):
+                bf_score += 12.0
+                has_bf_signal = True
+            if any(x.has_balcony for x in cluster.listings):
+                bf_score += 8.0
+                has_bf_signal = True
+            if any(x.has_parking for x in cluster.listings):
+                bf_score += 10.0
+                has_bf_signal = True
+            if any(x.has_ac for x in cluster.listings):
+                bf_score += 5.0
+                has_bf_signal = True
+            if any(x.has_garden for x in cluster.listings):
+                bf_score += 8.0
+                has_bf_signal = True
+        if has_bf_signal:
+            subscores["building_features"] = round(_clamp(bf_score), 2)
+
+        # ---- 3. Weighted Composite Score ----
+        weights = profile.soft_weights or DEFAULT_SOFT_WEIGHTS
+        if not passed_hard:
+            composite = 0.0
+        else:
+            w_total = 0.0
+            w_score = 0.0
+            for dim, score_val in subscores.items():
+                w = float(weights.get(dim, DEFAULT_SOFT_WEIGHTS.get(dim, 0.0)))
+                if w > 0:
+                    w_score += score_val * w
+                    w_total += w
+            composite = round(_clamp(w_score / w_total), 2) if w_total > 0 else 50.0
+
+        return ClusterScore(
+            cluster_id=cluster.cluster_id,
+            profile_id=profile.profile_id,
+            passed_hard_rules=passed_hard,
+            failed_rules=failed_rules,
+            composite_score=composite,
+            subscores=subscores,
+            evaluated_at=datetime.now(UTC).isoformat(),
+        )
+
+    def rank_clusters(
+        self,
+        clusters: Sequence[PropertyCluster],
+        profile: BuyerProfile,
+        eval_contexts: Mapping[str, EvaluationContext] | None = None,
+    ) -> list[ClusterScore]:
+        """Evaluate and deterministically rank clusters (passed first, descending composite)."""
+        ctxs = eval_contexts or {}
+        scores = [
+            self.evaluate_cluster(cl, profile, ctxs.get(cl.cluster_id))
+            for cl in clusters
+        ]
+        scores.sort(key=lambda s: (s.passed_hard_rules, s.composite_score, s.cluster_id), reverse=True)
+        return scores
+
+    # ------------------------------------------------------------------
+    # Shortlist & Italian Due-Diligence Visit Checklist CRUD
+    # ------------------------------------------------------------------
+
+    async def save_to_shortlist(
+        self,
+        cluster_id: str,
+        *,
+        status: ShortlistStatus | None = None,
+        user_rating: int | None = None,
+        rejection_reason: str | None = None,
+        notes: str | None = None,
+        checklist_updates: Mapping[str, Any] | None = None,
+    ) -> ShortlistItem:
+        """Create or update a shortlist item, preserving & merging Italian visit checklist items."""
+        if user_rating is not None and not (1 <= user_rating <= 5):
+            raise ValueError(f"user_rating must be between 1 and 5, got {user_rating}")
+
+        existing = await self.db.get_shortlist_item(cluster_id)
+        eff_status: ShortlistStatus = (
+            status
+            if status is not None
+            else (existing.status if existing is not None else "shortlisted")
+        )
+        checklist = (
+            deepcopy(existing.visit_checklist)
+            if (existing is not None and existing.visit_checklist)
+            else default_visit_checklist()
+        )
+
+        if checklist_updates:
+            for key, val in checklist_updates.items():
+                if isinstance(val, bool):
+                    entry = checklist.get(key, {"label": key, "checked": False, "note": ""})
+                    entry["checked"] = val
+                    checklist[key] = entry
+                elif isinstance(val, Mapping):
+                    entry = checklist.get(key, {"label": key, "checked": False, "note": ""})
+                    entry.update(dict(val))
+                    checklist[key] = entry
+                else:
+                    checklist[key] = {"label": key, "checked": bool(val), "note": str(val)}
+
+        item = ShortlistItem(
+            cluster_id=cluster_id,
+            status=eff_status,
+            user_rating=user_rating if user_rating is not None else (existing.user_rating if existing else None),
+            rejection_reason=(
+                rejection_reason
+                if rejection_reason is not None
+                else (existing.rejection_reason if existing else None)
+            ),
+            notes=notes if notes is not None else (existing.notes if existing else None),
+            visit_checklist=checklist,
+            created_at=existing.created_at if existing else None,
+        )
+        return await self.db.upsert_shortlist_item(item)
+
+    async def get_shortlist_item(self, cluster_id: str) -> ShortlistItem | None:
+        return await self.db.get_shortlist_item(cluster_id)
+
+    async def list_shortlist(self, status: ShortlistStatus | None = None) -> list[ShortlistItem]:
+        return await self.db.list_shortlist_items(status=status)
+
+    async def remove_from_shortlist(self, cluster_id: str) -> bool:
+        return await self.db.delete_shortlist_item(cluster_id)
