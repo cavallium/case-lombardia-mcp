@@ -31,10 +31,10 @@ def test_settings(tmp_db_path: Path, tmp_path: Path) -> Settings:
 
 
 @pytest.fixture
-async def db(tmp_db_path: Path) -> AsyncIterator[Database]:
+async def db(tmp_db_path: Path) -> Database:
     database = Database(tmp_db_path)
     await database.init_db()
-    yield database
+    return database
 
 
 @pytest.fixture

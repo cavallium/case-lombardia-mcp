@@ -11,11 +11,12 @@ from typing import Any, cast
 from case_lombardia_mcp.config import (
     EXCLUDED_TPL_MCP,
     LOMBARDIA_NOMINATIM_VIEWBOX,
-    OVERPASS_TOTAL_BUDGET_S,
 )
 from case_lombardia_mcp.geo_math import (
     haversine_m,
     initial_bearing_deg,
+    point_in_ring,
+    point_to_polyline_distance_m,
     validate_lombardia_coords,
 )
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError, make_cache_key
@@ -43,6 +44,12 @@ OVERPASS_MIRRORS: tuple[str, ...] = (
 NOMINATIM_CACHE_TTL_S = 90 * 86_400  # 90 days
 OVERPASS_CACHE_TTL_S = 30 * 86_400  # 30 days
 ROUTING_CACHE_TTL_S = 24 * 3_600  # 24 hours
+# Max 3-decimal grid-snap diagonal offset at 45.5°N is ~68m; pad Overpass bbox by 75m.
+OVERPASS_GRID_SNAP_PAD_M = 75
+
+
+def _is_cacheable_nominatim(data: Any) -> bool:
+    return isinstance(data, list) or (isinstance(data, dict) and "error" not in data)
 
 _ALLOWED_COMMUTE_MODES: frozenset[str] = frozenset({"drive", "bike", "walk"})
 _TRANSIT_ALIASES: frozenset[str] = frozenset(
@@ -189,9 +196,9 @@ def evaluate_airport_exposure(lat: float, lon: float) -> list[dict[str, Any]]:
         tier: str | None = None
         if dist_km <= airport.high_noise_radius_km:
             tier = "high"
-        elif dist_km <= airport.moderate_noise_radius_km:
-            tier = "moderate"
-        elif aligned and dist_km <= airport.moderate_noise_radius_km * 1.25:
+        elif dist_km <= airport.moderate_noise_radius_km or (
+            aligned and dist_km <= airport.moderate_noise_radius_km * 1.25
+        ):
             tier = "moderate"
 
         if tier is not None:
@@ -367,19 +374,24 @@ def build_overpass_query(lat: float, lon: float, radius_m: int, timeout_s: int =
         f"[out:json][timeout:{t}][bbox:{south:.6f},{west:.6f},{north:.6f},{east:.6f}];\n"
         "(\n"
         '  node["shop"~"^(supermarket|convenience|bakery|greengrocer)$"];\n'
-        '  way["shop"="supermarket"];\n'
         '  node["amenity"~"^(pharmacy|school|kindergarten|hospital|clinic|doctors|charging_station)$"];\n'
+        '  node["amenity"~"^(bar|pub|nightclub|biergarten)$"];\n'
+        '  node["power"="substation"];\n'
+        '  relation["leisure"~"^(park|garden)$"];\n'
+        ");\n"
+        "out tags center;\n"
+        "(\n"
+        '  way["shop"="supermarket"];\n'
         '  way["amenity"~"^(school|hospital)$"];\n'
         '  way["leisure"~"^(park|garden|playground)$"];\n'
         '  way["highway"="cycleway"];\n'
-        '  node["amenity"~"^(bar|pub|nightclub|biergarten)$"];\n'
         '  way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary)$"];\n'
         '  way["railway"~"^(rail|light_rail|tram)$"];\n'
         '  way["landuse"~"^(industrial|railway|landfill|quarry)$"];\n'
         '  way["power"="line"];\n'
-        '  node["power"="substation"];\n'
+        '  way["power"="substation"];\n'
         ");\n"
-        "out tags center;"
+        "out tags geom;"
     )
 
 
@@ -398,14 +410,41 @@ def _extract_element_coords(element: Mapping[str, Any]) -> tuple[float, float] |
     return None
 
 
+def _element_distance_m(lat: float, lon: float, element: Mapping[str, Any]) -> float | None:
+    """Compute shortest distance from (lat, lon) to an Overpass element using geometry when present."""
+    geom = element.get("geometry")
+    if isinstance(geom, Sequence) and not isinstance(geom, (str, bytes)) and geom:
+        try:
+            pts = [
+                (float(pt["lat"]), float(pt["lon"]))
+                if isinstance(pt, Mapping)
+                else (float(pt[0]), float(pt[1]))
+                for pt in geom
+            ]
+            if len(pts) >= 4 and pts[0] == pts[-1]:
+                ring = [(p_lon, p_lat) for p_lat, p_lon in pts]
+                if point_in_ring(lat, lon, ring):
+                    return 0.0
+            return point_to_polyline_distance_m(lat, lon, pts)
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+
+    coords = _extract_element_coords(element)
+    if coords is None:
+        return None
+    return haversine_m(lat, lon, coords[0], coords[1])
+
+
 def _classify_overpass_elements(
     lat: float,
     lon: float,
     elements: Sequence[Mapping[str, Any]],
+    *,
+    radius_m: float | None = None,
 ) -> tuple[dict[str, int], dict[str, float], dict[str, int], dict[str, float], int]:
-    amenity_counts: dict[str, int] = {k: 0 for k in _AMENITY_CATEGORIES}
+    amenity_counts: dict[str, int] = dict.fromkeys(_AMENITY_CATEGORIES, 0)
     nearest_amenities: dict[str, float] = {}
-    nuisance_counts: dict[str, int] = {k: 0 for k in _NUISANCE_CATEGORIES}
+    nuisance_counts: dict[str, int] = dict.fromkeys(_NUISANCE_CATEGORIES, 0)
     nearest_nuisances: dict[str, float] = {}
     bars_pubs_within_150m = 0
 
@@ -419,10 +458,11 @@ def _classify_overpass_elements(
         tags = el.get("tags")
         if not isinstance(tags, Mapping):
             continue
-        coords = _extract_element_coords(el)
-        if coords is None:
+        dist = _element_distance_m(lat, lon, el)
+        if dist is None:
             continue
-        dist = haversine_m(lat, lon, coords[0], coords[1])
+        if radius_m is not None and dist > radius_m:
+            continue
 
         shop = str(tags.get("shop") or "").lower()
         amenity = str(tags.get("amenity") or "").lower()
@@ -485,13 +525,11 @@ class OsmClient:
         overpass_total_budget_s: float | None = None,
     ) -> None:
         self.http = http_client
-        default_budget = float(
-            getattr(http_client.settings, "overpass_total_budget_s", OVERPASS_TOTAL_BUDGET_S)
-        )
+        self.settings = http_client.settings
         self.overpass_total_budget_s = (
             float(overpass_total_budget_s)
             if overpass_total_budget_s is not None
-            else default_budget
+            else float(self.settings.overpass_total_budget_s)
         )
 
     # ------------------------------------------------------------------
@@ -518,10 +556,17 @@ class OsmClient:
             "limit": str(max(1, min(10, int(limit)))),
         }
         if structured:
+            added = 0
             for key in ("street", "city", "county", "state", "country", "postalcode"):
                 val = structured.get(key)
-                if val:
+                if isinstance(val, str) and val.strip():
                     params[key] = val.strip()
+                    added += 1
+            if added == 0:
+                raise ValueError(
+                    "Structured geocode parameters produced zero recognized Nominatim fields "
+                    "(expected non-empty street, city, county, state, country, or postalcode)"
+                )
         else:
             q = query.strip()
             if not q:
@@ -535,6 +580,7 @@ class OsmClient:
             cache_provider="nominatim",
             cache_operation="geocode",
             cache_ttl_seconds=NOMINATIM_CACHE_TTL_S,
+            cache_validator=_is_cacheable_nominatim,
         )
         if not isinstance(raw, list):
             return []
@@ -596,6 +642,7 @@ class OsmClient:
             cache_provider="nominatim",
             cache_operation="reverse",
             cache_ttl_seconds=NOMINATIM_CACHE_TTL_S,
+            cache_validator=_is_cacheable_nominatim,
         )
         if not isinstance(raw, Mapping) or "error" in raw:
             return GeoPoint(
@@ -659,12 +706,12 @@ class OsmClient:
             if remaining <= 0.05:
                 budget_exhausted = True
                 break
-            per_attempt_cap = budget_s * 0.55 if idx < len(OVERPASS_MIRRORS) - 1 else remaining
+            per_attempt_cap = min(remaining, remaining / (len(OVERPASS_MIRRORS) - idx))
             attempt_timeout = min(remaining, max(0.05, per_attempt_cap))
             query = build_overpass_query(
                 grid_lat,
                 grid_lon,
-                radius_m,
+                radius_m + OVERPASS_GRID_SNAP_PAD_M,
                 timeout_s=int(max(3, min(15, math.floor(attempt_timeout)))),
             )
             try:
@@ -675,7 +722,7 @@ class OsmClient:
                         timeout=attempt_timeout,
                         allow_text_plain_json=True,
                     ),
-                    timeout=attempt_timeout + 0.05,
+                    timeout=attempt_timeout,
                 )
             except (TimeoutError, RedactedHttpError):
                 continue
@@ -721,9 +768,9 @@ class OsmClient:
                 provider="overpass_degraded",
                 quietness_score=quietness,
                 walkability_score=0.0,
-                amenity_counts={k: 0 for k in _AMENITY_CATEGORIES},
+                amenity_counts=dict.fromkeys(_AMENITY_CATEGORIES, 0),
                 nearest_amenities_m={},
-                nuisance_counts={k: 0 for k in _NUISANCE_CATEGORIES},
+                nuisance_counts=dict.fromkeys(_NUISANCE_CATEGORIES, 0),
                 nearest_nuisances_m={},
                 quietness_penalties=penalties,
                 airport_exposure=airport_exposure,
@@ -737,7 +784,7 @@ class OsmClient:
             nuisance_counts,
             nearest_nuisances,
             bars_150m,
-        ) = _classify_overpass_elements(lat, lon, elements)
+        ) = _classify_overpass_elements(lat, lon, elements, radius_m=radius)
         quietness, penalties = compute_quietness_score(
             nearest_nuisances, bars_150m, airport_exposure
         )
@@ -799,7 +846,10 @@ class OsmClient:
                 cache_provider="valhalla",
                 cache_operation=f"route_{valid_mode}",
                 cache_ttl_seconds=ROUTING_CACHE_TTL_S,
+                cache_validator=lambda d: isinstance(d, dict) and isinstance(d.get("trip"), dict),
             )
+            if not isinstance(data, Mapping):
+                raise ValueError("Unexpected non-object Valhalla route response")
             summary = data["trip"]["summary"]
             dist_m = round(float(summary["length"]) * 1000.0, 1)
             dur_s = round(float(summary["time"]), 1)
@@ -891,7 +941,12 @@ class OsmClient:
             cache_provider="valhalla",
             cache_operation=f"matrix_{mode}",
             cache_ttl_seconds=ROUTING_CACHE_TTL_S,
+            cache_validator=lambda d: (
+                isinstance(d, dict) and isinstance(d.get("sources_to_targets"), list)
+            ),
         )
+        if not isinstance(data, Mapping):
+            raise ValueError("Unexpected non-object Valhalla sources_to_targets response")
         rows = data.get("sources_to_targets")
         if not isinstance(rows, list) or not rows or not isinstance(rows[0], list):
             raise ValueError("Unexpected Valhalla sources_to_targets response")
@@ -962,12 +1017,27 @@ class OsmClient:
             cache_provider="fossgis_osrm",
             cache_operation=f"matrix_{mode}",
             cache_ttl_seconds=ROUTING_CACHE_TTL_S,
+            cache_validator=lambda d: isinstance(d, dict) and d.get("code") == "Ok",
         )
         if not isinstance(data, Mapping) or data.get("code") != "Ok":
             raise ValueError(f"FOSSGIS OSRM table error: {data.get('code') if isinstance(data, Mapping) else 'invalid'}")
 
-        durations_row = (data.get("durations") or [[]])[0]
-        distances_row = (data.get("distances") or [[]])[0]
+        raw_durations = data.get("durations")
+        raw_distances = data.get("distances")
+        durations_row = (
+            raw_durations[0]
+            if isinstance(raw_durations, list)
+            and raw_durations
+            and isinstance(raw_durations[0], list)
+            else []
+        )
+        distances_row = (
+            raw_distances[0]
+            if isinstance(raw_distances, list)
+            and raw_distances
+            and isinstance(raw_distances[0], list)
+            else []
+        )
         legs: list[CommuteLeg] = []
         for idx, dest in enumerate(destinations):
             dur = durations_row[idx] if idx < len(durations_row) else None

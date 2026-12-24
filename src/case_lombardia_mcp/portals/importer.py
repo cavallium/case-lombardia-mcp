@@ -166,16 +166,20 @@ def _detect_portal_from_html(html: str, url: str | None = None) -> PortalName | 
     from_url = _detect_portal_from_url(url)
     if from_url is not None:
         return from_url
-    head = html[:100_000].lower()
-    if "__next_data__" in head and ("immobiliare.it" in head or "realestate" in head):
+    low = html.lower()
+    if "immobiliare.it" in low:
         return "immobiliare"
-    if "window.__initial_state__" in head or "casa.it" in head:
-        return "casa"
-    if "idealista.it" in head or "main-info__title-main" in head:
-        return "idealista"
-    if "subito.it" in head or "hades.subito.it" in head:
+    if "subito.it" in low or "hades.subito.it" in low:
         return "subito"
-    if "__next_data__" in head:
+    if "window.__initial_state__" in low or "casa.it" in low:
+        return "casa"
+    if "idealista.it" in low or "main-info__title-main" in low:
+        return "idealista"
+    if "__next_data__" in low:
+        if '"detaildata"' in low or '"searchlist"' in low or '"realestate"' in low:
+            return "immobiliare"
+        if '"ad"' in low and '"urn"' in low:
+            return "subito"
         return "immobiliare"
     return None
 
@@ -188,13 +192,12 @@ def _parse_subito_html_fallback(html: str, *, default_url: str | None = None) ->
         if raw_text and raw_text.strip():
             try:
                 data = json.loads(raw_text)
-                ad = (
-                    data.get("props", {}).get("pageProps", {}).get("ad")
-                    if isinstance(data, dict)
-                    else None
-                )
-                if isinstance(ad, dict):
-                    return parse_subito_json(ad)
+                if isinstance(data, dict):
+                    props = data.get("props")
+                    page_props = props.get("pageProps") if isinstance(props, dict) else None
+                    ad = page_props.get("ad") if isinstance(page_props, dict) else None
+                    if isinstance(ad, dict):
+                        return parse_subito_json(ad)
             except ValueError:
                 pass
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
@@ -251,7 +254,12 @@ def import_from_html(
         return _parse_subito_html_fallback(html, default_url=url)
 
     # Best-effort try all structured HTML parsers without echoing content
-    for parser in (parse_immobiliare_html, parse_casa_html, parse_idealista_html):
+    for parser in (
+        parse_immobiliare_html,
+        _parse_subito_html_fallback,
+        parse_casa_html,
+        parse_idealista_html,
+    ):
         found = parser(html, default_url=url)
         if found:
             return found
@@ -309,7 +317,7 @@ def import_from_json(
                 f"JSON payload exceeds maximum allowed import size of {MAX_IMPORT_BYTES // (1024 * 1024)} MiB."
             )
         try:
-            text = payload.decode("utf-8")
+            text = payload.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
             raise ImportParseError("JSON payload is not valid UTF-8.") from exc
         try:
@@ -322,11 +330,22 @@ def import_from_json(
                 f"JSON payload exceeds maximum allowed import size of {MAX_IMPORT_BYTES // (1024 * 1024)} MiB."
             )
         try:
-            data = json.loads(payload)
+            data = json.loads(payload.lstrip("\ufeff"))
         except ValueError as exc:
             raise ImportParseError("Invalid JSON syntax.") from exc
     else:
         data = payload
+
+    # Unwrap Apify / generic dataset envelope `{"items": [...]}`
+    if (
+        isinstance(data, dict)
+        and isinstance(data.get("items"), list)
+        and not any(
+            k in data
+            for k in ("ads", "elementList", "realEstate", "props", "pdp", "srp", "geoInfos")
+        )
+    ):
+        data = data["items"]
 
     canonical = _try_canonical_listings(data)
     if canonical is not None:
@@ -403,7 +422,7 @@ def import_from_file(
             f"Disallowed resolved file extension: only {sorted(ALLOWED_IMPORT_EXTENSIONS)} are permitted."
         )
 
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(resolved), flags)
     except FileNotFoundError as exc:
@@ -439,7 +458,7 @@ def import_from_file(
         os.close(fd)
 
     try:
-        text = raw_bytes.decode("utf-8")
+        text = raw_bytes.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ImportParseError("Import file is not valid UTF-8 text.") from exc
 
@@ -530,6 +549,14 @@ def import_manual_listing(data: dict[str, Any]) -> Listing:
         is_private_seller=bool(payload.get("is_private_seller", False)),
         agency_name=payload.get("agency_name"),
         portal_published_at=payload.get("portal_published_at"),
-        photos=list(payload.get("photos") or []),
-        raw_payload=dict(payload.get("raw_payload") or payload),
+        photos=(
+            [p for p in payload["photos"] if isinstance(p, str)]
+            if isinstance(payload.get("photos"), list)
+            else []
+        ),
+        raw_payload=(
+            dict(payload["raw_payload"])
+            if isinstance(payload.get("raw_payload"), dict)
+            else dict(payload)
+        ),
     )

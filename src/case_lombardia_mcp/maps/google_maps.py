@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from case_lombardia_mcp.config import Settings
+from case_lombardia_mcp.config import LOMBARDIA_BOUNDS, Settings
 from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError, redact_secrets
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS, resolve_province
@@ -62,6 +62,17 @@ _GOOGLE_NEARBY_TYPES: tuple[str, ...] = (
 _LEGACY_FAIL_STATUSES: frozenset[str] = frozenset(
     {"REQUEST_DENIED", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT", "UNKNOWN_ERROR"}
 )
+_LEGACY_CACHEABLE_STATUSES: frozenset[str] = frozenset({"OK", "ZERO_RESULTS"})
+_ROUTE_MATRIX_MAX_DESTS_TRAFFIC_AWARE = 100
+_ROUTE_MATRIX_MAX_DESTS_STANDARD = 625
+
+
+def _is_cacheable_google_legacy(data: Any) -> bool:
+    return isinstance(data, dict) and data.get("status") in _LEGACY_CACHEABLE_STATUSES
+
+
+def _is_cacheable_google_v1(data: Any) -> bool:
+    return isinstance(data, dict) and "error" not in data
 
 _GEOCODE_CACHE_TTL_S = 90 * 86_400
 _PLACES_CACHE_TTL_S = 14 * 86_400
@@ -157,9 +168,10 @@ def _parse_google_geocode_result(
             house_number = str(long_name)
         elif ("neighborhood" in types or "sublocality" in types) and long_name and not quartiere:
             quartiere = str(long_name)
-        elif "locality" in types and long_name:
-            comune = str(long_name)
-        elif "administrative_area_level_3" in types and long_name and not comune:
+        elif (
+            ("locality" in types and long_name)
+            or ("administrative_area_level_3" in types and long_name and not comune)
+        ):
             comune = str(long_name)
         elif "administrative_area_level_2" in types:
             candidate = str(short_name or long_name or "")
@@ -270,6 +282,8 @@ class GoogleMapsClient:
         q = query.strip()
         if not q:
             raise ValueError("Geocode query must not be empty")
+        min_lat, min_lon, max_lat, max_lon = LOMBARDIA_BOUNDS
+        bounds_bias = f"{min_lat},{min_lon}|{max_lat},{max_lon}"
         try:
             raw = await self.http.get_json(
                 GOOGLE_GEOCODE_URL,
@@ -278,11 +292,13 @@ class GoogleMapsClient:
                     "region": "it",
                     "language": "it",
                     "components": "country:IT",
+                    "bounds": bounds_bias,
                     "key": key,
                 },
                 cache_provider="google_maps",
                 cache_operation="geocode",
                 cache_ttl_seconds=_GEOCODE_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_legacy,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "geocode") from None
@@ -299,14 +315,17 @@ class GoogleMapsClient:
                 extra_secrets=self.settings.secret_values(),
             )
 
+        max_points = max(1, int(limit))
         points: list[GeoPoint] = []
-        for item in (data.get("results") or [])[: max(1, int(limit))]:
+        for item in data.get("results") or []:
             if isinstance(item, Mapping):
                 pt = _parse_google_geocode_result(
                     item, allow_border_override=allow_border_override
                 )
                 if pt is not None:
                     points.append(pt)
+                    if len(points) >= max_points:
+                        break
         return points
 
     async def reverse_geocode(
@@ -329,6 +348,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="reverse_geocode",
                 cache_ttl_seconds=_GEOCODE_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_legacy,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "reverse_geocode") from None
@@ -397,6 +417,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="places_nearby_ratings" if include_ratings else "places_nearby",
                 cache_ttl_seconds=_PLACES_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_v1,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "places_nearby") from None
@@ -457,113 +478,161 @@ class GoogleMapsClient:
             )
 
         travel_mode = _GOOGLE_TRAVEL_MODES[valid_mode]
-        body: dict[str, Any] = {
-            "origins": [
-                {
-                    "waypoint": {
-                        "location": {
-                            "latLng": {
-                                "latitude": round(o_lat, 6),
-                                "longitude": round(o_lon, 6),
-                            }
-                        }
-                    }
-                }
-            ],
-            "destinations": [
-                {
-                    "waypoint": {
-                        "location": {
-                            "latLng": {
-                                "latitude": round(float(d["lat"]), 6),
-                                "longitude": round(float(d["lon"]), 6),
-                            }
-                        }
-                    }
-                }
-                for d in validated_dests
-            ],
-            "travelMode": travel_mode,
-            "languageCode": "it",
-            "units": "METRIC",
-        }
-        # CRITICAL GUARD: NEVER send routingPreference ("TRAFFIC_AWARE") or departureTime when mode != DRIVE!
-        if travel_mode == "DRIVE":
-            body["routingPreference"] = "TRAFFIC_AWARE"
-            if departure_time:
-                body["departureTime"] = departure_time
-
+        batch_size = (
+            _ROUTE_MATRIX_MAX_DESTS_TRAFFIC_AWARE
+            if travel_mode == "DRIVE"
+            else _ROUTE_MATRIX_MAX_DESTS_STANDARD
+        )
         field_mask = _assert_no_spaces_field_mask(ROUTE_MATRIX_FIELD_MASK)
-        try:
-            raw = await self.http.post_json(
-                GOOGLE_ROUTE_MATRIX_URL,
-                headers={
-                    "X-Goog-Api-Key": key,
-                    "X-Goog-FieldMask": field_mask,
-                },
-                json_body=body,
-                cache_provider="google_maps",
-                cache_operation=f"route_matrix_{valid_mode}",
-                cache_ttl_seconds=_ROUTES_CACHE_TTL_S,
-            )
-        except RedactedHttpError as exc:
-            raise self._handle_http_error(exc, "route_matrix") from None
-
-        if not isinstance(raw, list):
-            raise GoogleMapsUnavailableError(
-                "Unexpected Google Routes Matrix response (expected JSON list)",
-                reason="invalid_response",
-            )
-
-        by_dest_idx: dict[int, Mapping[str, Any]] = {}
-        for item in raw:
-            if isinstance(item, Mapping) and item.get("destinationIndex") is not None:
-                by_dest_idx[int(item["destinationIndex"])] = item
+        origin_waypoint = {
+            "waypoint": {
+                "location": {
+                    "latLng": {
+                        "latitude": round(o_lat, 6),
+                        "longitude": round(o_lon, 6),
+                    }
+                }
+            }
+        }
 
         legs: list[CommuteLeg] = []
-        for idx, dest in enumerate(validated_dests):
-            cell = by_dest_idx.get(idx)
-            if not cell or str(cell.get("condition") or "").upper() not in {"", "ROUTE_EXISTS"}:
+        for start in range(0, len(validated_dests), batch_size):
+            batch_dests = validated_dests[start : start + batch_size]
+            body: dict[str, Any] = {
+                "origins": [origin_waypoint],
+                "destinations": [
+                    {
+                        "waypoint": {
+                            "location": {
+                                "latLng": {
+                                    "latitude": round(float(d["lat"]), 6),
+                                    "longitude": round(float(d["lon"]), 6),
+                                }
+                            }
+                        }
+                    }
+                    for d in batch_dests
+                ],
+                "travelMode": travel_mode,
+                "languageCode": "it",
+                "units": "METRIC",
+            }
+            # CRITICAL GUARD: NEVER send routingPreference ("TRAFFIC_AWARE") or departureTime when mode != DRIVE!
+            if travel_mode == "DRIVE":
+                body["routingPreference"] = "TRAFFIC_AWARE"
+                if departure_time:
+                    body["departureTime"] = departure_time
+
+            try:
+                raw = await self.http.post_json(
+                    GOOGLE_ROUTE_MATRIX_URL,
+                    headers={
+                        "X-Goog-Api-Key": key,
+                        "X-Goog-FieldMask": field_mask,
+                    },
+                    json_body=body,
+                    cache_provider="google_maps",
+                    cache_operation=f"route_matrix_{valid_mode}",
+                    cache_ttl_seconds=_ROUTES_CACHE_TTL_S,
+                    cache_validator=lambda d: isinstance(d, list),
+                )
+            except RedactedHttpError as exc:
+                raise self._handle_http_error(exc, "route_matrix") from None
+
+            if not isinstance(raw, list):
+                raise GoogleMapsUnavailableError(
+                    "Unexpected Google Routes Matrix response (expected JSON list)",
+                    reason="invalid_response",
+                )
+
+            by_dest_idx: dict[int, Mapping[str, Any]] = {}
+            for item in raw:
+                if not isinstance(item, Mapping):
+                    continue
+                try:
+                    raw_origin = item.get("originIndex", 0)
+                    origin_idx = 0 if raw_origin is None else int(raw_origin)
+                    if origin_idx != 0:
+                        continue
+                    raw_dest = item.get("destinationIndex", 0)
+                    dest_idx = 0 if raw_dest is None else int(raw_dest)
+                except (TypeError, ValueError):
+                    continue
+                by_dest_idx[dest_idx] = item
+
+            for idx, dest in enumerate(batch_dests):
+                cell = by_dest_idx.get(idx)
+                if not cell:
+                    legs.append(
+                        CommuteLeg(
+                            destination_name=str(dest["name"]),
+                            destination_lat=float(dest["lat"]),
+                            destination_lon=float(dest["lon"]),
+                            mode=valid_mode,
+                            provider="google_maps",
+                            status="unreachable",
+                            error="missing_matrix_element",
+                        )
+                    )
+                    continue
+
+                st = cell.get("status")
+                if isinstance(st, Mapping) and st.get("code"):
+                    err_msg = str(st.get("message") or f"status_code_{st['code']}")
+                    legs.append(
+                        CommuteLeg(
+                            destination_name=str(dest["name"]),
+                            destination_lat=float(dest["lat"]),
+                            destination_lon=float(dest["lon"]),
+                            mode=valid_mode,
+                            provider="google_maps",
+                            status="error",
+                            error=err_msg,
+                        )
+                    )
+                    continue
+
+                if str(cell.get("condition") or "").upper() not in {"", "ROUTE_EXISTS"}:
+                    legs.append(
+                        CommuteLeg(
+                            destination_name=str(dest["name"]),
+                            destination_lat=float(dest["lat"]),
+                            destination_lon=float(dest["lon"]),
+                            mode=valid_mode,
+                            provider="google_maps",
+                            status="unreachable",
+                            error=str(cell.get("condition")),
+                        )
+                    )
+                    continue
+
+                dur_s = _parse_proto_duration_s(cell.get("duration"))
+                static_s = _parse_proto_duration_s(cell.get("staticDuration"))
+                dist_m = (
+                    round(float(cell["distanceMeters"]), 1)
+                    if cell.get("distanceMeters") is not None
+                    else None
+                )
+                delay_min = (
+                    round((dur_s - static_s) / 60.0, 2)
+                    if dur_s is not None and static_s is not None
+                    else None
+                )
                 legs.append(
                     CommuteLeg(
                         destination_name=str(dest["name"]),
                         destination_lat=float(dest["lat"]),
                         destination_lon=float(dest["lon"]),
                         mode=valid_mode,
+                        distance_m=dist_m,
+                        duration_s=round(dur_s, 1) if dur_s is not None else None,
+                        duration_min=round(dur_s / 60.0, 2) if dur_s is not None else None,
+                        static_duration_s=round(static_s, 1) if static_s is not None else None,
+                        traffic_delay_min=delay_min,
                         provider="google_maps",
-                        status="unreachable",
-                        error=str(cell.get("condition") if cell else "missing_matrix_element"),
+                        status="ok" if dur_s is not None else "unreachable",
                     )
                 )
-                continue
-
-            dur_s = _parse_proto_duration_s(cell.get("duration"))
-            static_s = _parse_proto_duration_s(cell.get("staticDuration"))
-            dist_m = (
-                round(float(cell["distanceMeters"]), 1)
-                if cell.get("distanceMeters") is not None
-                else None
-            )
-            delay_min = (
-                round((dur_s - static_s) / 60.0, 2)
-                if dur_s is not None and static_s is not None
-                else None
-            )
-            legs.append(
-                CommuteLeg(
-                    destination_name=str(dest["name"]),
-                    destination_lat=float(dest["lat"]),
-                    destination_lon=float(dest["lon"]),
-                    mode=valid_mode,
-                    distance_m=dist_m,
-                    duration_s=round(dur_s, 1) if dur_s is not None else None,
-                    duration_min=round(dur_s / 60.0, 2) if dur_s is not None else None,
-                    static_duration_s=round(static_s, 1) if static_s is not None else None,
-                    traffic_delay_min=delay_min,
-                    provider="google_maps",
-                    status="ok" if dur_s is not None else "unreachable",
-                )
-            )
 
         return CommuteMatrixResult(
             origin_lat=o_lat,
@@ -606,6 +675,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="air_quality",
                 cache_ttl_seconds=_AQ_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_v1,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "air_quality") from None
@@ -661,6 +731,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="solar",
                 cache_ttl_seconds=_SOLAR_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_v1,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "solar") from None
@@ -704,19 +775,35 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="elevation",
                 cache_ttl_seconds=_ELEVATION_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_legacy,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "elevation") from None
 
         data = self._check_legacy_status(raw, "elevation")
         results = data.get("results")
-        if str(data.get("status") or "").upper() != "OK" or not results:
+        if (
+            str(data.get("status") or "").upper() != "OK"
+            or not isinstance(results, list)
+            or not results
+        ):
             raise GoogleMapsUnavailableError(
                 f"Google Elevation returned no results (status={data.get('status')})",
                 reason="no_results",
                 google_status=str(data.get("status") or ""),
             )
-        return round(float(results[0]["elevation"]), 1)
+        try:
+            first = results[0]
+            if not isinstance(first, Mapping):
+                raise TypeError("Elevation result entry is not a mapping")
+            return round(float(first["elevation"]), 1)
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
+            raise GoogleMapsUnavailableError(
+                f"Google Elevation returned malformed payload: {exc}",
+                reason="invalid_response",
+                google_status=str(data.get("status") or ""),
+                extra_secrets=self.settings.secret_values(),
+            ) from None
 
     # ------------------------------------------------------------------
     # Street View Metadata (Free, returns pano_id, date, clickable URL)
@@ -744,6 +831,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="streetview_metadata",
                 cache_ttl_seconds=_STREETVIEW_CACHE_TTL_S,
+                cache_validator=_is_cacheable_google_legacy,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "street_view_metadata") from None

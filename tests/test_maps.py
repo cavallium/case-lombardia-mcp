@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import httpx
 import pytest
 import respx
 
-from case_lombardia_mcp.config import EXCLUDED_TPL_MCP, LOMBARDIA_NOMINATIM_VIEWBOX, Settings
+from case_lombardia_mcp.config import (
+    EXCLUDED_TPL_MCP,
+    LOMBARDIA_BOUNDS,
+    LOMBARDIA_NOMINATIM_VIEWBOX,
+    Settings,
+)
 from case_lombardia_mcp.db import Database
 from case_lombardia_mcp.geo_math import CoordinateValidationError
 from case_lombardia_mcp.http_client import HttpClient
@@ -26,6 +32,7 @@ from case_lombardia_mcp.maps import (
     MapsService,
     OpenMeteoClient,
     OsmClient,
+    build_overpass_query,
     compute_quietness_score,
     compute_walkability_score,
     evaluate_airport_exposure,
@@ -57,15 +64,12 @@ class TestValidationAndScope:
 
     @pytest.mark.parametrize("bad_mode", ["transit", "TRANSIT", "public_transport", "tpl", "train"])
     def test_transit_mode_rejected_with_tpl_reference(self, bad_mode: str) -> None:
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match=EXCLUDED_TPL_MCP):
             validate_commute_mode(bad_mode)
-        assert EXCLUDED_TPL_MCP in str(exc_info.value)
 
     def test_unknown_mode_rejected(self) -> None:
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match=f"drive.*{EXCLUDED_TPL_MCP}"):
             validate_commute_mode("helicopter")
-        assert "drive" in str(exc_info.value)
-        assert EXCLUDED_TPL_MCP in str(exc_info.value)
 
     async def test_swapped_lon_lat_rejected_across_service(self, http_client: HttpClient) -> None:
         service = MapsService(http_client)
@@ -1113,7 +1117,8 @@ class TestMapsServiceFallback:
             assert env.provider_summary["street_view"] == "google_maps"
             assert env.provider_summary["radon"] == "rl_prim"
             assert env.elevation_m == pytest.approx(124.3)
-            assert env.street_view is not None and env.street_view["pano_id"] == "PANO_OK"
+            assert env.street_view is not None
+            assert env.street_view["pano_id"] == "PANO_OK"
             assert env.degraded_features == []
             assert ATTRIBUTIONS["google_maps"] in env.attributions
             assert ATTRIBUTIONS["rl_geoportale"] in env.attributions
@@ -1149,3 +1154,725 @@ class TestMapsServiceFallback:
             assert "case_lombardia_mcp.portals" not in content
             assert "case_lombardia_mcp.territorial" not in content
             assert "case_lombardia_mcp.intelligence" not in content
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 2 Audit Regressions (TM-1, TM-2, TM-10, TM-11, TM-15, TM-16, TM-18,
+#    TM-20, TM-21, DRIFT-1, DRIFT-14)
+# ---------------------------------------------------------------------------
+
+
+class TestMapsWave2Regressions:
+    # --- TM-1: Google Routes v2 proto3 omitted 0-indices + cell.status ---
+
+    @respx.mock
+    async def test_google_routes_proto3_omitted_zero_indices_and_rpc_status_error(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            matrix_resp = [
+                # Destination 0: proto3 JSON omits default originIndex=0 & destinationIndex=0
+                {
+                    "status": {},
+                    "condition": "ROUTE_EXISTS",
+                    "distanceMeters": 1500,
+                    "duration": "300s",
+                    "staticDuration": "240s",
+                },
+                # Non-zero originIndex (should be ignored, must NOT overwrite dest 0)
+                {
+                    "originIndex": 1,
+                    "destinationIndex": 0,
+                    "status": {},
+                    "condition": "ROUTE_EXISTS",
+                    "distanceMeters": 99999,
+                    "duration": "9999s",
+                },
+                # Destination 1: RPC status error with code=3 (INVALID_ARGUMENT)
+                {
+                    "destinationIndex": 1,
+                    "status": {"code": 3, "message": "INVALID_ARGUMENT"},
+                },
+                # Destination 2: explicit indices, OK
+                {
+                    "originIndex": 0,
+                    "destinationIndex": 2,
+                    "status": {},
+                    "condition": "ROUTE_EXISTS",
+                    "distanceMeters": 4200,
+                    "duration": "600s",
+                    "staticDuration": "540s",
+                },
+            ]
+            respx.post(
+                "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+            ).mock(return_value=httpx.Response(200, json=matrix_resp))
+
+            gclient = GoogleMapsClient(hc, settings=settings)
+            dests = [
+                {"name": "Dest 0", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]},
+                {"name": "Dest 1", "lat": MILANO_LAMBRATE[0], "lon": MILANO_LAMBRATE[1]},
+                {"name": "Dest 2", "lat": COMO_CENTER[0], "lon": COMO_CENTER[1]},
+            ]
+            res = await gclient.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+
+            assert len(res.legs) == 3
+            assert res.legs[0].status == "ok"
+            assert res.legs[0].distance_m == pytest.approx(1500.0)
+            assert res.legs[0].duration_s == pytest.approx(300.0)
+            assert res.legs[0].traffic_delay_min == pytest.approx(1.0)
+
+            assert res.legs[1].status in {"error", "unreachable"}
+            assert res.legs[1].error == "INVALID_ARGUMENT"
+
+            assert res.legs[2].status == "ok"
+            assert res.legs[2].distance_m == pytest.approx(4200.0)
+
+    # --- TM-11: Google Routes v2 batch chunking (100 for drive, 625 for walk/bike) ---
+
+    @respx.mock
+    async def test_google_routes_chunks_105_destinations_into_two_batches(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            batch_sizes: list[int] = []
+
+            def _handler(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                dests = body["destinations"]
+                batch_sizes.append(len(dests))
+                items: list[dict[str, object]] = []
+                for idx, d in enumerate(dests):
+                    lat = d["waypoint"]["location"]["latLng"]["latitude"]
+                    # Encode dest index uniquely from lat offset
+                    dist_m = round((lat - 45.40) * 1_000_000)
+                    elem: dict[str, object] = {
+                        "status": {},
+                        "condition": "ROUTE_EXISTS",
+                        "distanceMeters": dist_m,
+                        "duration": f"{(idx + 1) * 10}s",
+                        "staticDuration": f"{(idx + 1) * 10}s",
+                    }
+                    if idx > 0:
+                        elem["destinationIndex"] = idx
+                    items.append(elem)
+                return httpx.Response(200, json=items)
+
+            route = respx.post(
+                "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+            ).mock(side_effect=_handler)
+
+            gclient = GoogleMapsClient(hc, settings=settings)
+            destinations = [
+                {
+                    "name": f"POI {i}",
+                    "lat": round(45.40 + (i + 1) * 0.0001, 6),
+                    "lon": 9.19,
+                }
+                for i in range(105)
+            ]
+            res = await gclient.commute_matrix(*MILANO_VIA_TORINO, destinations, mode="drive")
+
+            assert route.call_count == 2
+            assert batch_sizes == [100, 5]
+            assert len(res.legs) == 105
+            assert [leg.destination_name for leg in res.legs] == [f"POI {i}" for i in range(105)]
+            assert res.legs[0].status == "ok"
+            assert res.legs[0].distance_m == pytest.approx(100.0)
+            assert res.legs[99].distance_m == pytest.approx(10_000.0)
+            assert res.legs[100].status == "ok"
+            assert res.legs[100].distance_m == pytest.approx(10_100.0)
+            assert res.legs[104].distance_m == pytest.approx(10_500.0)
+
+    # --- TM-2: HTTP 200 error bodies NEVER poison api_cache ---
+
+    @respx.mock
+    async def test_http_200_error_bodies_never_poison_api_cache(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            gclient = GoogleMapsClient(hc, settings=settings)
+            om_client = OpenMeteoClient(hc)
+            osm_client = OsmClient(hc)
+
+            # 1. Google Geocode HTTP 200 REQUEST_DENIED -> NOT cached
+            geocode_route = respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "REQUEST_DENIED", "error_message": "bad"}),
+                    httpx.Response(
+                        200,
+                        json={
+                            "status": "OK",
+                            "results": [
+                                {
+                                    "formatted_address": "Via Torino 21, Milano",
+                                    "geometry": {
+                                        "location": {
+                                            "lat": MILANO_VIA_TORINO[0],
+                                            "lng": MILANO_VIA_TORINO[1],
+                                        },
+                                        "location_type": "ROOFTOP",
+                                    },
+                                    "address_components": [
+                                        {"long_name": "Milano", "short_name": "Milano", "types": ["locality"]},
+                                    ],
+                                }
+                            ],
+                        },
+                    ),
+                ]
+            )
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.geocode("Via Torino 21, Milano")
+            pts = await gclient.geocode("Via Torino 21, Milano")
+            assert geocode_route.call_count == 2
+            assert len(pts) == 1
+            assert pts[0].comune == "Milano"
+
+            # 2. Google Elevation HTTP 200 OVER_QUERY_LIMIT -> NOT cached
+            elev_route = respx.get("https://maps.googleapis.com/maps/api/elevation/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "OVER_QUERY_LIMIT", "results": []}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": 122.4}]}),
+                ]
+            )
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.get_elevation(*MILANO_VIA_TORINO)
+            elev = await gclient.get_elevation(*MILANO_VIA_TORINO)
+            assert elev_route.call_count == 2
+            assert elev == pytest.approx(122.4)
+
+            # 3. Google Street View Metadata HTTP 200 UNKNOWN_ERROR -> NOT cached
+            sv_route = respx.get("https://maps.googleapis.com/maps/api/streetview/metadata").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "UNKNOWN_ERROR"}),
+                    httpx.Response(200, json={"status": "OK", "pano_id": "PANO_RETRY"}),
+                ]
+            )
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.get_street_view_metadata(*MILANO_VIA_TORINO)
+            sv = await gclient.get_street_view_metadata(*MILANO_VIA_TORINO)
+            assert sv_route.call_count == 2
+            assert sv["pano_id"] == "PANO_RETRY"
+
+            # 4. RL PRIM Radon HTTP 200 {"error": ...} -> NOT cached
+            radon_route = respx.get(
+                "https://www.cartografia.servizirl.it/arcgis/rest/services/PRIM/Prim_wk/MapServer/identify"
+            ).mock(
+                side_effect=[
+                    httpx.Response(200, json={"error": {"code": 500, "message": "Service error"}}),
+                    httpx.Response(200, json={"results": []}),
+                ]
+            )
+            assert await om_client.get_radon(*MILANO_VIA_TORINO) is None
+            radon_ok = await om_client.get_radon(*MILANO_VIA_TORINO)
+            assert radon_route.call_count == 2
+            assert radon_ok is not None
+            assert radon_ok["in_priority_area"] is False
+
+            # 5. Nominatim reverse HTTP 200 {"error": ...} -> NOT cached
+            nom_route = respx.get("https://nominatim.openstreetmap.org/reverse").mock(
+                side_effect=[
+                    httpx.Response(200, json={"error": "Unable to geocode"}),
+                    httpx.Response(
+                        200,
+                        json={
+                            "place_id": 42,
+                            "lat": str(MILANO_VIA_TORINO[0]),
+                            "lon": str(MILANO_VIA_TORINO[1]),
+                            "display_name": "Milano",
+                            "address": {"city": "Milano", "ISO3166-2-lvl6": "IT-MI"},
+                        },
+                    ),
+                ]
+            )
+            pt_err = await osm_client.reverse_geocode(*MILANO_VIA_TORINO)
+            assert "nominatim_no_result" in pt_err.degraded_features
+            pt_ok = await osm_client.reverse_geocode(*MILANO_VIA_TORINO)
+            assert nom_route.call_count == 2
+            assert pt_ok.comune == "Milano"
+
+            # 6. FOSSGIS OSRM HTTP 200 {"code": "NoSegment"} -> NOT cached
+            osrm_url = (
+                "https://routing.openstreetmap.de/routed-car/table/v1/driving/"
+                f"{MILANO_VIA_TORINO[1]:.6f},{MILANO_VIA_TORINO[0]:.6f};"
+                f"{MILANO_GAE_AULENTI[1]:.6f},{MILANO_GAE_AULENTI[0]:.6f}"
+            )
+            osrm_route = respx.get(osrm_url).mock(
+                side_effect=[
+                    httpx.Response(200, json={"code": "NoSegment", "message": "No road"}),
+                    httpx.Response(
+                        200,
+                        json={"code": "Ok", "durations": [[480.0]], "distances": [[3200.0]]},
+                    ),
+                ]
+            )
+            dests = [{"name": "Gae", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]}]
+            with pytest.raises(ValueError, match="NoSegment"):
+                await osm_client._fossgis_osrm_matrix(*MILANO_VIA_TORINO, dests, "drive")
+            osrm_ok = await osm_client._fossgis_osrm_matrix(*MILANO_VIA_TORINO, dests, "drive")
+            assert osrm_route.call_count == 2
+            assert osrm_ok.legs[0].duration_s == pytest.approx(480.0)
+
+    # --- TM-10: Overpass 4-mirror fair budget allocation ---
+
+    @respx.mock
+    async def test_overpass_4_mirror_fair_budget_reaches_fourth_mirror(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = test_settings.model_copy(update={"overpass_total_budget_s": 0.6})
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            attempted: list[str] = []
+
+            async def slow_mirror(request: httpx.Request) -> httpx.Response:
+                attempted.append(str(request.url))
+                await asyncio.sleep(0.5)
+                return httpx.Response(504, text="Gateway Timeout")
+
+            respx.post(OVERPASS_MIRRORS[0]).mock(side_effect=slow_mirror)
+            respx.post(OVERPASS_MIRRORS[1]).mock(side_effect=slow_mirror)
+            respx.post(OVERPASS_MIRRORS[2]).mock(side_effect=slow_mirror)
+            r4 = respx.post(OVERPASS_MIRRORS[3]).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "elements": [
+                            {
+                                "type": "node",
+                                "id": 101,
+                                "lat": MILANO_VIA_TORINO[0] + 0.0002,
+                                "lon": MILANO_VIA_TORINO[1],
+                                "tags": {"shop": "supermarket"},
+                            }
+                        ]
+                    },
+                )
+            )
+
+            client = OsmClient(hc)
+            assert client.overpass_total_budget_s == pytest.approx(0.6)
+            audit = await client.neighborhood_audit(*MILANO_VIA_TORINO, radius_m=500)
+
+            assert attempted == list(OVERPASS_MIRRORS[:3])
+            assert r4.call_count == 1
+            assert audit.provider == "overpass"
+            assert audit.amenity_counts["supermarket_grocery"] == 1
+
+    # --- TM-15: Overpass query coverage, bbox padding, circular clipping, polyline distance ---
+
+    @respx.mock
+    async def test_overpass_circular_clipping_polyline_distance_and_park_relation(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        q = build_overpass_query(*MILANO_VIA_TORINO, radius_m=500)
+        assert 'way["power"="substation"]' in q
+        assert 'relation["leisure"~"^(park|garden)$"]' in q
+        assert "geom;" in q
+
+        # Property at MILANO_VIA_TORINO; radius_m=500
+        lat0, lon0 = MILANO_VIA_TORINO
+        # ~25m north of property (0.000225 deg lat ~ 25m)
+        # Motorway runs E-W from 800m west to 800m east, with midpoint shifted ~400m east!
+        motorway_lat = lat0 + 0.000225
+        elements = {
+            "elements": [
+                # 1. Node at ~620m (outside 500m radius circle, inside square bbox corner) -> MUST BE CLIPPED!
+                {
+                    "type": "node",
+                    "id": 1,
+                    "lat": lat0 + 0.0040,
+                    "lon": lon0 + 0.0056,
+                    "tags": {"shop": "supermarket"},
+                },
+                # 2. Long motorway way whose center is ~400m away, but polyline passes ~25m from property!
+                {
+                    "type": "way",
+                    "id": 2,
+                    "center": {"lat": motorway_lat, "lon": lon0 + 0.0051},
+                    "geometry": [
+                        {"lat": motorway_lat, "lon": lon0 - 0.0020},
+                        {"lat": motorway_lat, "lon": lon0 + 0.0122},
+                    ],
+                    "tags": {"highway": "motorway"},
+                },
+                # 3. Park relation (center at ~150m)
+                {
+                    "type": "relation",
+                    "id": 3,
+                    "center": {"lat": lat0 + 0.00135, "lon": lon0},
+                    "tags": {"leisure": "park", "name": "Parco Sempione"},
+                },
+                # 4. Substation way (geometry ~50m away)
+                {
+                    "type": "way",
+                    "id": 4,
+                    "geometry": [
+                        {"lat": lat0 - 0.00045, "lon": lon0 - 0.0001},
+                        {"lat": lat0 - 0.00045, "lon": lon0 + 0.0001},
+                    ],
+                    "tags": {"power": "substation"},
+                },
+            ]
+        }
+        route = respx.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(200, json=elements)
+        )
+
+        client = OsmClient(http_client)
+        audit = await client.neighborhood_audit(lat0, lon0, radius_m=500)
+
+        # Verify grid-snapped query bbox was padded by 75m (~575m vs 500m)
+        sent_query = route.calls[0].request.content.decode("utf-8")
+        assert f"{round(lat0, 3) - 575 / 111_320.0:.5f}" in sent_query
+
+        # Corner supermarket (>500m) MUST be filtered out
+        assert audit.amenity_counts["supermarket_grocery"] == 0
+        # Park relation MUST be counted
+        assert audit.amenity_counts["park_green"] == 1
+        # Motorway polyline passes ~25m away (not 400m center!), triggering -35 penalty (<100m)
+        assert audit.nearest_nuisances_m["motorway_trunk"] < 35.0
+        motorway_pen = next(
+            p for p in audit.quietness_penalties if p["factor"] == "motorway_trunk"
+        )
+        assert motorway_pen["penalty"] == pytest.approx(35.0)
+        # Substation way MUST be counted as power_infra
+        assert audit.nuisance_counts["power_infra"] == 1
+        assert audit.nearest_nuisances_m["power_infra"] < 60.0
+
+    # --- DRIFT-1 & TM-16: CLOSED_PERMANENTLY skip, rated_places, drop OSM attribution on fail ---
+
+    @respx.mock
+    async def test_google_places_closed_skip_rated_places_and_drop_osm_attr_on_overpass_fail(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            for mirror in OVERPASS_MIRRORS:
+                respx.post(mirror).mock(return_value=httpx.Response(504, text="Timeout"))
+
+            respx.post("https://places.googleapis.com/v1/places:searchNearby").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "places": [
+                            {
+                                "id": "closed_1",
+                                "displayName": {"text": "Closed Market"},
+                                "location": {
+                                    "latitude": MILANO_VIA_TORINO[0] + 0.0003,
+                                    "longitude": MILANO_VIA_TORINO[1],
+                                },
+                                "primaryType": "supermarket",
+                                "types": ["supermarket"],
+                                "businessStatus": "CLOSED_PERMANENTLY",
+                                "rating": 4.9,
+                                "userRatingCount": 900,
+                            },
+                            {
+                                "id": "open_far",
+                                "displayName": {"text": "Farmacia Centrale"},
+                                "location": {
+                                    "latitude": MILANO_VIA_TORINO[0] + 0.0020,
+                                    "longitude": MILANO_VIA_TORINO[1],
+                                },
+                                "primaryType": "pharmacy",
+                                "types": ["pharmacy"],
+                                "businessStatus": "OPERATIONAL",
+                                "rating": 4.5,
+                                "userRatingCount": 120,
+                            },
+                            {
+                                "id": "open_near",
+                                "displayName": {"text": "Parco Solari"},
+                                "location": {
+                                    "latitude": MILANO_VIA_TORINO[0] + 0.0008,
+                                    "longitude": MILANO_VIA_TORINO[1],
+                                },
+                                "primaryType": "park",
+                                "types": ["park"],
+                                "businessStatus": "OPERATIONAL",
+                                "rating": 4.8,
+                                "userRatingCount": 850,
+                            },
+                        ]
+                    },
+                )
+            )
+
+            service = MapsService(hc, settings=settings)
+            audit = await service.neighborhood_audit(
+                *MILANO_VIA_TORINO,
+                radius_m=500,
+                include_ratings=True,
+            )
+
+            assert audit.provider == "google_maps+static_airports"
+            assert audit.amenity_counts.get("supermarket_grocery", 0) == 0
+            assert audit.amenity_counts["pharmacy_clinic"] == 1
+            assert audit.amenity_counts["park_green"] == 1
+            assert ATTRIBUTIONS["osm"] not in audit.attributions
+            assert ATTRIBUTIONS["google_maps"] in audit.attributions
+
+            assert len(audit.rated_places) == 2
+            assert [p["name"] for p in audit.rated_places] == [
+                "Parco Solari",
+                "Farmacia Centrale",
+            ]
+            assert audit.rated_places[0]["primary_type"] == "park"
+            assert audit.rated_places[0]["rating"] == pytest.approx(4.8)
+            assert audit.rated_places[0]["user_rating_count"] == 850
+            assert audit.rated_places[0]["distance_m"] < audit.rated_places[1]["distance_m"]
+
+            # Without include_ratings, rated_places stays empty
+            audit_no_ratings = await service.neighborhood_audit(
+                *MILANO_VIA_TORINO,
+                radius_m=500,
+                include_ratings=False,
+            )
+            assert audit_no_ratings.rated_places == []
+
+    # --- TM-18: Google Geocode bounds bias + limit after Lombardia filter + elevation guard ---
+
+    @respx.mock
+    async def test_google_geocode_bounds_bias_and_limit_after_lombardia_filter(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            route = respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "status": "OK",
+                        "results": [
+                            # Result 0: Rome (outside Lombardia)
+                            {
+                                "place_id": "rome_1",
+                                "formatted_address": "Via Roma 1, Roma",
+                                "geometry": {
+                                    "location": {"lat": 41.9028, "lng": 12.4964},
+                                    "location_type": "ROOFTOP",
+                                },
+                                "address_components": [
+                                    {"long_name": "Roma", "short_name": "Roma", "types": ["locality"]},
+                                ],
+                            },
+                            # Result 1: Milano (inside Lombardia)
+                            {
+                                "place_id": "milano_1",
+                                "formatted_address": "Via Roma 1, Milano",
+                                "geometry": {
+                                    "location": {
+                                        "lat": MILANO_VIA_TORINO[0],
+                                        "lng": MILANO_VIA_TORINO[1],
+                                    },
+                                    "location_type": "ROOFTOP",
+                                },
+                                "address_components": [
+                                    {"long_name": "Milano", "short_name": "Milano", "types": ["locality"]},
+                                    {"long_name": "Milano", "short_name": "MI", "types": ["administrative_area_level_2"]},
+                                ],
+                            },
+                        ],
+                    },
+                )
+            )
+            gclient = GoogleMapsClient(hc, settings=settings)
+            pts = await gclient.geocode("Via Roma 1", limit=1)
+
+            min_lat, min_lon, max_lat, max_lon = LOMBARDIA_BOUNDS
+            expected_bounds = f"{min_lat},{min_lon}|{max_lat},{max_lon}"
+            assert route.calls[0].request.url.params["bounds"] == expected_bounds
+            assert len(pts) == 1
+            assert pts[0].comune == "Milano"
+            assert pts[0].provincia == "MI"
+
+    @respx.mock
+    async def test_google_elevation_malformed_payload_falls_back_to_open_meteo(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            respx.post("https://airquality.googleapis.com/v1/currentConditions:lookup").mock(
+                return_value=httpx.Response(200, json={"indexes": [], "pollutants": []})
+            )
+            respx.get("https://solar.googleapis.com/v1/buildingInsights:findClosest").mock(
+                return_value=httpx.Response(200, json={"solarPotential": {}})
+            )
+            respx.get("https://maps.googleapis.com/maps/api/streetview/metadata").mock(
+                return_value=httpx.Response(200, json={"status": "ZERO_RESULTS"})
+            )
+            # Malformed Google Elevation response: OK status but missing 'elevation' key!
+            respx.get("https://maps.googleapis.com/maps/api/elevation/json").mock(
+                return_value=httpx.Response(200, json={"status": "OK", "results": [{}]})
+            )
+            respx.get("https://api.open-meteo.com/v1/elevation").mock(
+                return_value=httpx.Response(200, json={"elevation": [125.5]})
+            )
+
+            service = MapsService(hc, settings=settings)
+            env = await service.environment_check(*MILANO_VIA_TORINO, include_radon=False)
+
+            assert env.provider_summary["elevation"] == "open_meteo"
+            assert env.elevation_m == pytest.approx(125.5)
+            assert any("google_elevation_fallback" in f for f in env.degraded_features)
+
+    # --- TM-20 & TM-21 & DRIFT-14 ---
+
+    def test_parse_nominatim_address_provincia_di_without_iso_code(self) -> None:
+        parsed_bg = parse_nominatim_address(
+            {"city": "Bergamo", "county": "Provincia di Bergamo"}
+        )
+        assert parsed_bg["provincia"] == "BG"
+
+        parsed_mi = parse_nominatim_address(
+            {"city": "Milano", "county": "Città metropolitana di Milano"}
+        )
+        assert parsed_mi["provincia"] == "MI"
+
+    async def test_nominatim_geocode_rejects_empty_effective_structured_params(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        client = OsmClient(http_client)
+        with pytest.raises(ValueError, match=r"structured|recognized|Nominatim"):
+            await client.geocode("", structured={"unknown_field": "Bergamo"})
+        with pytest.raises(ValueError, match=r"structured|recognized|Nominatim"):
+            await client.geocode("", structured={"city": "   "})
+
+    @respx.mock
+    async def test_valhalla_non_mapping_falls_back_to_osrm_and_osrm_guards_null_rows(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        # Valhalla returns non-mapping JSON list -> cleanly falls back to OSRM
+        respx.post("https://valhalla1.openstreetmap.de/sources_to_targets").mock(
+            return_value=httpx.Response(200, json=["unexpected", "list"])
+        )
+        osrm_url = (
+            "https://routing.openstreetmap.de/routed-car/table/v1/driving/"
+            f"{MILANO_VIA_TORINO[1]:.6f},{MILANO_VIA_TORINO[0]:.6f};"
+            f"{MILANO_GAE_AULENTI[1]:.6f},{MILANO_GAE_AULENTI[0]:.6f}"
+        )
+        # OSRM returns null rows inside durations/distances -> no TypeError, leg unreachable
+        respx.get(osrm_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={"code": "Ok", "durations": [None], "distances": [None]},
+            )
+        )
+
+        client = OsmClient(http_client)
+        res = await client.commute_matrix(
+            *MILANO_VIA_TORINO,
+            [{"name": "Gae", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]}],
+            mode="drive",
+        )
+        assert res.provider == "fossgis_osrm"
+        assert "valhalla_fallback_to_fossgis_osrm" in res.degraded_features
+        assert len(res.legs) == 1
+        assert res.legs[0].status == "unreachable"
+
+    def test_provider_status_labels_aligned_with_environment_check(
+        self,
+        http_client: HttpClient,
+        test_settings: Settings,
+    ) -> None:
+        zero_key_status = MapsService(http_client, settings=test_settings).provider_status()
+        assert zero_key_status["providers"]["street_view"] == "deep_link_only"
+        assert zero_key_status["providers"]["radon"] == "rl_prim"
+
+        google_status = MapsService(
+            http_client, settings=_google_settings(test_settings)
+        ).provider_status()
+        assert google_status["providers"]["street_view"] == "google_maps"
+        assert google_status["providers"]["radon"] == "rl_prim"
+
+    @respx.mock
+    async def test_rl_prim_radon_logs_failure_at_debug(
+        self,
+        http_client: HttpClient,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        respx.get(
+            "https://www.cartografia.servizirl.it/arcgis/rest/services/PRIM/Prim_wk/MapServer/identify"
+        ).mock(side_effect=httpx.ReadTimeout("radon timeout"))
+
+        client = OpenMeteoClient(http_client)
+        with caplog.at_level(logging.DEBUG, logger="case_lombardia_mcp.maps.open_meteo"):
+            result = await client.get_radon(*MILANO_VIA_TORINO)
+        assert result is None
+        assert any("radon" in rec.getMessage().lower() for rec in caplog.records)
+
+
+class TestMapsCancellationPropagation:
+    async def test_neighborhood_audit_propagates_cancelled_error(
+        self,
+        http_client: HttpClient,
+        test_settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        service = MapsService(http_client, settings=_google_settings(test_settings))
+
+        async def _ok_overpass(*args: object, **kwargs: object) -> object:
+            from case_lombardia_mcp.models import NeighborhoodAudit
+
+            return NeighborhoodAudit(
+                lat=MILANO_VIA_TORINO[0],
+                lon=MILANO_VIA_TORINO[1],
+                radius_m=700,
+                provider="overpass",
+            )
+
+        async def _cancel(*args: object, **kwargs: object) -> object:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(service.osm, "neighborhood_audit", _ok_overpass)
+        monkeypatch.setattr(service.google, "places_nearby", _cancel)
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.neighborhood_audit(*MILANO_VIA_TORINO)
+
+        # Also verify cancellation from the Overpass branch propagates
+        async def _ok_google(*args: object, **kwargs: object) -> list[dict[str, object]]:
+            return []
+
+        monkeypatch.setattr(service.osm, "neighborhood_audit", _cancel)
+        monkeypatch.setattr(service.google, "places_nearby", _ok_google)
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.neighborhood_audit(*MILANO_VIA_TORINO)
+
+    async def test_environment_check_propagates_cancelled_error(
+        self,
+        http_client: HttpClient,
+        test_settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        service = MapsService(http_client, settings=test_settings)
+
+        async def _cancel(*args: object, **kwargs: object) -> object:
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(service, "_resolve_air_quality", _cancel)
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.environment_check(*MILANO_VIA_TORINO, include_radon=False)

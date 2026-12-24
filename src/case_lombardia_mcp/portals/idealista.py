@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import re
 import time
 from typing import Any
@@ -12,7 +11,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError, make_cache_key
-from case_lombardia_mcp.lombardia import PROVINCES, resolve_province
+from case_lombardia_mcp.lombardia import PROVINCES, lookup_lombardia_comune, resolve_province
 from case_lombardia_mcp.models import (
     CoordPrecision,
     Listing,
@@ -33,6 +32,8 @@ from case_lombardia_mcp.portals.base import (
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_json_ld_listings,
+    parse_json_ld_payload,
     slugify_location,
 )
 
@@ -80,6 +81,12 @@ def build_idealista_search_url(query: SearchQuery) -> str:
     section = sale_sec if query.contract_type == "sale" else rent_sec
 
     prov_info = resolve_province(query.provincia) if query.provincia else None
+    if prov_info is None and query.comune:
+        found_com = lookup_lombardia_comune(query.comune)
+        if found_com is not None:
+            prov_info = PROVINCES[found_com[0]]
+        else:
+            prov_info = resolve_province(query.comune)
     if query.comune:
         com_slug = slugify_location(query.comune)
         if prov_info is not None:
@@ -247,100 +254,17 @@ def parse_idealista_json(payload: Any, *, default_url: str | None = None) -> lis
 
 
 def _parse_idealista_ld_node(node: dict[str, Any], *, default_url: str | None = None) -> list[Listing]:
-    out: list[Listing] = []
-    candidates = node["@graph"] if isinstance(node.get("@graph"), list) else [node]
-    for item in candidates:
-        if not isinstance(item, dict):
-            continue
-        node_type = str(item.get("@type") or "").lower()
-        if not any(
-            t in node_type
-            for t in (
-                "apartment",
-                "residence",
-                "house",
-                "singlefamilyresidence",
-                "realestatelisting",
-                "product",
-                "offer",
-            )
-        ):
-            continue
-        offers = item.get("offers") if isinstance(item.get("offers"), dict) else {}
-        addr = item.get("address") if isinstance(item.get("address"), dict) else {}
-        geo = item.get("geo") if isinstance(item.get("geo"), dict) else {}
-        floor_size = item.get("floorSize") if isinstance(item.get("floorSize"), dict) else {}
-
-        url = str(item.get("url") or offers.get("url") or default_url or "")
-        m = _IDEALISTA_ID_RE.search(url)
-        raw_id = m.group(1) if m else item.get("identifier") or item.get("@id")
-        if raw_id is None:
-            continue
-
-        lat = parse_coord(geo.get("latitude"), is_lat=True)
-        lon = parse_coord(geo.get("longitude"), is_lat=False)
-        address_raw = str(addr.get("streetAddress") or "").strip() or None
-        coord_precision: CoordPrecision = "none"
-        if lat is not None and lon is not None:
-            coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
-
-        images_raw = item.get("image")
-        photos: list[str] = []
-        if isinstance(images_raw, list):
-            photos = [u for u in images_raw if isinstance(u, str) and u.startswith("http")]
-        elif isinstance(images_raw, str) and images_raw.startswith("http"):
-            photos = [images_raw]
-
-        comune = str(addr.get("addressLocality") or "").strip() or None
-        provincia = normalize_provincia(addr.get("addressRegion") or comune)
-
-        out.append(
-            Listing(
-                portal="idealista",
-                portal_listing_id=str(raw_id),
-                url=url,
-                contract_type=normalize_contract_type(url, default="sale"),
-                property_type=normalize_property_type(node_type or item.get("name"), default="apartment"),
-                status="active",
-                title=str(item.get("name") or "").strip(),
-                description=str(item.get("description") or "").strip(),
-                price_eur=parse_italian_number(offers.get("price") or item.get("price")),
-                sqm=parse_italian_number(
-                    floor_size.get("value") if floor_size else item.get("floorSize")
-                ),
-                rooms=parse_italian_int(item.get("numberOfRooms")),
-                bathrooms=parse_italian_int(
-                    item.get("numberOfBathroomsTotal") or item.get("numberOfFullBathrooms")
-                ),
-                provincia=provincia,
-                comune=comune,
-                address_raw=address_raw,
-                lat=lat,
-                lon=lon,
-                coord_precision=coord_precision,
-                photos=photos,
-                raw_payload=item,
-            )
-        )
-    return out
+    return parse_json_ld_payload(
+        node, portal="idealista", default_url=default_url, id_regex=_IDEALISTA_ID_RE
+    )
 
 
 def parse_idealista_html(html: str, *, default_url: str | None = None) -> list[Listing]:
     """Parse saved Idealista.it HTML (JSON-LD primary + basic DOM fallback) into canonical Listings."""
     soup = BeautifulSoup(html, "html.parser")
-    listings: list[Listing] = []
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw_text = script.string or script.get_text()
-        if not raw_text or not raw_text.strip():
-            continue
-        try:
-            data = json.loads(raw_text)
-        except ValueError:
-            continue
-        blocks = data if isinstance(data, list) else [data]
-        for block in blocks:
-            if isinstance(block, dict):
-                listings.extend(_parse_idealista_ld_node(block, default_url=default_url))
+    listings = parse_json_ld_listings(
+        soup, portal="idealista", default_url=default_url, id_regex=_IDEALISTA_ID_RE
+    )
     if listings:
         return listings
 
@@ -430,7 +354,11 @@ class IdealistaAdapter:
             return query.lat, query.lon
         prov = resolve_province(query.provincia) if query.provincia else None
         if prov is None and query.comune:
-            prov = resolve_province(query.comune)
+            found_com = lookup_lombardia_comune(query.comune)
+            if found_com is not None:
+                prov = PROVINCES[found_com[0]]
+            else:
+                prov = resolve_province(query.comune)
         if prov is not None:
             return prov.capoluogo_lat, prov.capoluogo_lon
         mi = PROVINCES["MI"]
@@ -461,8 +389,8 @@ class IdealistaAdapter:
             form["minSize"] = str(query.min_sqm)
         if query.max_sqm is not None:
             form["maxSize"] = str(query.max_sqm)
-        if query.min_rooms is not None:
-            form["bedrooms"] = str(query.min_rooms)
+        # Do NOT map Italian `min_rooms` (locali) to Idealista exact-match `bedrooms`;
+        # room/seller filters are enforced accurately via `apply_post_filters(..., include_core_filters=True)`.
         if query.min_bathrooms is not None:
             form["bathrooms"] = str(query.min_bathrooms)
         return form
@@ -471,7 +399,6 @@ class IdealistaAdapter:
         self, query: SearchQuery, search_url: str
     ) -> PortalSearchOutput:
         form = self._build_v35_form(query)
-        cache_key: str | None = None
         data: Any = None
         if self.http_client.db is not None:
             cache_key = make_cache_key("idealista", "v35_search", IDEALISTA_SEARCH_URL, body=form)
@@ -479,47 +406,34 @@ class IdealistaAdapter:
 
         if data is None:
             token = await self._get_access_token(force_refresh=False)
-            resp = await self.http_client.request(
-                "POST",
-                IDEALISTA_SEARCH_URL,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/json",
-                },
-                data=form,
-            )
-            # Single 401 refresh retry
-            if resp.status_code == 401:
-                token = await self._get_access_token(force_refresh=True)
-                resp = await self.http_client.request(
-                    "POST",
+            try:
+                data = await self.http_client.post_json(
                     IDEALISTA_SEARCH_URL,
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Accept": "application/json",
-                    },
+                    headers={"Authorization": f"Bearer {token}"},
                     data=form,
+                    cache_provider="idealista",
+                    cache_operation="v35_search",
+                    cache_ttl_seconds=IDEALISTA_CACHE_TTL_S,
                 )
-            data = self.http_client._parse_json_response(
-                resp,
-                url=IDEALISTA_SEARCH_URL,
-                allow_text_plain_json=False,
-                raise_for_status=True,
-            )
-            if cache_key is not None and self.http_client.db is not None:
-                await self.http_client.db.set_cache(
-                    cache_key,
-                    "idealista",
-                    "v35_search",
-                    data,
-                    ttl_seconds=IDEALISTA_CACHE_TTL_S,
+            except RedactedHttpError as exc:
+                if exc.status_code != 401:
+                    raise
+                # Single 401 refresh retry
+                token = await self._get_access_token(force_refresh=True)
+                data = await self.http_client.post_json(
+                    IDEALISTA_SEARCH_URL,
+                    headers={"Authorization": f"Bearer {token}"},
+                    data=form,
+                    cache_provider="idealista",
+                    cache_operation="v35_search",
+                    cache_ttl_seconds=IDEALISTA_CACHE_TTL_S,
                 )
 
         raw_elements = data.get("elementList") if isinstance(data, dict) else []
         fetched_count = len(raw_elements) if isinstance(raw_elements, list) else 0
         total_available = parse_italian_int(data.get("total")) if isinstance(data, dict) else None
         parsed = parse_idealista_json(data)
-        matched = apply_post_filters(parsed, query)
+        matched = apply_post_filters(parsed, query, include_core_filters=True)
         returned = matched[: query.limit]
 
         return PortalSearchOutput(
@@ -567,7 +481,7 @@ class IdealistaAdapter:
             )
             is not None
         ]
-        matched = apply_post_filters(parsed, query)
+        matched = apply_post_filters(parsed, query, include_core_filters=True)
         return PortalSearchOutput(
             portal=self.portal_name,
             listings=matched[: query.limit],
@@ -586,30 +500,39 @@ class IdealistaAdapter:
     async def search(self, query: SearchQuery) -> PortalSearchOutput:
         """Search via Official OAuth2 v3.5 -> Apify -> honest Cloudflare deep_link_only."""
         search_url = self.build_search_url(query)
+        prior_warnings: list[str] = []
         if self.has_official_credentials:
             try:
                 return await self._search_official_v35(query, search_url)
             except (RedactedHttpError, ValueError) as exc:
-                return PortalSearchOutput(
-                    portal=self.portal_name,
-                    listings=[],
-                    status=PortalStatus(
+                warn = f"Idealista Official API degraded: {exc}"
+                if not self.apify.is_configured:
+                    return PortalSearchOutput(
                         portal=self.portal_name,
-                        status="deep_link_only",
-                        backend="idealista_official_v35",
-                        reason=f"Idealista Official API v3.5 error — degraded to deep-link ({exc})",
-                        search_url=search_url,
-                        how_to_enable="Verify IDEALISTA_API_KEY/SECRET quota or import HTML/JSON via import_listings.",
+                        listings=[],
+                        status=PortalStatus(
+                            portal=self.portal_name,
+                            status="deep_link_only",
+                            backend="idealista_official_v35",
+                            reason=f"Idealista Official API v3.5 error — degraded to deep-link ({exc})",
+                            search_url=search_url,
+                            how_to_enable=(
+                                "Verify IDEALISTA_API_KEY/SECRET quota or import HTML/JSON via import_listings."
+                            ),
+                            fetched_count=0,
+                        ),
                         fetched_count=0,
-                    ),
-                    fetched_count=0,
-                    matched_count=0,
-                    warnings=[f"Idealista Official API degraded: {exc}"],
-                )
+                        matched_count=0,
+                        warnings=[warn],
+                    )
+                prior_warnings.append(f"{warn}; falling back to Apify")
 
         if self.apify.is_configured:
             try:
-                return await self._search_apify(query, search_url)
+                out = await self._search_apify(query, search_url)
+                if prior_warnings:
+                    out.warnings = [*prior_warnings, *out.warnings]
+                return out
             except (RedactedHttpError, ValueError) as exc:
                 return PortalSearchOutput(
                     portal=self.portal_name,
@@ -625,7 +548,7 @@ class IdealistaAdapter:
                     ),
                     fetched_count=0,
                     matched_count=0,
-                    warnings=[f"Idealista Apify degraded: {exc}"],
+                    warnings=[*prior_warnings, f"Idealista Apify degraded: {exc}"],
                 )
 
         return PortalSearchOutput(

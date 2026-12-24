@@ -108,62 +108,64 @@ async def test_mcp_stdio_handshake_18_tools_and_scope_exclusions(tmp_path: Path)
         env=env,
     )
 
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            init_res = await session.initialize()
-            assert init_res.server_info.name == "case-lombardia-mcp"
+    async with (
+        stdio_client(params) as (read_stream, write_stream),
+        ClientSession(read_stream, write_stream) as session,
+    ):
+        init_res = await session.initialize()
+        assert init_res.server_info.name == "case-lombardia-mcp"
 
-            tools_res = await session.list_tools()
-            tools = list(tools_res.tools)
-            names = [t.name for t in tools]
+        tools_res = await session.list_tools()
+        tools = list(tools_res.tools)
+        names = [t.name for t in tools]
 
-            assert len(tools) == 18
-            assert set(names) == set(EXPECTED_TOOL_NAMES)
-            assert names == list(EXPECTED_TOOL_NAMES)
+        assert len(tools) == 18
+        assert set(names) == set(EXPECTED_TOOL_NAMES)
+        assert names == list(EXPECTED_TOOL_NAMES)
 
-            # Verify valid JSON Schema and AC-8 zero FTTH / TPL leakage
-            for tool in tools:
-                schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None)
-                assert isinstance(schema, dict), f"Tool {tool.name} missing JSON schema"
-                assert schema.get("type") == "object"
-                assert "properties" in schema
+        # Verify valid JSON Schema and AC-8 zero FTTH / TPL leakage
+        for tool in tools:
+            schema = getattr(tool, "input_schema", None) or getattr(tool, "inputSchema", None)
+            assert isinstance(schema, dict), f"Tool {tool.name} missing JSON schema"
+            assert schema.get("type") == "object"
+            assert "properties" in schema
 
-                blob = json.dumps(
-                    {
-                        "name": tool.name,
-                        "description": tool.description or "",
-                        "schema": schema,
-                    },
-                    ensure_ascii=False,
-                ).lower()
-                for token in _FORBIDDEN_SCOPE_TOKENS:
-                    assert not re.search(rf"\b{re.escape(token)}\b", blob), (
-                        f"Tool {tool.name} leaked forbidden excluded-scope token {token!r}"
-                    )
-
-            # AC-8 runtime check: maps_commute_matrix(mode="transit") -> clean error citing tpl-lombardia-mcp
-            transit_res = await session.call_tool(
-                "maps_commute_matrix",
-                arguments={
-                    "origin_lat": 45.4642,
-                    "origin_lon": 9.1900,
-                    "destinations": [{"name": "Centrale", "lat": 45.4859, "lon": 9.2043}],
-                    "mode": "transit",
+            blob = json.dumps(
+                {
+                    "name": tool.name,
+                    "description": tool.description or "",
+                    "schema": schema,
                 },
-            )
-            assert transit_res.is_error is True
-            err_text = _extract_error_text(transit_res)
-            assert "tpl-lombardia-mcp" in err_text
+                ensure_ascii=False,
+            ).lower()
+            for token in _FORBIDDEN_SCOPE_TOKENS:
+                assert not re.search(rf"\b{re.escape(token)}\b", blob), (
+                    f"Tool {tool.name} leaked forbidden excluded-scope token {token!r}"
+                )
 
-            # Secret hygiene check via real MCP tool call: system_status_and_sync
-            status_res = await session.call_tool("system_status_and_sync", arguments={})
-            assert status_res.is_error is not True
-            status_payload = _extract_tool_json_payload(status_res)
-            assert status_payload["server"] == "case-lombardia-mcp"
-            assert status_payload["configured_env_vars"]["GOOGLE_MAPS_API_KEY"] is True
-            assert status_payload["configured_env_vars"]["APIFY_TOKEN"] is False
-            serialized = json.dumps(status_payload)
-            assert dummy_secret not in serialized
+        # AC-8 runtime check: maps_commute_matrix(mode="transit") -> clean error citing tpl-lombardia-mcp
+        transit_res = await session.call_tool(
+            "maps_commute_matrix",
+            arguments={
+                "origin_lat": 45.4642,
+                "origin_lon": 9.1900,
+                "destinations": [{"name": "Centrale", "lat": 45.4859, "lon": 9.2043}],
+                "mode": "transit",
+            },
+        )
+        assert transit_res.is_error is True
+        err_text = _extract_error_text(transit_res)
+        assert "tpl-lombardia-mcp" in err_text
+
+        # Secret hygiene check via real MCP tool call: system_status_and_sync
+        status_res = await session.call_tool("system_status_and_sync", arguments={})
+        assert status_res.is_error is not True
+        status_payload = _extract_tool_json_payload(status_res)
+        assert status_payload["server"] == "case-lombardia-mcp"
+        assert status_payload["configured_env_vars"]["GOOGLE_MAPS_API_KEY"] is True
+        assert status_payload["configured_env_vars"]["APIFY_TOKEN"] is False
+        serialized = json.dumps(status_payload)
+        assert dummy_secret not in serialized
 
 
 # ---------------------------------------------------------------------------
@@ -713,4 +715,919 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
         {"action": "save", "cluster_id": "clu-mcp-sl-new", "notes": "Nuovo"},
     )
     assert sl_new["item"]["status"] == "shortlisted"
+
+
+# ---------------------------------------------------------------------------
+# 4. Full 18-Tool MCP Invocation Coverage & Wave 3 Regression Suite
+# ---------------------------------------------------------------------------
+
+
+async def _call_server_tool(server: Any, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    raw = await server.call_tool(tool_name, args)
+    if isinstance(raw, tuple):
+        if len(raw) >= 2 and isinstance(raw[1], dict):
+            return raw[1]
+        blocks = raw[0]
+        if blocks and hasattr(blocks[0], "text"):
+            return json.loads(blocks[0].text)
+    if isinstance(raw, list) and raw and hasattr(raw[0], "text"):
+        return json.loads(raw[0].text)
+    return _extract_tool_json_payload(raw)
+
+
+class _FullMockTerritorial:
+    """Deterministic stub TerritorialService capturing call kwargs (including contract_type)."""
+
+    def __init__(self) -> None:
+        self.valuation_calls: list[dict[str, Any]] = []
+
+    async def lookup_parcel(self, lat: float, lon: float, **_kw: Any) -> CadastreInfo:
+        return CadastreInfo(
+            lat=lat,
+            lon=lon,
+            codice_belfiore="F205",
+            foglio=389,
+            particella="97",
+            provincia="MI",
+            comune="Milano",
+            parcel_area_sqm=2500.0,
+            attributions=["Agenzia delle Entrate – Cartografia Catastale (CC-BY 4.0)"],
+        )
+
+    async def get_valuation(self, **kw: Any) -> OmiValuation:
+        self.valuation_calls.append(dict(kw))
+        ctype = kw.get("contract_type", "sale")
+        asking = kw.get("asking_price_eur")
+        sqm = kw.get("sqm")
+        omi_mid = 20.0 if ctype == "rent" else 5000.0
+        ask_per_sqm = (asking / sqm) if (asking and sqm) else None
+        ratio = round(ask_per_sqm / omi_mid, 3) if ask_per_sqm is not None else None
+        return OmiValuation(
+            semestre="20261",
+            contract_type=ctype,
+            codice_catastale="F205",
+            comune="Milano",
+            provincia="MI",
+            prov_omi="MI",
+            zona="B12",
+            asking_price_eur=asking,
+            sqm=sqm,
+            asking_price_per_sqm=ask_per_sqm,
+            omi_mid_eur_sqm=omi_mid,
+            fair_price_ratio=ratio,
+            fairness_verdict="fair" if (ratio is not None and 0.85 <= ratio <= 1.15) else "overpriced",
+            attributions=["Agenzia delle Entrate – OMI (CC-BY 4.0)"],
+        )
+
+    async def assess_hydro(self, lat: float, lon: float, **_kw: Any) -> HydroHazard:
+        return HydroHazard(lat=lat, lon=lon, comune="Milano", risk_tier="low")
+
+    async def assess_seismic(self, lat: float | None = None, lon: float | None = None, **_kw: Any) -> SeismicHazard:
+        return SeismicHazard(
+            lat=lat,
+            lon=lon,
+            cod_istat="015146",
+            comune="Milano",
+            provincia="MI",
+            zona_sismica="3",
+            ag_max_comune=0.056,
+            ag_point=0.051,
+        )
+
+    async def assess_hazards(self, lat: float, lon: float, **kw: Any) -> Any:
+        from case_lombardia_mcp.models import HazardAssessment
+
+        return HazardAssessment(
+            scope=kw.get("scope", "all"),
+            lat=lat,
+            lon=lon,
+            hydro=await self.assess_hydro(lat, lon),
+            seismic=await self.assess_seismic(lat=lat, lon=lon),
+            overall_risk_tier="moderate",
+        )
+
+
+class _FullMockMaps(_FastStubMaps):
+    async def reverse_geocode(self, lat: float, lon: float, **_kw: Any) -> GeoPoint:
+        return GeoPoint(
+            lat=lat,
+            lon=lon,
+            formatted_address="Piazza del Duomo, Milano, MI",
+            comune="Milano",
+            provincia="MI",
+            precision="exact",
+            provider="nominatim",
+        )
+
+
+class _FullMockPortals(_StubPortalRegistry):
+    class _StubSubito:
+        async def get_listing_by_urn(self, urn: str) -> Listing:
+            return Listing(
+                portal="subito",
+                portal_listing_id=urn,
+                url="https://www.subito.it/appartamenti/test-subito-urn.htm",
+                contract_type="sale",
+                property_type="apartment",
+                title="Bilocale Test URN",
+                description="Luminoso piano alto",
+                price_eur=250_000,
+                sqm=60.0,
+                rooms=2,
+                floor_raw="5 su 5",
+                ape_class="a+",
+                provincia="MI",
+                comune="Milano",
+                lat=45.465,
+                lon=9.190,
+                coord_precision="exact",
+            )
+
+    def __init__(self) -> None:
+        self.subito = self._StubSubito()
+
+    async def resolve_location(self, **kw: Any) -> dict[str, Any]:
+        return {
+            "provincia": {"sigla": "MI", "name": "Milano"},
+            "comune": kw.get("comune"),
+            "zone": kw.get("zone"),
+            "property_type": kw.get("property_type"),
+            "subito": {"istat_code": "015146"},
+            "immobiliare_matches": [{"label": "Milano"}],
+            "milano_zones": {"centro": "1"},
+            "all_provinces": [],
+            "search_urls": {"subito": "https://www.subito.it/"},
+        }
+
+
+@pytest.mark.asyncio
+async def test_core20_all_18_mcp_tools_callable_via_call_tool(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-20: Invoke ALL 18 MCP tools through server.call_tool and verify valid responses."""
+    territorial = _FullMockTerritorial()
+    maps = _FullMockMaps()
+    portals = _FullMockPortals()
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=portals,  # type: ignore[arg-type]
+        territorial=territorial,  # type: ignore[arg-type]
+        maps=maps,  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    invoked: set[str] = set()
+
+    # 1. search_listings
+    r1 = await _call_server_tool(server, "search_listings", {"comune": "Milano", "provincia": "MI"})
+    invoked.add("search_listings")
+    assert len(r1["clusters"]) == 1
+    cid = r1["clusters"][0]["cluster_id"]
+
+    # 2. inspect_tracked_properties
+    r2 = await _call_server_tool(server, "inspect_tracked_properties", {"action": "inspect", "cluster_id": cid})
+    invoked.add("inspect_tracked_properties")
+    assert r2["found"] is True
+
+    # 3. import_listings
+    r3 = await _call_server_tool(
+        server,
+        "import_listings",
+        {
+            "source_type": "manual",
+            "content": {
+                "portal": "casa",
+                "portal_listing_id": "casa-100",
+                "url": "https://www.casa.it/immobili/100/",
+                "title": "Bilocale Navigli",
+                "price_eur": 310_000,
+                "sqm": 60,
+                "ape_class": "A+",
+                "floor_raw": "3 su 3",
+                "provincia": "MI",
+                "comune": "Milano",
+                "lat": 45.451,
+                "lon": 9.177,
+                "coord_precision": "exact",
+            },
+        },
+    )
+    invoked.add("import_listings")
+    assert r3["imported_count"] == 1
+
+    # 4. resolve_portal_location
+    r4 = await _call_server_tool(
+        server,
+        "resolve_portal_location",
+        {"provincia": "MI", "comune": "Milano", "property_type": "loft"},
+    )
+    invoked.add("resolve_portal_location")
+    assert r4["property_type"] == "loft"
+
+    # 5. catasto_lookup_parcel
+    r5 = await _call_server_tool(server, "catasto_lookup_parcel", {"lat": 45.46745, "lon": 9.18955})
+    invoked.add("catasto_lookup_parcel")
+    assert r5["codice_belfiore"] == "F205"
+
+    # 6. omi_get_valuation
+    r6 = await _call_server_tool(
+        server,
+        "omi_get_valuation",
+        {"lat": 45.4642, "lon": 9.1900, "contract_type": "rent", "asking_price_eur": 1600, "sqm": 80},
+    )
+    invoked.add("omi_get_valuation")
+    assert r6["contract_type"] == "rent"
+    assert r6["omi_mid_eur_sqm"] == 20.0
+    assert r6["fair_price_ratio"] == 1.0
+
+    # 7. hazard_assessment
+    r7 = await _call_server_tool(server, "hazard_assessment", {"lat": 45.4642, "lon": 9.1900})
+    invoked.add("hazard_assessment")
+    assert r7["overall_risk_tier"] == "moderate"
+
+    # 8. maps_geocode
+    r8 = await _call_server_tool(server, "maps_geocode", {"query": "Via Torino 21, Milano"})
+    invoked.add("maps_geocode")
+    assert r8["mode"] == "forward"
+    assert r8["count"] == 1
+
+    # 9. maps_neighborhood_audit
+    r9 = await _call_server_tool(server, "maps_neighborhood_audit", {"lat": 45.4642, "lon": 9.1900})
+    invoked.add("maps_neighborhood_audit")
+    assert r9["walkability_score"] == 92.0
+
+    # 10. maps_commute_matrix
+    r10 = await _call_server_tool(
+        server,
+        "maps_commute_matrix",
+        {
+            "origin_lat": 45.4642,
+            "origin_lon": 9.1900,
+            "destinations": [{"name": "Centrale", "lat": 45.4859, "lon": 9.2043}],
+            "mode": "bike",
+        },
+    )
+    invoked.add("maps_commute_matrix")
+    assert r10["mode"] == "bike"
+    assert len(r10["legs"]) == 1
+
+    # 11. maps_environment_check
+    r11 = await _call_server_tool(server, "maps_environment_check", {"lat": 45.4642, "lon": 9.1900})
+    invoked.add("maps_environment_check")
+    assert r11["elevation_m"] == 122.0
+
+    # 12. pro_analyze_listing_risks
+    r12 = await _call_server_tool(server, "pro_analyze_listing_risks", {"cluster_id": cid})
+    invoked.add("pro_analyze_listing_risks")
+    assert r12["ape_assessment"]["ape_class"] == "B"
+
+    # 13. pro_calculate_tco_mortgage
+    r13 = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {"price_eur": 350_000, "base_tan_pct": 0.0, "term_years": 20},
+    )
+    invoked.add("pro_calculate_tco_mortgage")
+    assert r13["monthly_mortgage_eur"] > 0
+
+    # 14. pro_buyer_profile
+    r14 = await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {"action": "save", "profile_id": "all18-prof", "name": "All 18"},
+    )
+    invoked.add("pro_buyer_profile")
+    assert r14["profile"]["profile_id"] == "all18-prof"
+
+    # 15. pro_score_and_rank
+    r15 = await _call_server_tool(server, "pro_score_and_rank", {"profile_id": "all18-prof"})
+    invoked.add("pro_score_and_rank")
+    assert r15["total_evaluated"] >= 1
+
+    # 16. pro_shortlist
+    r16 = await _call_server_tool(
+        server,
+        "pro_shortlist",
+        {"action": "save", "cluster_id": cid, "status": "shortlisted"},
+    )
+    invoked.add("pro_shortlist")
+    assert r16["item"]["cluster_id"] == cid
+
+    # 17. property_full_dossier
+    r17 = await _call_server_tool(
+        server,
+        "property_full_dossier",
+        {"cluster_id": cid, "profile_id": "all18-prof"},
+    )
+    invoked.add("property_full_dossier")
+    assert r17["cadastre"]["codice_belfiore"] == "F205"
+
+    # 18. system_status_and_sync
+    r18 = await _call_server_tool(server, "system_status_and_sync", {})
+    invoked.add("system_status_and_sync")
+    assert r18["server"] == "case-lombardia-mcp"
+
+    assert invoked == set(EXPECTED_TOOL_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_core2_rent_omi_contract_type_forwarding(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-2: Rent clusters forward contract_type='rent' to territorial.get_valuation in dossier & score_and_rank."""
+    territorial = _FullMockTerritorial()
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=territorial,  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "rent-001",
+            "url": "https://www.subito.it/affitti/rent-001.htm",
+            "contract_type": "rent",
+            "title": "Trilocale in affitto Milano",
+            "price_eur": 1600,
+            "sqm": 80,
+            "provincia": "MI",
+            "comune": "Milano",
+            "lat": 45.4642,
+            "lon": 9.1900,
+            "coord_precision": "exact",
+        },
+    )
+    rent_cid = imp["clusters"][0]["cluster_id"]
+
+    dossier = await orch.property_full_dossier(cluster_id=rent_cid)
+    assert dossier.omi_valuation is not None
+    assert dossier.omi_valuation.contract_type == "rent"
+    assert dossier.omi_valuation.fair_price_ratio == 1.0
+
+    await orch.score_and_rank(contract_type="rent", enrich_live=True)
+    assert len(territorial.valuation_calls) >= 2
+    assert all(call["contract_type"] == "rent" for call in territorial.valuation_calls)
+
+
+@pytest.mark.asyncio
+async def test_core4_drift11_multi_listing_cluster_risk_aggregation(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-4 / DRIFT-11: Red flags aggregate across ALL active cluster listings and agree everywhere."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # Listing 1: very long clean description; Listing 2: shorter description mentioning nuda proprietà
+    imp = await orch.import_listings(
+        source_type="manual",
+        content=[
+            {
+                "portal": "subito",
+                "portal_listing_id": "multi-rf-1",
+                "url": "https://www.subito.it/appartamenti/multi-rf-1.htm",
+                "title": "Trilocale Via Torino 40 Milano",
+                "description": (
+                    "Splendido appartamento luminoso al terzo piano con ascensore in palazzo d'epoca "
+                    "ristrutturato, doppia esposizione sul cortile interno, cucina abitabile, bagno "
+                    "finestrato, infissi nuovi con doppi vetri e aria condizionata canalizzata."
+                ),
+                "price_eur": 390_000,
+                "sqm": 85,
+                "rooms": 3,
+                "floor_raw": "3",
+                "has_elevator": True,
+                "ape_class": "C",
+                "provincia": "MI",
+                "comune": "Milano",
+                "address_raw": "Via Torino 40",
+                "lat": 45.4631,
+                "lon": 9.1861,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia Alfa",
+            },
+            {
+                "portal": "immobiliare",
+                "portal_listing_id": "multi-rf-2",
+                "url": "https://www.immobiliare.it/annunci/multi-rf-2/",
+                "title": "Trilocale Via Torino 40",
+                "description": "Vendesi nuda proprietà con usufruttuario ottantenne.",
+                "price_eur": 395_000,
+                "sqm": 85,
+                "rooms": 3,
+                "floor_raw": "3",
+                "has_elevator": True,
+                "ape_class": "C",
+                "provincia": "MI",
+                "comune": "Milano",
+                "address_raw": "Via Torino 40",
+                "lat": 45.4631,
+                "lon": 9.1861,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia Beta",
+            },
+        ],
+    )
+    assert len(imp["clusters"]) == 1
+    cid = imp["clusters"][0]["cluster_id"]
+
+    risk_tool = await _call_server_tool(server, "pro_analyze_listing_risks", {"cluster_id": cid})
+    dossier = await orch.property_full_dossier(cluster_id=cid)
+
+    tool_codes = {rf["code"] for rf in risk_tool["red_flags"]}
+    dossier_risk_codes = {rf.code for rf in dossier.risk_analysis.red_flags}
+    dossier_cluster_codes = {rf.code for rf in (dossier.cluster.red_flags if dossier.cluster else [])}
+
+    assert "NUDA_PROPRIETA" in tool_codes
+    assert tool_codes == dossier_risk_codes == dossier_cluster_codes
+    assert risk_tool["critical_count"] == dossier.risk_analysis.critical_count >= 1
+    assert risk_tool["total_penalty"] == dossier.risk_analysis.total_penalty > 0
+
+
+@pytest.mark.asyncio
+async def test_core6_tool_errors_for_shortlist_integrity_and_bad_commute_destinations(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-6: Nonexistent shortlist cluster, raw IntegrityError, and lat=None commute emit clean ToolError."""
+    import sqlite3
+
+    from case_lombardia_mcp.server import _handle_tool_errors
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # Nonexistent cluster in pro_shortlist -> ToolError (not raw sqlite3.IntegrityError)
+    with pytest.raises(Exception, match="not found"):
+        await server.call_tool(
+            "pro_shortlist",
+            {"action": "save", "cluster_id": "nonexistent-cluster-id", "status": "shortlisted"},
+        )
+
+    # Direct IntegrityError inside _handle_tool_errors -> redacted clean ToolError
+    @_handle_tool_errors
+    async def _boom_integrity() -> None:
+        raise sqlite3.IntegrityError("FOREIGN KEY constraint failed on secret_table")
+
+    with pytest.raises(Exception, match="Database integrity error") as exc_info:
+        await _boom_integrity()
+    assert "secret_table" not in str(exc_info.value)
+
+    # lat=None / lon=True in maps_commute_matrix -> clean ToolError (not raw TypeError)
+    for bad_dest in (
+        [{"name": "Bad", "lat": None, "lon": 9.19}],
+        [{"name": "Bool", "lat": True, "lon": 9.19}],
+        [{"name": "NaN", "lat": float("nan"), "lon": 9.19}],
+    ):
+        with pytest.raises(Exception, match="finite numeric"):
+            await server.call_tool(
+                "maps_commute_matrix",
+                {
+                    "origin_lat": 45.4642,
+                    "origin_lon": 9.1900,
+                    "destinations": bad_dest,
+                },
+            )
+
+
+@pytest.mark.asyncio
+async def test_core7_cancelled_error_propagates_not_swallowed(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-7: asyncio.CancelledError in Stage 2 dossier or score_and_rank MUST propagate."""
+
+    class _CancellingTerritorial(_FullMockTerritorial):
+        async def get_valuation(self, **kw: Any) -> OmiValuation:
+            raise asyncio.CancelledError()
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_CancellingTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    with pytest.raises(asyncio.CancelledError):
+        await orch.property_full_dossier(lat=45.4642, lon=9.1900)
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "cancel-1",
+            "url": "https://www.subito.it/appartamenti/cancel-1.htm",
+            "title": "Cancel Test",
+            "price_eur": 300_000,
+            "sqm": 70,
+            "provincia": "MI",
+            "comune": "Milano",
+            "lat": 45.4642,
+            "lon": 9.1900,
+            "coord_precision": "exact",
+        },
+    )
+    assert imp["imported_count"] == 1
+    with pytest.raises(asyncio.CancelledError):
+        await orch.score_and_rank(enrich_live=True)
+
+
+@pytest.mark.asyncio
+async def test_core8_drift11_dossier_financial_ctx_and_eval_target_overrides(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-8 / DRIFT-11: Dossier uses profile.financial_ctx safely, respects overrides, and updates eval_target."""
+    from case_lombardia_mcp.intelligence import build_default_profile
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "ov-1",
+            "url": "https://www.subito.it/appartamenti/ov-1.htm",
+            "title": "Trilocale Milano",
+            "price_eur": 350_000,
+            "sqm": 85,
+            "rooms": 3,
+            "floor_raw": "3",
+            "has_elevator": True,
+            "ape_class": "B",
+            "condo_fees_monthly": 150,
+            "provincia": "MI",
+            "comune": "Milano",
+            "lat": 45.4642,
+            "lon": 9.1900,
+            "coord_precision": "exact",
+        },
+    )
+    cid = imp["clusters"][0]["cluster_id"]
+
+    # Profile with custom financial_ctx and hard rules
+    prof = build_default_profile(profile_id="fin-prof", name="Custom Fin", contract_type="sale")
+    prof.hard_rules["max_price_eur"] = 400_000
+    prof.hard_rules["min_sqm"] = 70
+    prof.hard_rules["min_ape_class"] = "C"
+    prof.financial_ctx = {
+        "prima_casa": False,
+        "seller_type": "builder",
+        "down_payment_pct": 30.0,
+        "base_tan_pct": 2.2,
+        "term_years": 20,
+        "net_monthly_income": 5500.0,
+    }
+    await orch.buyer_intel.save_profile(prof)
+
+    # 1. Omitted TCO args -> fall back to profile.financial_ctx
+    d1 = await orch.property_full_dossier(cluster_id=cid, profile_id="fin-prof")
+    assert d1.tco_mortgage is not None
+    assert d1.tco_mortgage.prima_casa is False
+    assert d1.tco_mortgage.seller_type == "builder"
+    assert d1.tco_mortgage.base_tan_pct == 2.2
+    assert d1.tco_mortgage.term_years == 20
+    assert d1.tco_mortgage.ltv_pct == 70.0
+    assert d1.cluster_score is not None
+    assert d1.cluster_score.passed_hard_rules is True
+
+    # 2. Explicit caller overrides win for BOTH TCO and eval_target scoring
+    d2 = await orch.property_full_dossier(
+        cluster_id=cid,
+        profile_id="fin-prof",
+        asking_price_eur=550_000,
+        sqm=50.0,
+        ape_class="G",
+        prima_casa=True,
+        seller_type="private",
+        down_payment_pct=20.0,
+        base_tan_pct=4.0,
+        term_years=30,
+    )
+    assert d2.tco_mortgage is not None
+    assert d2.tco_mortgage.prima_casa is True
+    assert d2.tco_mortgage.seller_type == "private"
+    assert d2.tco_mortgage.base_tan_pct == 4.0
+    assert d2.tco_mortgage.term_years == 30
+    assert d2.tco_mortgage.ltv_pct == 80.0
+    assert d2.cluster_score is not None
+    assert d2.cluster_score.passed_hard_rules is False
+    failed_joined = " | ".join(d2.cluster_score.failed_rules)
+    assert "max_price_eur" in failed_joined
+    assert "min_sqm" in failed_joined
+    assert "min_ape_class" in failed_joined
+
+    # 3. Malformed profile.financial_ctx never crashes dossier or score_and_rank
+    bad_prof = build_default_profile(profile_id="malformed-fin", name="Bad Fin", contract_type="sale")
+    bad_prof.financial_ctx = {
+        "prima_casa": "not-a-bool",
+        "seller_type": 12345,
+        "down_payment_pct": "oops",
+        "base_tan_pct": None,
+        "term_years": {"bad": 1},
+        "net_monthly_income": "N/A",
+    }
+    await orch.buyer_intel.save_profile(bad_prof)
+    d3 = await orch.property_full_dossier(cluster_id=cid, profile_id="malformed-fin")
+    assert d3.tco_mortgage is not None
+    assert d3.tco_mortgage.term_years == 25
+    ranked = await orch.score_and_rank(profile_id="malformed-fin")
+    assert ranked["total_evaluated"] == 1
+
+
+@pytest.mark.asyncio
+async def test_core9_active_only_excludes_removed_clusters(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """CORE-9: score_and_rank and price_spreads exclude clusters with active_listing_cnt == 0."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content=[
+            {
+                "portal": "subito",
+                "portal_listing_id": "rem-a",
+                "url": "https://www.subito.it/appartamenti/rem-a.htm",
+                "title": "Via Brera 10",
+                "price_eur": 400_000,
+                "sqm": 80,
+                "rooms": 3,
+                "provincia": "MI",
+                "comune": "Milano",
+                "address_raw": "Via Brera 10",
+                "lat": 45.472,
+                "lon": 9.188,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia 1",
+            },
+            {
+                "portal": "immobiliare",
+                "portal_listing_id": "rem-b",
+                "url": "https://www.immobiliare.it/annunci/rem-b/",
+                "title": "Via Brera 10 Milano",
+                "price_eur": 420_000,
+                "sqm": 80,
+                "rooms": 3,
+                "provincia": "MI",
+                "comune": "Milano",
+                "address_raw": "Via Brera 10",
+                "lat": 45.472,
+                "lon": 9.188,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia 2",
+            },
+        ],
+    )
+    assert len(imp["clusters"]) == 1
+    assert (await orch.score_and_rank())["total_evaluated"] == 1
+    assert (await orch.inspect_tracked_properties(action="price_spreads"))["count"] == 1
+
+    # Mark both listings removed -> active_listing_cnt == 0
+    await orch.inspect_tracked_properties(
+        action="mark_removed", portal="subito", portal_listing_id="rem-a"
+    )
+    await orch.inspect_tracked_properties(
+        action="mark_removed", portal="immobiliare", portal_listing_id="rem-b"
+    )
+
+    assert (await orch.score_and_rank())["total_evaluated"] == 0
+    assert (await orch.inspect_tracked_properties(action="price_spreads"))["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_core12_core15_core19_drift5_drift7_drift10_drift13_drift14(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """Regression suite covering CORE-12, CORE-15, CORE-19, DRIFT-5, DRIFT-7, DRIFT-10, DRIFT-13, DRIFT-14."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # DRIFT-13: resolve_portal_location schema property_type matches SearchPropertyType
+    tools = {t.name: t for t in await server.list_tools()}
+    rpl_schema = getattr(tools["resolve_portal_location"], "input_schema", None) or getattr(
+        tools["resolve_portal_location"], "inputSchema", None
+    )
+    assert set(rpl_schema["properties"]["property_type"]["enum"]) == {
+        "apartment",
+        "villa",
+        "loft",
+        "room",
+        "garage",
+        "commercial",
+        "land",
+        "all",
+    }
+
+    # CORE-12: limit <= 0 rejected
+    for bad_limit in (0, -1):
+        with pytest.raises(Exception, match="limit"):
+            await server.call_tool(
+                "inspect_tracked_properties",
+                {"action": "list_clusters", "limit": bad_limit},
+            )
+        with pytest.raises(Exception, match="limit"):
+            await server.call_tool("pro_score_and_rank", {"limit": bad_limit})
+        with pytest.raises(Exception, match="limit"):
+            await server.call_tool("maps_geocode", {"query": "Milano", "limit": bad_limit})
+
+    # CORE-15: empty query / {} structured falls through to reverse geocoding; blank IDs rejected
+    rev1 = await _call_server_tool(
+        server, "maps_geocode", {"query": "", "lat": 45.4642, "lon": 9.1900}
+    )
+    assert rev1["mode"] == "reverse"
+    assert rev1["count"] == 1
+    rev2 = await _call_server_tool(
+        server, "maps_geocode", {"query": "   ", "structured": {}, "lat": 45.4642, "lon": 9.1900}
+    )
+    assert rev2["mode"] == "reverse"
+    assert rev2["count"] == 1
+
+    with pytest.raises(Exception, match="Provide at least one"):
+        await server.call_tool("property_full_dossier", {"cluster_id": "   ", "address": "  "})
+    with pytest.raises(Exception, match="profile_id"):
+        await server.call_tool("pro_buyer_profile", {"action": "save", "profile_id": "   "})
+    with pytest.raises(Exception, match="cluster_id"):
+        await server.call_tool("pro_shortlist", {"action": "save", "cluster_id": "   "})
+
+    # DRIFT-5: ephemeral default profile returns found=False, ephemeral_default=True
+    ephem = await _call_server_tool(server, "pro_buyer_profile", {"action": "get"})
+    assert ephem["found"] is False
+    assert ephem["ephemeral_default"] is True
+    assert ephem["profile"]["profile_id"] == "default-picky-sale"
+
+    await _call_server_tool(server, "pro_buyer_profile", {"action": "create_default"})
+    persisted = await _call_server_tool(server, "pro_buyer_profile", {"action": "get"})
+    assert persisted["found"] is True
+    assert persisted["ephemeral_default"] is False
+
+    # DRIFT-14: unconditional commute_mode validation even when enrich_live=False
+    with pytest.raises(Exception, match="tpl-lombardia-mcp"):
+        await server.call_tool(
+            "pro_score_and_rank",
+            {"commute_mode": "transit", "enrich_live": False},
+        )
+
+    # DRIFT-10: hydrated top-level listings in search_listings, import_listings, subito_urn
+    s_res = await orch.search_listings(SearchQuery(comune="Milano", provincia="MI"), ingest=True)
+    assert all(x.listing_id is not None and x.cluster_id is not None for x in s_res.listings)
+
+    i_res = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "casa",
+            "portal_listing_id": "hyd-1",
+            "url": "https://www.casa.it/immobili/hyd-1/",
+            "title": "Hydration test",
+            "price_eur": 290_000,
+            "sqm": 65,
+            "ape_class": "A+",
+            "floor_raw": "4 su 4",
+            "provincia": "BG",
+            "comune": "Bergamo",
+            "lat": 45.698,
+            "lon": 9.677,
+            "coord_precision": "exact",
+        },
+        ingest=True,
+    )
+    top_listing = i_res["listings"][0]
+    cl_listing = i_res["clusters"][0]["listings"][0]
+    assert top_listing["listing_id"] == cl_listing["listing_id"] is not None
+    assert top_listing["cluster_id"] == cl_listing["cluster_id"] is not None
+    assert top_listing["ape_class"] == "A2"
+    assert top_listing["floor_num"] == 4.0
+
+    urn_res = await orch.inspect_tracked_properties(
+        action="inspect", subito_urn="id:ad:123456:list:654321"
+    )
+    assert urn_res["found"] is True
+    assert urn_res["listing"]["listing_id"] is not None
+    assert urn_res["listing"]["cluster_id"] is not None
+    assert urn_res["listing"]["ape_class"] == "A2"
+    assert urn_res["listing"]["floor_num"] == 5.0
+
+    # CORE-19: duplicate cluster_ids deduplicated in score_and_rank
+    bg_cid = i_res["clusters"][0]["cluster_id"]
+    dedup_rank = await orch.score_and_rank(cluster_ids=[bg_cid, bg_cid, f" {bg_cid} "])
+    assert dedup_rank["total_evaluated"] == 1
+
+    # CORE-19: price_drops honors comune/provincia/contract_type/min_price/max_price
+    await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "casa",
+            "portal_listing_id": "hyd-1",
+            "url": "https://www.casa.it/immobili/hyd-1/",
+            "title": "Hydration test",
+            "price_eur": 270_000,
+            "sqm": 65,
+            "provincia": "BG",
+            "comune": "Bergamo",
+            "lat": 45.698,
+            "lon": 9.677,
+            "coord_precision": "exact",
+        },
+        ingest=True,
+    )
+    drops_bg = await orch.inspect_tracked_properties(
+        action="price_drops", comune="Bergamo", provincia="BG", contract_type="sale", min_price=260_000, max_price=280_000
+    )
+    assert drops_bg["count"] == 1
+    drops_mi = await orch.inspect_tracked_properties(action="price_drops", comune="Milano")
+    assert drops_mi["count"] == 0
+    drops_rent = await orch.inspect_tracked_properties(action="price_drops", contract_type="rent")
+    assert drops_rent["count"] == 0
+
+    # DRIFT-7: system_status_and_sync reports ALL 10 env var boolean flags
+    status = await _call_server_tool(server, "system_status_and_sync", {})
+    expected_env_keys = {
+        "CASE_LOMBARDIA_DB_PATH",
+        "CASE_LOMBARDIA_IMPORT_DIR",
+        "GOOGLE_MAPS_API_KEY",
+        "IDEALISTA_API_KEY",
+        "IDEALISTA_API_SECRET",
+        "APIFY_TOKEN",
+        "APIFY_MAX_CHARGE_USD",
+        "IMMOBILIARE_APIFY_ACTOR",
+        "IDEALISTA_APIFY_ACTOR",
+        "CASA_APIFY_ACTOR",
+    }
+    assert set(status["configured_env_vars"].keys()) == expected_env_keys
+    assert all(isinstance(v, bool) for v in status["configured_env_vars"].values())
+
+
+def test_core17_server_import_is_lazy_without_env_side_effects() -> None:
+    """CORE-17: Importing case_lombardia_mcp.server must NOT eagerly run create_server() / Settings.from_env()."""
+    import subprocess
+
+    env = dict(os.environ)
+    # Invalid env var would crash Settings.from_env() if create_server() ran eagerly at import time
+    env["APIFY_MAX_CHARGE_USD"] = "nan"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import case_lombardia_mcp.server as s; "
+                "assert not hasattr(s, '_default_orchestrator'); "
+                "assert not hasattr(s, 'mcp'); "
+                "assert len(s.EXPECTED_TOOL_NAMES) == 18"
+            ),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Eager import failed: {proc.stderr}"
+
 

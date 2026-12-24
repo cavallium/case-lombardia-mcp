@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
-USER_AGENT = "case-lombardia-mcp/0.1"
+from case_lombardia_mcp import __version__
+
+USER_AGENT = f"case-lombardia-mcp/{__version__}"
 
 MAX_IMPORT_BYTES = 15 * 1024 * 1024  # 15 MiB hard ceiling for offline imports
 ALLOWED_IMPORT_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".json"})
@@ -37,14 +40,6 @@ API_CACHE_MAX_ROWS = 50_000
 # Strict scope exclusions: sibling MCP servers own these domains
 EXCLUDED_FTTH_MCP = "fibra-italia-mcp"
 EXCLUDED_TPL_MCP = "tpl-lombardia-mcp"
-EXCLUDED_SCOPE_REPOS: dict[str, str] = {
-    "ftth": EXCLUDED_FTTH_MCP,
-    "broadband": EXCLUDED_FTTH_MCP,
-    "fiber": EXCLUDED_FTTH_MCP,
-    "tpl": EXCLUDED_TPL_MCP,
-    "transit": EXCLUDED_TPL_MCP,
-    "public_transport": EXCLUDED_TPL_MCP,
-}
 
 # Lombardia geographic bounds: (min_lat, min_lon, max_lat, max_lon)
 LOMBARDIA_BOUNDS: tuple[float, float, float, float] = (44.5, 8.3, 46.8, 11.6)
@@ -80,12 +75,19 @@ class Settings(BaseModel):
     idealista_apify_actor: str = DEFAULT_IDEALISTA_APIFY_ACTOR
     casa_apify_actor: str = DEFAULT_CASA_APIFY_ACTOR
     http_timeout_s: float = DEFAULT_HTTP_TIMEOUT_S
+    idrogeo_inner_timeout_s: float = IDROGEO_INNER_TIMEOUT_S
+    overpass_total_budget_s: float = OVERPASS_TOTAL_BUDGET_S
 
-    @field_validator("apify_max_charge_usd")
+    @field_validator(
+        "apify_max_charge_usd",
+        "http_timeout_s",
+        "idrogeo_inner_timeout_s",
+        "overpass_total_budget_s",
+    )
     @classmethod
-    def _validate_apify_charge(cls, v: float) -> float:
-        if v <= 0:
-            raise ValueError("apify_max_charge_usd must be positive")
+    def _validate_positive_finite(cls, v: float, info: ValidationInfo) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError(f"{info.field_name} must be a finite positive number")
         return v
 
     @classmethod
@@ -132,8 +134,3 @@ class Settings(BaseModel):
             "osm_open_meteo_default": True,
             "catasto_omi_hazards_official": True,
         }
-
-
-def get_settings() -> Settings:
-    """Load fresh Settings from the current process environment."""
-    return Settings.from_env()

@@ -7,8 +7,6 @@ import re
 from typing import Any
 from urllib.parse import urlencode
 
-from bs4 import BeautifulSoup
-
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import resolve_province
 from case_lombardia_mcp.models import (
@@ -21,6 +19,7 @@ from case_lombardia_mcp.portals.base import (
     ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    first_present,
     has_explicit_civic,
     normalize_contract_type,
     normalize_energy_class,
@@ -31,6 +30,7 @@ from case_lombardia_mcp.portals.base import (
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_json_ld_listings,
     slugify_location,
 )
 
@@ -86,8 +86,8 @@ def build_casa_search_url(query: SearchQuery) -> str:
 
 
 def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> Listing | None:
-    raw_id = obj.get("id") or obj.get("listingId") or obj.get("propertyId")
-    url = str(obj.get("url") or obj.get("uri") or default_url or "")
+    raw_id = first_present(obj.get("id"), obj.get("listingId"), obj.get("propertyId"))
+    url = str(first_present(obj.get("url"), obj.get("uri"), default_url) or "")
     if url.startswith("/"):
         url = f"https://www.casa.it{url}"
     if raw_id is None and url:
@@ -104,36 +104,47 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
     features = obj.get("features") if isinstance(obj.get("features"), dict) else {}
 
     lat = parse_coord(
-        obj.get("lat") or obj.get("latitude") or geo.get("lat") or geo_info.get("lat"),
+        first_present(obj.get("lat"), obj.get("latitude"), geo.get("lat"), geo_info.get("lat")),
         is_lat=True,
     )
     lon = parse_coord(
-        obj.get("lon")
-        or obj.get("lng")
-        or obj.get("longitude")
-        or geo.get("lng")
-        or geo.get("lon")
-        or geo_info.get("lon"),
+        first_present(
+            obj.get("lon"),
+            obj.get("lng"),
+            obj.get("longitude"),
+            geo.get("lng"),
+            geo.get("lon"),
+            geo_info.get("lon"),
+        ),
         is_lat=False,
     )
     address_raw = str(obj.get("address") or geo.get("address") or geo_info.get("street") or "").strip() or None
     comune = str(obj.get("city") or obj.get("town") or geo.get("town") or geo_info.get("town_name") or "").strip() or None
     quartiere = str(obj.get("zone") or geo.get("zone") or geo_info.get("district_name") or "").strip() or None
-    provincia = normalize_provincia(
-        obj.get("province") or geo.get("province") or geo_info.get("province_code")
+    provincia = (
+        normalize_provincia(obj.get("province"))
+        or normalize_provincia(geo.get("province"))
+        or normalize_provincia(geo_info.get("province_code"))
+        or normalize_provincia(comune)
     )
 
     coord_precision: CoordPrecision = "none"
     if lat is not None and lon is not None:
         coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
 
-    floor_val = obj.get("floor") or features.get("floor")
+    floor_val = first_present(obj.get("floor"), features.get("floor"))
     floor_raw = str(floor_val) if floor_val is not None else None
     floor_num, is_top_floor = parse_floor_info(floor_raw)
 
     price_raw = obj.get("price")
     if isinstance(price_raw, dict):
-        price_eur = parse_italian_number(price_raw.get("value") or price_raw.get("amount"))
+        price_eur = parse_italian_number(
+            first_present(
+                price_raw.get("value"),
+                price_raw.get("amount"),
+                price_raw.get("formattedValue"),
+            )
+        )
     else:
         price_eur = parse_italian_number(price_raw)
 
@@ -156,15 +167,18 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
                     if isinstance(u, str) and u.startswith("http"):
                         photos.append(u)
 
+    priv_flag = parse_bool_flag(obj.get("isPrivate"))
+    is_private_seller = priv_flag if priv_flag is not None else (agency_name is None)
+
     return Listing(
         portal="casa",
         portal_listing_id=str(raw_id),
         url=url,
         contract_type=normalize_contract_type(
-            obj.get("contract") or obj.get("operation") or url, default="sale"
+            first_present(obj.get("contract"), obj.get("operation"), url), default="sale"
         ),
         property_type=normalize_property_type(
-            obj.get("propertyType") or obj.get("typology") or obj.get("title"),
+            first_present(obj.get("propertyType"), obj.get("typology"), obj.get("title")),
             default="apartment",
         ),
         status="active",
@@ -172,24 +186,40 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         description=str(obj.get("description") or "").strip(),
         price_eur=price_eur,
         condo_fees_monthly=parse_italian_number(
-            obj.get("condoFees") or obj.get("speseCondominiali") or features.get("condoFees")
+            first_present(
+                obj.get("condoFees"), obj.get("speseCondominiali"), features.get("condoFees")
+            )
         ),
-        sqm=parse_italian_number(obj.get("mq") or obj.get("sqm") or obj.get("size") or features.get("mq")),
-        rooms=parse_italian_int(obj.get("rooms") or obj.get("locali") or features.get("rooms")),
-        bathrooms=parse_italian_int(obj.get("bathrooms") or obj.get("bagni") or features.get("baths")),
+        sqm=parse_italian_number(
+            first_present(obj.get("mq"), obj.get("sqm"), obj.get("size"), features.get("mq"))
+        ),
+        rooms=parse_italian_int(
+            first_present(obj.get("rooms"), obj.get("locali"), features.get("rooms"))
+        ),
+        bathrooms=parse_italian_int(
+            first_present(obj.get("bathrooms"), obj.get("bagni"), features.get("baths"))
+        ),
         floor_raw=floor_raw,
         floor_num=floor_num,
         is_top_floor=is_top_floor,
-        has_elevator=parse_bool_flag(obj.get("elevator") or features.get("elevator")),
-        ape_class=normalize_energy_class(obj.get("energyClass") or features.get("energyClass")),
+        has_elevator=parse_bool_flag(first_present(obj.get("elevator"), features.get("elevator"))),
+        ape_class=normalize_energy_class(
+            first_present(obj.get("energyClass"), features.get("energyClass"))
+        ),
         condition=str(obj.get("condition") or features.get("condition") or "") or None,
         heating_type=str(obj.get("heating") or features.get("heating") or "") or None,
-        has_balcony=parse_bool_flag(obj.get("balcony") or features.get("balcony")),
-        has_terrace=parse_bool_flag(obj.get("terrace") or features.get("terrace")),
-        has_garden=parse_bool_flag(obj.get("garden") or features.get("garden")),
-        has_parking=parse_bool_flag(obj.get("parking") or obj.get("garage") or features.get("garage")),
-        has_ac=parse_bool_flag(obj.get("airConditioning") or features.get("airConditioning")),
-        is_furnished=parse_bool_flag(obj.get("furnished") or features.get("furnished")),
+        has_balcony=parse_bool_flag(first_present(obj.get("balcony"), features.get("balcony"))),
+        has_terrace=parse_bool_flag(first_present(obj.get("terrace"), features.get("terrace"))),
+        has_garden=parse_bool_flag(first_present(obj.get("garden"), features.get("garden"))),
+        has_parking=parse_bool_flag(
+            first_present(
+                obj.get("parking"), obj.get("garage"), features.get("parking"), features.get("garage")
+            )
+        ),
+        has_ac=parse_bool_flag(
+            first_present(obj.get("airConditioning"), features.get("airConditioning"))
+        ),
+        is_furnished=parse_bool_flag(first_present(obj.get("furnished"), features.get("furnished"))),
         provincia=provincia,
         comune=comune,
         quartiere=quartiere,
@@ -197,7 +227,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         lat=lat,
         lon=lon,
         coord_precision=coord_precision,
-        is_private_seller=bool(obj.get("isPrivate")) if obj.get("isPrivate") is not None else (agency_name is None),
+        is_private_seller=is_private_seller,
         agency_name=agency_name,
         portal_published_at=str(obj.get("publishedAt") or obj.get("date") or "") or None,
         photos=list(dict.fromkeys(photos)),
@@ -262,16 +292,16 @@ def parse_casa_json(payload: Any, *, default_url: str | None = None) -> list[Lis
 
 def _extract_initial_state_json(html: str) -> dict[str, Any] | None:
     """Safely decode JSON object assigned to `window.__INITIAL_STATE__` using JSONDecoder.raw_decode."""
-    match = _INITIAL_STATE_MARKER_RE.search(html)
-    if not match:
-        return None
-    start_idx = match.end()
     decoder = json.JSONDecoder()
-    try:
-        obj, _ = decoder.raw_decode(html, start_idx)
-        return obj if isinstance(obj, dict) else None
-    except ValueError:
-        return None
+    for match in _INITIAL_STATE_MARKER_RE.finditer(html):
+        start_idx = match.end()
+        try:
+            obj, _ = decoder.raw_decode(html, start_idx)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return None
 
 
 def parse_casa_html(html: str, *, default_url: str | None = None) -> list[Listing]:
@@ -282,52 +312,9 @@ def parse_casa_html(html: str, *, default_url: str | None = None) -> list[Listin
         if parsed:
             return parsed
 
-    soup = BeautifulSoup(html, "html.parser")
-    listings: list[Listing] = []
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw_text = script.string or script.get_text()
-        if not raw_text or not raw_text.strip():
-            continue
-        try:
-            data = json.loads(raw_text)
-        except ValueError:
-            continue
-        blocks = data if isinstance(data, list) else [data]
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            nodes = block["@graph"] if isinstance(block.get("@graph"), list) else [block]
-            for node in nodes:
-                if not isinstance(node, dict):
-                    continue
-                node_type = str(node.get("@type") or "").lower()
-                if not any(
-                    t in node_type
-                    for t in ("apartment", "residence", "house", "realestatelisting", "product", "offer")
-                ):
-                    continue
-                offers = node.get("offers") if isinstance(node.get("offers"), dict) else {}
-                addr = node.get("address") if isinstance(node.get("address"), dict) else {}
-                geo = node.get("geo") if isinstance(node.get("geo"), dict) else {}
-                floor_size = node.get("floorSize") if isinstance(node.get("floorSize"), dict) else {}
-                item_dict = {
-                    "url": node.get("url") or offers.get("url") or default_url or "",
-                    "title": node.get("name") or "",
-                    "description": node.get("description") or "",
-                    "price": offers.get("price") or node.get("price"),
-                    "sqm": floor_size.get("value") if floor_size else node.get("floorSize"),
-                    "rooms": node.get("numberOfRooms"),
-                    "bathrooms": node.get("numberOfBathroomsTotal"),
-                    "address": addr.get("streetAddress"),
-                    "comune": addr.get("addressLocality"),
-                    "provincia": addr.get("addressRegion"),
-                    "lat": geo.get("latitude"),
-                    "lon": geo.get("longitude"),
-                }
-                parsed = ApifyActorClient.normalize_item(item_dict, "casa")
-                if parsed is not None:
-                    listings.append(parsed)
-    return listings
+    return parse_json_ld_listings(
+        html, portal="casa", default_url=default_url, id_regex=_CASA_ID_RE
+    )
 
 
 class CasaAdapter:
@@ -408,7 +395,7 @@ class CasaAdapter:
             )
             is not None
         ]
-        matched = apply_post_filters(parsed, query)
+        matched = apply_post_filters(parsed, query, include_core_filters=True)
         return PortalSearchOutput(
             portal=self.portal_name,
             listings=matched[: query.limit],

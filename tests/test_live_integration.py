@@ -68,7 +68,8 @@ async def test_live_immobiliare_geo_autocomplete(
         contract_type="sale",
     )
     matches = loc["immobiliare_matches"]
-    assert isinstance(matches, list) and len(matches) >= 1
+    assert isinstance(matches, list)
+    assert len(matches) >= 1
     assert any("milano" in str(m).lower() for m in matches)
     assert "immobiliare" in loc["search_urls"]
     assert "subito" in loc["search_urls"]
@@ -85,9 +86,11 @@ async def test_live_catasto_teatro_alla_scala(
     assert info.codice_belfiore == "F205"
     assert info.foglio == 389
     assert info.particella == "97"
-    assert info.getmap_url is not None and "GetMap" in info.getmap_url
+    assert info.getmap_url is not None
+    assert "GetMap" in info.getmap_url
     assert info.rl_layer_used == 16
-    assert info.parcel_area_sqm is not None and info.parcel_area_sqm > 1000
+    assert info.parcel_area_sqm is not None
+    assert info.parcel_area_sqm > 1000
     assert info.geometry_updated_at == "2021-06-30"
 
 
@@ -103,10 +106,12 @@ async def test_live_omi_milano_and_monza_mb_to_mi(
         sqm=80.0,
     )
     assert mi.codice_catastale == "F205"
-    assert mi.zona is not None and mi.zona.startswith("B")
+    assert mi.zona is not None
+    assert mi.zona.startswith("B")
     assert mi.semestre.startswith("202")
     assert len(mi.bands) >= 1
-    assert mi.fair_price_ratio is not None and mi.fair_price_ratio > 0
+    assert mi.fair_price_ratio is not None
+    assert mi.fair_price_ratio > 0
 
     mb = await live_orchestrator.territorial.get_valuation(
         lat=45.5845,
@@ -130,7 +135,8 @@ async def test_live_hazards_milano_lambro_salo(
     )
     assert duomo.seismic is not None
     assert duomo.seismic.zona_sismica == "3"
-    assert duomo.seismic.ag_point is not None and 0.03 <= duomo.seismic.ag_point <= 0.09
+    assert duomo.seismic.ag_point is not None
+    assert 0.03 <= duomo.seismic.ag_point <= 0.09
     assert duomo.hydro is not None
 
     # Lambro corridor in eastern Milano (known PGRA flood area)
@@ -153,7 +159,8 @@ async def test_live_hazards_milano_lambro_salo(
         lat=45.6075, lon=10.5210, comune="Salò", provincia="BS"
     )
     assert salo.zona_sismica == "2"
-    assert salo.ag_point is not None and 0.12 <= salo.ag_point <= 0.22
+    assert salo.ag_point is not None
+    assert 0.12 <= salo.ag_point <= 0.22
 
 
 @pytest.mark.asyncio
@@ -200,8 +207,10 @@ async def test_live_maps_valhalla_drive_bike_walk(
         assert len(mat.legs) == 1
         leg = mat.legs[0]
         assert leg.status == "ok"
-        assert leg.distance_m is not None and 2000 <= leg.distance_m <= 8000
-        assert leg.duration_min is not None and leg.duration_min > 0
+        assert leg.distance_m is not None
+        assert 2000 <= leg.distance_m <= 8000
+        assert leg.duration_min is not None
+        assert leg.duration_min > 0
 
 
 @pytest.mark.asyncio
@@ -213,8 +222,10 @@ async def test_live_maps_open_meteo_environment(
     assert env.air_quality is not None
     assert env.po_valley_caveat is not None
     assert env.solar is not None
-    assert env.elevation_m is not None and 80.0 <= env.elevation_m <= 180.0
-    assert env.street_view is not None and env.street_view.get("street_view_url")
+    assert env.elevation_m is not None
+    assert 80.0 <= env.elevation_m <= 180.0
+    assert env.street_view is not None
+    assert env.street_view.get("street_view_url")
 
 
 @pytest.mark.asyncio
@@ -236,15 +247,21 @@ async def test_live_property_full_dossier_end_to_end(
         radius_m=500,
     )
     assert dossier.geocode is not None
-    assert dossier.geocode.comune and dossier.geocode.comune.lower() == "milano"
-    assert dossier.cadastre is not None and dossier.cadastre.codice_belfiore == "F205"
-    assert dossier.omi_valuation is not None and len(dossier.omi_valuation.bands) >= 1
+    assert dossier.geocode.comune
+    assert dossier.geocode.comune.lower() == "milano"
+    assert dossier.cadastre is not None
+    assert dossier.cadastre.codice_belfiore == "F205"
+    assert dossier.omi_valuation is not None
+    assert len(dossier.omi_valuation.bands) >= 1
     assert dossier.hazard_assessment is not None
     assert dossier.hazard_assessment.seismic is not None
     assert dossier.hazard_assessment.seismic.zona_sismica == "3"
     assert dossier.neighborhood_audit is not None
-    assert dossier.environment_check is not None and dossier.environment_check.elevation_m is not None
-    assert dossier.commute_matrix is not None and len(dossier.commute_matrix.legs) == 1
+    assert dossier.environment_check is not None
+    assert dossier.environment_check.elevation_m is not None
+    assert dossier.commute_matrix is not None
+    assert len(dossier.commute_matrix.legs) == 1
     assert dossier.risk_analysis is not None
-    assert dossier.tco_mortgage is not None and dossier.tco_mortgage.monthly_mortgage_eur > 0
+    assert dossier.tco_mortgage is not None
+    assert dossier.tco_mortgage.monthly_mortgage_eur > 0
     assert len(dossier.attributions) >= 3

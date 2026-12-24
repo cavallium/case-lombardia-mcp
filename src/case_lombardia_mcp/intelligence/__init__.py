@@ -33,11 +33,11 @@ from case_lombardia_mcp.intelligence.scoring import (
 )
 
 __all__ = [
-    "BuyerIntelligenceService",
     "DEFAULT_HARD_RULES_RENT",
     "DEFAULT_HARD_RULES_SALE",
     "DEFAULT_ITALIAN_VISIT_CHECKLIST",
     "DEFAULT_SOFT_WEIGHTS",
+    "BuyerIntelligenceService",
     "DeduplicationEngine",
     "PairScore",
     "analyze_listing_risks",

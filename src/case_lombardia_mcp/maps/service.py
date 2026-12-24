@@ -27,6 +27,7 @@ from case_lombardia_mcp.models import (
     GeoPoint,
     NeighborhoodAudit,
 )
+from case_lombardia_mcp.shared_utils import dedupe_preserve
 
 _GOOGLE_PLACE_TYPE_MAP: dict[str, str] = {
     "supermarket": "supermarket_grocery",
@@ -49,24 +50,33 @@ _GOOGLE_PLACE_TYPE_MAP: dict[str, str] = {
 }
 
 
-def _dedup_list(items: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+_MAX_RATED_PLACES = 20
+
+
+def _extract_place_name(place: Mapping[str, Any]) -> str | None:
+    display_name = place.get("displayName")
+    if isinstance(display_name, Mapping):
+        text = str(display_name.get("text") or "").strip()
+        return text or None
+    if isinstance(display_name, str):
+        text = display_name.strip()
+        return text or None
+    return None
 
 
 def _classify_google_places(
     lat: float,
     lon: float,
     places: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, int], dict[str, float]]:
+    *,
+    include_ratings: bool = False,
+) -> tuple[dict[str, int], dict[str, float], list[dict[str, Any]]]:
     counts: dict[str, int] = {}
     nearest: dict[str, float] = {}
+    rated_places: list[dict[str, Any]] = []
     for place in places:
+        if str(place.get("businessStatus") or "").upper() == "CLOSED_PERMANENTLY":
+            continue
         loc = place.get("location")
         if not isinstance(loc, Mapping) or "latitude" not in loc or "longitude" not in loc:
             continue
@@ -92,7 +102,30 @@ def _classify_google_places(
             prev = nearest.get(cat)
             if prev is None or dist < prev:
                 nearest[cat] = round(dist, 1)
-    return counts, nearest
+
+        if include_ratings and place.get("rating") is not None:
+            try:
+                rating_val = round(float(place["rating"]), 2)
+            except (TypeError, ValueError):
+                rating_val = None
+            if rating_val is not None:
+                raw_cnt = place.get("userRatingCount")
+                try:
+                    rating_cnt = int(raw_cnt) if raw_cnt is not None else None
+                except (TypeError, ValueError):
+                    rating_cnt = None
+                rated_places.append(
+                    {
+                        "name": _extract_place_name(place),
+                        "primary_type": primary if isinstance(primary, str) else None,
+                        "rating": rating_val,
+                        "user_rating_count": rating_cnt,
+                        "distance_m": round(dist, 1),
+                    }
+                )
+
+    rated_places.sort(key=lambda item: float(item["distance_m"]))
+    return counts, nearest, rated_places[:_MAX_RATED_PLACES]
 
 
 class MapsService:
@@ -143,7 +176,7 @@ class MapsService:
         )
         if fallback_reason:
             for pt in points:
-                pt.degraded_features = _dedup_list([*pt.degraded_features, fallback_reason])
+                pt.degraded_features = dedupe_preserve([*pt.degraded_features, fallback_reason])
         return points
 
     async def reverse_geocode(
@@ -166,7 +199,7 @@ class MapsService:
 
         pt = await self.osm.reverse_geocode(lat, lon, allow_border_override=allow_border_override)
         if fallback_reason:
-            pt.degraded_features = _dedup_list([*pt.degraded_features, fallback_reason])
+            pt.degraded_features = dedupe_preserve([*pt.degraded_features, fallback_reason])
         return pt
 
     # ------------------------------------------------------------------
@@ -209,21 +242,26 @@ class MapsService:
         audit, google_res = await asyncio.gather(
             overpass_task, google_task, return_exceptions=True
         )
+        for res in (audit, google_res):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
         if isinstance(audit, BaseException):
             raise audit
 
         if isinstance(google_res, GoogleMapsUnavailableError):
-            audit.degraded_features = _dedup_list(
+            audit.degraded_features = dedupe_preserve(
                 [*audit.degraded_features, f"google_places_fallback:{google_res.reason}"]
             )
             return audit
-        if isinstance(google_res, BaseException):
-            audit.degraded_features = _dedup_list(
+        if isinstance(google_res, Exception):
+            audit.degraded_features = dedupe_preserve(
                 [*audit.degraded_features, "google_places_fallback:error"]
             )
             return audit
 
-        g_counts, g_nearest = _classify_google_places(lat, lon, google_res)
+        g_counts, g_nearest, rated_places = _classify_google_places(
+            lat, lon, google_res, include_ratings=include_ratings
+        )
         merged_counts = dict(audit.amenity_counts)
         merged_nearest = dict(audit.nearest_amenities_m)
         for cat, cnt in g_counts.items():
@@ -235,14 +273,22 @@ class MapsService:
         audit.amenity_counts = merged_counts
         audit.nearest_amenities_m = merged_nearest
         audit.walkability_score = compute_walkability_score(merged_counts, merged_nearest)
-        audit.attributions = _dedup_list([*audit.attributions, ATTRIBUTIONS["google_maps"]])
+        if include_ratings:
+            audit.rated_places = rated_places
         if audit.provider == "overpass":
             audit.provider = "google_maps+overpass"
+            audit.attributions = dedupe_preserve([*audit.attributions, ATTRIBUTIONS["google_maps"]])
         else:
             audit.provider = "google_maps+static_airports"
             audit.degraded_features = [
                 f for f in audit.degraded_features if f != "amenities_unavailable"
             ]
+            audit.attributions = dedupe_preserve(
+                [
+                    *[a for a in audit.attributions if a != ATTRIBUTIONS["osm"]],
+                    ATTRIBUTIONS["google_maps"],
+                ]
+            )
         return audit
 
     # ------------------------------------------------------------------
@@ -293,7 +339,7 @@ class MapsService:
             allow_border_override=allow_border_override,
         )
         if fallback_reason:
-            result.degraded_features = _dedup_list([fallback_reason, *result.degraded_features])
+            result.degraded_features = dedupe_preserve([fallback_reason, *result.degraded_features])
         return result
 
     # ------------------------------------------------------------------
@@ -454,8 +500,8 @@ class MapsService:
         street_view, sv_prov, sv_deg, sv_attr = sv_res
         radon, radon_prov, radon_deg, radon_attr = radon_res
 
-        degraded = _dedup_list([*aq_deg, *solar_deg, *elev_deg, *sv_deg, *radon_deg])
-        attributions = _dedup_list([*aq_attr, *solar_attr, *elev_attr, *sv_attr, *radon_attr])
+        degraded = dedupe_preserve([*aq_deg, *solar_deg, *elev_deg, *sv_deg, *radon_deg])
+        attributions = dedupe_preserve([*aq_attr, *solar_attr, *elev_attr, *sv_attr, *radon_attr])
 
         return EnvironmentCheck(
             lat=lat,
@@ -495,8 +541,8 @@ class MapsService:
                 "air_quality": "google_maps->open_meteo" if g_on else "open_meteo",
                 "solar": "google_maps->open_meteo" if g_on else "open_meteo",
                 "elevation": "google_maps->open_meteo" if g_on else "open_meteo",
-                "street_view": "google_maps_metadata" if g_on else "deep_link_only",
-                "radon": "rl_prim_optional",
+                "street_view": "google_maps" if g_on else "deep_link_only",
+                "radon": "rl_prim",
             },
             "supported_commute_modes": ["drive", "bike", "walk"],
             "excluded_capabilities": {

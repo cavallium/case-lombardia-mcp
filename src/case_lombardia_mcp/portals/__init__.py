@@ -6,12 +6,18 @@ import asyncio
 from typing import Any
 
 from case_lombardia_mcp.http_client import HttpClient
-from case_lombardia_mcp.lombardia import MILANO_SUBITO_ZONES, PROVINCES, resolve_province
+from case_lombardia_mcp.lombardia import (
+    MILANO_SUBITO_ZONES,
+    PROVINCES,
+    lookup_lombardia_comune,
+    resolve_province,
+)
 from case_lombardia_mcp.models import (
     ContractType,
     Listing,
     PortalSearchResult,
     PortalStatus,
+    SearchPropertyType,
     SearchQuery,
 )
 from case_lombardia_mcp.portals.base import (
@@ -54,7 +60,6 @@ from case_lombardia_mcp.portals.importer import (
 )
 from case_lombardia_mcp.portals.subito import (
     SubitoAdapter,
-    _lookup_lombardia_comune,
     build_subito_search_url,
     parse_subito_ad,
     parse_subito_json,
@@ -112,10 +117,14 @@ class PortalRegistry:
             tasks.append(adapter.search(query))
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+
         combined_listings: list[Listing] = []
 
         for name, result in zip(valid_names, results, strict=True):
-            if isinstance(result, BaseException):
+            if isinstance(result, Exception):
                 adapter = self._adapters[name]
                 portal_status[name] = PortalStatus(
                     portal=name,
@@ -125,6 +134,7 @@ class PortalRegistry:
                 )
                 warnings.append(f"{name}: {result}")
                 continue
+            assert not isinstance(result, BaseException)
             portal_status[name] = result.status
             combined_listings.extend(result.listings)
             warnings.extend(result.warnings)
@@ -144,16 +154,13 @@ class PortalRegistry:
         comune: str | None = None,
         zone: str | None = None,
         contract_type: ContractType = "sale",
-        property_type: str = "apartment",
+        property_type: SearchPropertyType = "apartment",
     ) -> dict[str, Any]:
         """Resolve Lombardia province/comune/zone IDs across Subito & Immobiliare + all deep-links."""
         prov_info = resolve_province(provincia) if provincia else None
         if prov_info is None and comune:
-            found = _lookup_lombardia_comune(comune)
-            if found is not None:
-                prov_info = PROVINCES[found[0]]
-            else:
-                prov_info = resolve_province(comune)
+            found = lookup_lombardia_comune(comune)
+            prov_info = PROVINCES[found[0]] if found is not None else resolve_province(comune)
 
         subito_task = self.subito.resolve_location(
             provincia=prov_info.sigla if prov_info else provincia,
@@ -170,6 +177,10 @@ class PortalRegistry:
         subito_res, immobiliare_res = await asyncio.gather(
             subito_task, immobiliare_task, return_exceptions=True
         )
+        for res in (subito_res, immobiliare_res):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
+
         subito_data: dict[str, Any] = (
             subito_res if isinstance(subito_res, dict) else {"error": str(subito_res)}
         )
@@ -181,14 +192,14 @@ class PortalRegistry:
             immobiliare_res if isinstance(immobiliare_res, list) else []
         )
 
-        # Build canonical query for deep-links
+        # Build canonical query for deep-links (keep human-readable `zone`, never Subito numeric `zone_key`)
         link_query = SearchQuery(
             contract_type=contract_type,
-            property_type=property_type,  # type: ignore[arg-type]
+            property_type=property_type,
             provincia=prov_info.sigla if prov_info else provincia,
             comune=comune,
             istat_code=subito_data.get("istat_code") if isinstance(subito_data, dict) else None,
-            zone=subito_data.get("zone_key") if isinstance(subito_data, dict) else zone,
+            zone=zone,
         )
 
         prov_payload: dict[str, Any] | None = None

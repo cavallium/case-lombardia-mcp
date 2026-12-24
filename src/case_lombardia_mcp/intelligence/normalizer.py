@@ -3,7 +3,14 @@
 from __future__ import annotations
 
 import re
-import unicodedata
+
+from case_lombardia_mcp.shared_utils import (
+    ENERGY_CLASS_ORDER,
+    fold_italian,
+    normalize_ape_class,
+    normalize_floor,
+    strip_accents,
+)
 
 # Standard Italian stopwords + generic real-estate filler words for Jaccard text overlap
 ITALIAN_STOPWORDS: frozenset[str] = frozenset(
@@ -150,52 +157,9 @@ _TRAILING_CIVIC_RE = re.compile(
     re.IGNORECASE,
 )
 
-_TOP_FLOOR_RE = re.compile(r"\b(?:ultimo|attico|superattico|mansarda|sottotetto)\b")
-_SEMINTERRATO_RE = re.compile(r"\b(?:seminterrato|interrato|sottostrada|s1|s-1|-1)\b")
-_RIALZATO_RE = re.compile(r"\b(?:rialzato|rialz\.?|p\.?r\.?|piano\s+rialzato)\b")
-_AMMEZZATO_RE = re.compile(r"\b(?:ammezzato|mezzanino)\b|(?:^|\s)m(?:\s|$)")
-_TERRA_RE = re.compile(r"\b(?:terra|p\.?t\.?|piano\s+0|piano\s+zero)\b|(?:^|\s)t(?:\s|$)")
-_FLOOR_OF_TOTAL_RE = re.compile(r"\b(\d{1,2})\s*[°º]?\s*(?:su|di|/)\s*(\d{1,2})\b")
-_FLOOR_INT_RE = re.compile(r"\b(\d{1,2})\s*[°º]?\b")
-
-_ITALIAN_ORDINALS: dict[str, float] = {
-    "primo": 1.0,
-    "secondo": 2.0,
-    "terzo": 3.0,
-    "quarto": 4.0,
-    "quinto": 5.0,
-    "sesto": 6.0,
-    "settimo": 7.0,
-    "ottavo": 8.0,
-    "nono": 9.0,
-    "decimo": 10.0,
-    "undicesimo": 11.0,
-    "dodicesimo": 12.0,
-}
-
-_APE_EXPLICIT_RE = re.compile(
-    r"(?:classe\s*(?:energetica\s*)?)?\b(A4|A3|A2|A1|A\+|A|B|C|D|E|F|G)\b",
-    re.IGNORECASE,
-)
-_APE_MISSING_RE = re.compile(
-    r"\b(?:esente|non\s+soggett|in\s+attesa|in\s+fase|da\s+definire|n/?d|n/?a)\b",
-    re.IGNORECASE,
-)
-
-
-def strip_accents(text: str) -> str:
-    """Strip Unicode combining diacritics using NFD normalization."""
-    decomposed = unicodedata.normalize("NFD", text)
-    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-
-
 def normalize_text(text: str | None) -> str:
     """Lowercase, NFD accent-strip, normalize apostrophes and collapse whitespace."""
-    if not text:
-        return ""
-    cleaned = strip_accents(text).lower()
-    cleaned = cleaned.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return fold_italian(text or "")
 
 
 def tokenize_italian(text: str | None) -> set[str]:
@@ -245,10 +209,7 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     # Handle comma-separated parts: distinguish "Via Torino, 21" from "Via Torino 21, Milano"
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if len(parts) >= 2:
-        if _CIVIC_ONLY_RE.fullmatch(parts[1]):
-            text = f"{parts[0]} {parts[1]}"
-        else:
-            text = parts[0]
+        text = f"{parts[0]} {parts[1]}" if _CIVIC_ONLY_RE.fullmatch(parts[1]) else parts[0]
     elif parts:
         text = parts[0]
 
@@ -288,85 +249,6 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
 normalize_street = normalize_address
 
 
-def normalize_floor(raw: str | int | float | None) -> tuple[float | None, bool]:
-    """Normalize an Italian floor label into `(floor_num, is_top_floor)`.
-
-    Mappings:
-      - `seminterrato` / `S1` / `interrato` -> `-1.0`
-      - `terra` / `PT` / `T` -> `0.0`
-      - `rialzato` / `PR` -> `0.5`
-      - `ammezzato` / `M` -> `0.7`
-      - `1..40` (or Italian ordinals `primo`..`dodicesimo`) -> `float`
-      - `ultimo` / `attico` / `mansarda` / `N su N` -> `is_top_floor = True`
-    """
-    if raw is None:
-        return None, False
-
-    if isinstance(raw, (int, float)):
-        val = float(raw)
-        if -5.0 <= val <= 40.0:
-            return val, False
-        return None, False
-
-    text = normalize_text(str(raw))
-    if not text:
-        return None, False
-
-    is_top = bool(_TOP_FLOOR_RE.search(text))
-
-    # Special named floors
-    if _SEMINTERRATO_RE.search(text):
-        return -1.0, is_top
-    if _RIALZATO_RE.search(text):
-        return 0.5, is_top
-    if _AMMEZZATO_RE.search(text):
-        return 0.7, is_top
-    if _TERRA_RE.search(text):
-        return 0.0, is_top
-
-    # "N su M" / "N di M" / "N/M" (e.g. "5 su 5", "Piano 3 di 6")
-    of_total = _FLOOR_OF_TOTAL_RE.search(text)
-    if of_total:
-        num = int(of_total.group(1))
-        tot = int(of_total.group(2))
-        if 0 <= num <= 40:
-            if tot > 0 and num == tot:
-                is_top = True
-            return float(num), is_top
-
-    # Italian ordinal words (primo .. dodicesimo)
-    for word, val in _ITALIAN_ORDINALS.items():
-        if re.search(rf"\b{word}\b", text):
-            return val, is_top
-
-    # Plain integer 0..40 (e.g. "3° piano", "Piano 4", "6")
-    int_m = _FLOOR_INT_RE.search(text)
-    if int_m:
-        num = int(int_m.group(1))
-        if 0 <= num <= 40:
-            return float(num), is_top
-
-    return None, is_top
-
-
-def normalize_ape_class(raw: str | None) -> str | None:
-    """Normalize an Italian APE energy class label to `A4..G` or `None` if unknown/exempt."""
-    if not raw:
-        return None
-    text = raw.strip()
-    if not text or _APE_MISSING_RE.search(text):
-        return None
-    m = _APE_EXPLICIT_RE.search(text)
-    if not m:
-        return None
-    token = m.group(1).upper()
-    if token == "A+":
-        return "A2"
-    if token == "A":
-        return "A1"
-    return token
-
-
 def normalize_agency_name(raw: str | None) -> str | None:
     """Normalize an Italian real-estate agency name for dedup & same-agency checks."""
     if not raw:
@@ -377,3 +259,17 @@ def normalize_agency_name(raw: str | None) -> str | None:
     norm = re.sub(r"[^\w\s]", " ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
     return norm or normalize_text(raw) or None
+
+
+__all__ = [
+    "ENERGY_CLASS_ORDER",
+    "ITALIAN_STOPWORDS",
+    "normalize_address",
+    "normalize_agency_name",
+    "normalize_ape_class",
+    "normalize_floor",
+    "normalize_street",
+    "normalize_text",
+    "strip_accents",
+    "tokenize_italian",
+]

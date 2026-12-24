@@ -308,9 +308,12 @@ class BuyerIntelligenceService:
             )
 
         min_ape = normalize_ape_class(rules.get("min_ape_class"))
-        if min_ape is not None and eff_ape is not None:
-            if _APE_RANK.get(eff_ape, 0) < _APE_RANK.get(min_ape, 0):
-                failed_rules.append(f"min_ape_class: APE {eff_ape} worse than required {min_ape}")
+        if (
+            min_ape is not None
+            and eff_ape is not None
+            and _APE_RANK.get(eff_ape, 0) < _APE_RANK.get(min_ape, 0)
+        ):
+            failed_rules.append(f"min_ape_class: APE {eff_ape} worse than required {min_ape}")
 
         if rules.get("forbid_ground_or_basement") and cluster.floor_num is not None and cluster.floor_num <= 0.0:
             failed_rules.append(
@@ -339,16 +342,17 @@ class BuyerIntelligenceService:
 
         # Hydro hazard dealbreaker
         max_hydro = rules.get("max_hydro_risk")
+        max_hydro_norm = str(max_hydro).strip().lower() if max_hydro is not None else ""
         if (
-            max_hydro
+            max_hydro_norm
             and ctx.hydro_hazard is not None
             and ctx.hydro_hazard.risk_tier in _HYDRO_RANK
-            and str(max_hydro) in _HYDRO_RANK
+            and max_hydro_norm in _HYDRO_RANK
+            and _HYDRO_RANK[ctx.hydro_hazard.risk_tier] > _HYDRO_RANK[max_hydro_norm]
         ):
-            if _HYDRO_RANK[ctx.hydro_hazard.risk_tier] > _HYDRO_RANK[str(max_hydro)]:
-                failed_rules.append(
-                    f"max_hydro_risk: tier '{ctx.hydro_hazard.risk_tier}' exceeds allowed '{max_hydro}'"
-                )
+            failed_rules.append(
+                f"max_hydro_risk: tier '{ctx.hydro_hazard.risk_tier}' exceeds allowed '{max_hydro_norm}'"
+            )
 
         # Commute dealbreakers (global or per-POI max_min)
         poi_max_map = {
@@ -370,8 +374,10 @@ class BuyerIntelligenceService:
                         f"max_commute_min:{leg.destination_name} ({leg.duration_min:.1f}m > {limit:.1f}m)"
                     )
 
-        # Financial DTI dealbreaker
+        # Financial DTI dealbreaker (falls back to financial_ctx.max_dti_pct when hard_rules omits it)
         max_dti = rules.get("max_dti_pct")
+        if max_dti is None and profile.financial_ctx:
+            max_dti = profile.financial_ctx.get("max_dti_pct")
         if max_dti is not None and ctx.tco_summary is not None and ctx.tco_summary.stress_tests:
             base_dti = ctx.tco_summary.stress_tests[0].get("dti_pct")
             if base_dti is not None and float(base_dti) > float(max_dti):
@@ -479,14 +485,14 @@ class BuyerIntelligenceService:
             subscores["building_features"] = round(_clamp(bf_score), 2)
 
         # ---- 3. Weighted Composite Score ----
-        weights = profile.soft_weights or DEFAULT_SOFT_WEIGHTS
+        weights = profile.soft_weights if profile.soft_weights else DEFAULT_SOFT_WEIGHTS
         if not passed_hard:
             composite = 0.0
         else:
             w_total = 0.0
             w_score = 0.0
             for dim, score_val in subscores.items():
-                w = float(weights.get(dim, DEFAULT_SOFT_WEIGHTS.get(dim, 0.0)))
+                w = float(weights.get(dim, 0.0))
                 if w > 0:
                     w_score += score_val * w
                     w_total += w
@@ -532,8 +538,14 @@ class BuyerIntelligenceService:
         checklist_updates: Mapping[str, Any] | None = None,
     ) -> ShortlistItem:
         """Create or update a shortlist item, preserving & merging Italian visit checklist items."""
-        if user_rating is not None and not (1 <= user_rating <= 5):
+        if user_rating is not None and (
+            isinstance(user_rating, bool) or not (1 <= user_rating <= 5)
+        ):
             raise ValueError(f"user_rating must be between 1 and 5, got {user_rating}")
+
+        cluster = await self.db.get_cluster(cluster_id, include_listings=False)
+        if cluster is None:
+            raise ValueError(f"Cluster {cluster_id!r} not found.")
 
         existing = await self.db.get_shortlist_item(cluster_id)
         eff_status: ShortlistStatus = (
@@ -558,7 +570,13 @@ class BuyerIntelligenceService:
                     entry.update(dict(val))
                     checklist[key] = entry
                 else:
-                    checklist[key] = {"label": key, "checked": bool(val), "note": str(val)}
+                    existing_entry = checklist.get(key)
+                    label = (
+                        existing_entry["label"]
+                        if isinstance(existing_entry, Mapping) and "label" in existing_entry
+                        else key
+                    )
+                    checklist[key] = {"label": label, "checked": bool(val), "note": str(val)}
 
         item = ShortlistItem(
             cluster_id=cluster_id,

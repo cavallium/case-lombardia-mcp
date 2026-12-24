@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import unicodedata
 from typing import Any, Protocol, runtime_checkable
 
+from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
 
 from case_lombardia_mcp.http_client import HttpClient
-from case_lombardia_mcp.lombardia import resolve_province
+from case_lombardia_mcp.lombardia import lookup_lombardia_comune, resolve_province
 from case_lombardia_mcp.models import (
     ContractType,
     CoordPrecision,
@@ -20,29 +22,16 @@ from case_lombardia_mcp.models import (
     PropertyType,
     SearchQuery,
 )
+from case_lombardia_mcp.shared_utils import (
+    ENERGY_CLASS_ORDER,
+    fold_italian,
+    normalize_ape_class,
+    normalize_floor,
+)
 
 APIFY_BASE_URL = "https://api.apify.com/v2"
 DEFAULT_APIFY_TIMEOUT_S = 60.0
 
-ENERGY_CLASS_ORDER: dict[str, int] = {
-    "A4": 1,
-    "A3": 2,
-    "A2": 3,
-    "A1": 4,
-    "A+": 4,
-    "A": 5,
-    "B": 6,
-    "C": 7,
-    "D": 8,
-    "E": 9,
-    "F": 10,
-    "G": 11,
-}
-
-_ENERGY_TOKEN_RE = re.compile(
-    r"\b(A4|A3|A2|A1|A\+|A|B|C|D|E|F|G|ESENTE|NC)\b",
-    re.IGNORECASE,
-)
 _CIVIC_STREET_RE = re.compile(
     r"(?i)\b(?:via|viale|v\.le|corso|c\.so|piazza|p\.zza|piazzale|largo|vicolo|strada|"
     r"localit[aà]|borgo|bastioni|lungo|ripa|alzaia|galleria|passaggio)\s+"
@@ -50,7 +39,109 @@ _CIVIC_STREET_RE = re.compile(
 )
 _NUM_TOKEN_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
 _THOUSANDS_DOT_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+$")
-_FLOOR_INT_RE = re.compile(r"(-?\d+)")
+_THOUSANDS_COMMA_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+$")
+
+_BOOL_UNKNOWN_TOKENS: frozenset[str] = frozenset(
+    {
+        "",
+        "-",
+        "—",
+        "–",
+        "n/d",
+        "n/a",
+        "nd",
+        "na",
+        "none",
+        "null",
+        "unknown",
+        "non indicato",
+        "non indicata",
+        "non specificato",
+        "non specificata",
+        "non dichiarato",
+        "non dichiarata",
+        "non disponibile",
+        "da definire",
+    }
+)
+_BOOL_FALSE_TOKENS: frozenset[str] = frozenset(
+    {
+        "0",
+        "false",
+        "no",
+        "assente",
+        "assenti",
+        "nessuno",
+        "nessuna",
+        "vuoto",
+        "vuota",
+        "non presente",
+        "non arredato",
+        "non arredata",
+        "senza",
+    }
+)
+_BOOL_TRUE_TOKENS: frozenset[str] = frozenset(
+    {
+        "1",
+        "true",
+        "yes",
+        "si",
+        "presente",
+        "presenti",
+        "incluso",
+        "inclusa",
+        "inclusi",
+        "disponibile",
+        "arredato",
+        "arredata",
+        "parzialmente arredato",
+        "semi arredato",
+        "semiarredato",
+        "con cucina",
+        "solo cucina",
+    }
+)
+_BOOL_POSITIVE_AMENITY_RE = re.compile(
+    r"\b(?:"
+    r"box|garage|post[oi]\s+auto|autorimess[ae]|parcheggi\w*|"
+    r"balcon\w*|terrazz\w*|giardin\w*|ascensor\w*|arredat\w*|"
+    r"climatizz\w*|condizionat\w*|aria\s+condizion\w*|"
+    r"autonomo|centralizzato|privato|comune|condominiale|condiviso|"
+    r"coperto|scoperto|singolo|doppio"
+    r")\b"
+)
+
+_VILLA_PROP_RE = re.compile(
+    r"\b(?:vill[ae]|villett[ae]|chalet|casal[ei]|casa\s+indipendente|"
+    r"a\s+schiera|bifamiliar[ei]|trifamiliar[ei]|unifamiliar[ei]|singlefamilyresidence)\b"
+)
+_ROOM_PROP_RE = re.compile(
+    r"\b(?:stanz[ae]|camer[ae]|post[oi]\s+letto|bedrooms?|rooms?)\b"
+)
+_GARAGE_PROP_RE = re.compile(
+    r"\b(?:garages?|box|post[oi]\s+auto|parcheggi\w*|autorimess[ae])\b"
+)
+_GENERIC_SCHEMA_TYPES: frozenset[str] = frozenset(
+    {"realestatelisting", "product", "offer", "place"}
+)
+_JSON_LD_ALLOWED_TYPES: tuple[str, ...] = (
+    "apartment",
+    "residence",
+    "house",
+    "singlefamilyresidence",
+    "realestatelisting",
+    "product",
+    "offer",
+)
+
+
+def first_present(*vals: Any) -> Any:
+    """Return the first value that is neither None nor empty string (preserves 0 and False)."""
+    for val in vals:
+        if val is not None and val != "":
+            return val
+    return None
 
 
 class PortalSearchOutput(BaseModel):
@@ -110,9 +201,7 @@ def parse_italian_number(raw: Any) -> float | None:
         if _THOUSANDS_DOT_RE.match(token):
             token = token.replace(".", "")
     elif "," in token:
-        parts = token.split(",")
-        if len(parts) == 2 and len(parts[1]) == 3 and len(parts[0].lstrip("-")) <= 3:
-            # Ambiguous e.g. '1,200' -> treat as thousands if 3 digits after comma and looks like price
+        if _THOUSANDS_COMMA_RE.match(token):
             token = token.replace(",", "")
         else:
             token = token.replace(",", ".")
@@ -128,7 +217,7 @@ def parse_italian_int(raw: Any) -> int | None:
     val = parse_italian_number(raw)
     if val is None:
         return None
-    return int(round(val))
+    return round(val)
 
 
 def parse_coord(raw: Any, *, is_lat: bool = True) -> float | None:
@@ -155,70 +244,45 @@ def parse_coord(raw: Any, *, is_lat: bool = True) -> float | None:
 
 
 def parse_bool_flag(raw: Any) -> bool | None:
-    """Coerce Italian/JSON boolean representations ('Sì', '1', True, 'No', '0') to bool | None."""
+    """Coerce Italian/JSON boolean representations ('Sì', '1', True, 'No', '0') to bool | None.
+
+    Returns None for empty/unknown containers, placeholder markers ('Non indicato', 'N/D', '-'),
+    bare numeric enum IDs other than 0/1, and unrecognized strings.
+    """
     if raw is None:
         return None
     if isinstance(raw, bool):
         return raw
-    if isinstance(raw, (int, float)):
-        return bool(raw)
-    s = str(raw).strip().lower()
-    if not s:
+    if isinstance(raw, (dict, list, tuple, set)):
         return None
-    if s in {"1", "true", "yes", "si", "sì", "presente", "incluso", "disponibile"}:
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            return None
+        if raw == 0:
+            return False
+        if raw == 1:
+            return True
+        return None
+    s = fold_italian(str(raw))
+    if s in _BOOL_UNKNOWN_TOKENS:
+        return None
+    if s in _BOOL_FALSE_TOKENS or s.startswith(("non ", "senza ", "no ", "nessun", "assent")):
+        return False
+    if s in _BOOL_TRUE_TOKENS or s.startswith(("si,", "si ", "yes,", "yes ")):
         return True
-    if s in {"0", "false", "no", "assente", "nessuno", "non presente"}:
-        return False
-    # Non-empty descriptive string like "Box privato" or "Balcone" counts as True
-    if s.startswith("non ") or s.startswith("senza "):
-        return False
-    return True
+    if _BOOL_POSITIVE_AMENITY_RE.search(s):
+        return True
+    return None
 
 
 def parse_floor_info(raw: Any) -> tuple[float | None, bool]:
-    """Parse Italian floor text into (floor_num, is_top_floor)."""
-    if raw is None:
-        return None, False
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
-        return float(raw), False
-    text = str(raw).strip()
-    if not text:
-        return None, False
-    low = text.lower()
-    is_top = any(tok in low for tok in ("ultimo", "attico", "superattico", "mansarda"))
-    if any(tok in low for tok in ("rialzat", "mezzanin", "ammezzat")) or low == "r":
-        return 0.5, is_top
-    if any(tok in low for tok in ("seminterr", "interrat", "sottosuolo")) or low in {"s", "s1", "-1"}:
-        return -1.0, is_top
-    if any(tok in low for tok in ("piano terra", "terra")) or low in {"t", "pt", "0"}:
-        return 0.0, is_top
-    match = _FLOOR_INT_RE.search(low)
-    if match:
-        try:
-            return float(int(match.group(1))), is_top
-        except ValueError:
-            pass
-    return None, is_top
+    """Parse Italian floor text into (floor_num, is_top_floor) via canonical shared_utils."""
+    return normalize_floor(raw)
 
 
 def normalize_energy_class(raw: Any) -> str | None:
-    """Normalize APE energy class string to canonical uppercase code (A4..G, ESENTE, NC)."""
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    upper = text.upper()
-    if upper in ENERGY_CLASS_ORDER or upper in {"ESENTE", "NC"}:
-        return upper
-    if "ESENTE" in upper or "NON SOGGETTO" in upper:
-        return "ESENTE"
-    if "IN ATTESA" in upper or "NON INDICAT" in upper or "NON CLASSIFIC" in upper:
-        return None
-    match = _ENERGY_TOKEN_RE.search(upper)
-    if match:
-        return match.group(1).upper()
-    return None
+    """Normalize APE energy class string to canonical A4..G via shared_utils."""
+    return normalize_ape_class(raw)
 
 
 def normalize_contract_type(raw: Any, default: ContractType = "sale") -> ContractType:
@@ -241,21 +305,10 @@ def normalize_property_type(raw: Any, default: PropertyType = "apartment") -> Pr
     """Normalize Italian/English property type label to canonical PropertyType."""
     if raw is None:
         return default
-    low = str(raw).strip().lower()
-    if not low:
+    low = fold_italian(str(raw))
+    if not low or low in _GENERIC_SCHEMA_TYPES:
         return default
-    if any(k in low for k in ("vill", "chalet", "casale", "casa indipendente", "schiera", "bifamiliare")):
-        return "villa"
-    if any(k in low for k in ("loft", "mansard", "open space")):
-        return "loft"
-    if any(k in low for k in ("stanz", "camer", "posto letto", "bedroom", "room")):
-        return "room"
-    if any(k in low for k in ("garage", "box", "posto auto", "parcheggio")):
-        return "garage"
-    if any(k in low for k in ("uffici", "negoz", "commercial", "capannon", "magazzin", "office", "premise")):
-        return "commercial"
-    if any(k in low for k in ("terren", "rustic", "agricol", "land")):
-        return "land"
+    # Match explicit residential apartment labels BEFORE secondary amenity words ('box', 'camere', 'villa')
     if any(
         k in low
         for k in (
@@ -263,17 +316,29 @@ def normalize_property_type(raw: Any, default: PropertyType = "apartment") -> Pr
             "bilocal",
             "trilocal",
             "quadrilocal",
+            "pentalocal",
             "monolocal",
             "attic",
             "flat",
             "apartment",
-            "home",
             "penthouse",
             "duplex",
-            "residenzial",
-            "casa",
         )
     ):
+        return "apartment"
+    if _VILLA_PROP_RE.search(low):
+        return "villa"
+    if any(k in low for k in ("loft", "mansard", "open space")):
+        return "loft"
+    if _ROOM_PROP_RE.search(low):
+        return "room"
+    if _GARAGE_PROP_RE.search(low):
+        return "garage"
+    if any(k in low for k in ("uffici", "negoz", "commercial", "capannon", "magazzin", "office", "premise")):
+        return "commercial"
+    if any(k in low for k in ("terren", "rustic", "agricol", "land")):
+        return "land"
+    if any(k in low for k in ("home", "residenzial", "casa", "residence", "house")):
         return "apartment"
     return "other"
 
@@ -328,12 +393,12 @@ def apply_post_filters(
             item.ape_class, query.energy_class
         ):
             continue
-        if query.min_bathrooms is not None:
-            if item.bathrooms is None or item.bathrooms < query.min_bathrooms:
-                continue
-        if query.is_furnished is not None:
-            if item.is_furnished is not query.is_furnished:
-                continue
+        if query.min_bathrooms is not None and (
+            item.bathrooms is None or item.bathrooms < query.min_bathrooms
+        ):
+            continue
+        if query.is_furnished is not None and item.is_furnished is not query.is_furnished:
+            continue
         if include_core_filters:
             if query.min_price is not None and (
                 item.price_eur is None or item.price_eur < query.min_price
@@ -462,15 +527,23 @@ class ApifyActorClient:
         if not token:
             raise ValueError("APIFY_TOKEN is not configured")
 
-        cap = self.settings.apify_max_charge_usd
-        effective_charge = cap if max_charge_usd is None else min(float(max_charge_usd), cap)
-        if effective_charge <= 0:
-            raise ValueError("max_charge_usd must be positive")
+        cap = float(self.settings.apify_max_charge_usd)
+        if max_charge_usd is not None:
+            req_charge = float(max_charge_usd)
+            if not math.isfinite(req_charge) or req_charge <= 0:
+                raise ValueError("max_charge_usd must be finite and positive")
+            effective_charge = min(req_charge, cap)
+        else:
+            effective_charge = cap
+        if not math.isfinite(effective_charge) or effective_charge <= 0:
+            raise ValueError("max_charge_usd must be finite and positive")
 
         url = f"{APIFY_BASE_URL}/actors/{actor_id}/run-sync-get-dataset-items"
         params = {"maxTotalChargeUsd": f"{effective_charge:.4f}".rstrip("0").rstrip(".")}
         headers = {"Authorization": f"Bearer {token}"}
-        effective_timeout = timeout_s if timeout_s is not None else self.timeout_s
+        effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
+        if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+            raise ValueError("timeout_s must be finite and positive")
 
         data = await self.http_client.post_json(
             url,
@@ -622,3 +695,155 @@ class ApifyActorClient:
             photos=_extract_photos(item),
             raw_payload=item,
         )
+
+
+def parse_json_ld_payload(
+    data: Any,
+    *,
+    portal: PortalName,
+    default_url: str | None = None,
+    id_regex: re.Pattern[str] | None = None,
+) -> list[Listing]:
+    """Parse a decoded JSON-LD object/array (supporting @graph) into canonical Listings."""
+    out: list[Listing] = []
+    blocks = data if isinstance(data, list) else [data]
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        graph = block.get("@graph")
+        nodes = graph if isinstance(graph, list) else [block]
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            raw_ld_type = node.get("@type")
+            if isinstance(raw_ld_type, list):
+                ld_types = [str(t).strip().lower() for t in raw_ld_type if t]
+            else:
+                t_str = str(raw_ld_type or "").strip().lower()
+                ld_types = [t_str] if t_str else []
+            if not any(
+                allowed in t for t in ld_types for allowed in _JSON_LD_ALLOWED_TYPES
+            ):
+                continue
+
+            offers = node.get("offers") if isinstance(node.get("offers"), dict) else {}
+            addr = node.get("address") if isinstance(node.get("address"), dict) else {}
+            geo = node.get("geo") if isinstance(node.get("geo"), dict) else {}
+            floor_size = node.get("floorSize") if isinstance(node.get("floorSize"), dict) else {}
+
+            url = str(first_present(node.get("url"), offers.get("url"), default_url) or "")
+            raw_id: Any = None
+            if id_regex is not None and url:
+                m = id_regex.search(url)
+                if m:
+                    raw_id = m.group(1)
+            if raw_id is None:
+                raw_id = first_present(node.get("identifier"), node.get("@id"))
+            if raw_id is None and url:
+                m_fallback = re.search(r"(\d{5,})", url)
+                if m_fallback:
+                    raw_id = m_fallback.group(1)
+            if raw_id is None:
+                continue
+
+            lat = parse_coord(geo.get("latitude"), is_lat=True)
+            lon = parse_coord(geo.get("longitude"), is_lat=False)
+            address_raw = str(addr.get("streetAddress") or "").strip() or None
+            coord_precision: CoordPrecision = "none"
+            if lat is not None and lon is not None:
+                coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
+
+            images_raw = node.get("image")
+            photos: list[str] = []
+            if isinstance(images_raw, list):
+                for u in images_raw:
+                    if isinstance(u, str) and u.startswith("http"):
+                        photos.append(u)
+                    elif isinstance(u, dict):
+                        u_str = first_present(u.get("url"), u.get("contentUrl"))
+                        if isinstance(u_str, str) and u_str.startswith("http"):
+                            photos.append(u_str)
+            elif isinstance(images_raw, str) and images_raw.startswith("http"):
+                photos = [images_raw]
+
+            comune = str(addr.get("addressLocality") or "").strip() or None
+            provincia = normalize_provincia(addr.get("addressRegion")) or normalize_provincia(comune)
+            if provincia is None and comune:
+                found_com = lookup_lombardia_comune(comune)
+                if found_com is not None:
+                    provincia = found_com[0]
+
+            specific_type = next(
+                (t for t in ld_types if t not in _GENERIC_SCHEMA_TYPES and t != "residence"),
+                None,
+            )
+            if specific_type:
+                prop_type = normalize_property_type(specific_type, default="apartment")
+            else:
+                from_name = normalize_property_type(node.get("name"), default="apartment")
+                prop_type = "apartment" if from_name == "other" else from_name
+
+            out.append(
+                Listing(
+                    portal=portal,
+                    portal_listing_id=str(raw_id),
+                    url=url,
+                    contract_type=normalize_contract_type(url, default="sale"),
+                    property_type=prop_type,
+                    status="active",
+                    title=str(node.get("name") or "").strip(),
+                    description=str(node.get("description") or "").strip(),
+                    price_eur=parse_italian_number(
+                        first_present(offers.get("price"), node.get("price"))
+                    ),
+                    sqm=parse_italian_number(
+                        floor_size.get("value") if floor_size else node.get("floorSize")
+                    ),
+                    rooms=parse_italian_int(node.get("numberOfRooms")),
+                    bathrooms=parse_italian_int(
+                        first_present(
+                            node.get("numberOfBathroomsTotal"),
+                            node.get("numberOfFullBathrooms"),
+                        )
+                    ),
+                    provincia=provincia,
+                    comune=comune,
+                    address_raw=address_raw,
+                    lat=lat,
+                    lon=lon,
+                    coord_precision=coord_precision,
+                    photos=list(dict.fromkeys(photos)),
+                    raw_payload=node,
+                )
+            )
+    return out
+
+
+def parse_json_ld_listings(
+    html_or_soup: str | BeautifulSoup,
+    *,
+    portal: PortalName,
+    default_url: str | None = None,
+    id_regex: re.Pattern[str] | None = None,
+) -> list[Listing]:
+    """Extract and parse all `<script type='application/ld+json'>` blocks into canonical Listings."""
+    soup = (
+        html_or_soup
+        if isinstance(html_or_soup, BeautifulSoup)
+        else BeautifulSoup(html_or_soup, "html.parser")
+    )
+    listings: list[Listing] = []
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw_text = script.string or script.get_text()
+        if not raw_text or not raw_text.strip():
+            continue
+        try:
+            data = json.loads(raw_text)
+        except ValueError:
+            continue
+        listings.extend(
+            parse_json_ld_payload(
+                data, portal=portal, default_url=default_url, id_regex=id_regex
+            )
+        )
+    return listings

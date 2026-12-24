@@ -351,9 +351,12 @@ async def test_subito_urn_lookup_delta_check_and_geo_endpoints(
     assert single is not None
     assert single.portal_listing_id == urn
     assert delta == {"newads": True, "count": 4}
-    assert len(provs) == 1 and provs[0]["short_name"] == "MI"
-    assert len(towns) == 1 and towns[0]["istat"] == "015146"
-    assert len(zones) == 1 and zones[0]["key"] == "015146-1"
+    assert len(provs) == 1
+    assert provs[0]["short_name"] == "MI"
+    assert len(towns) == 1
+    assert towns[0]["istat"] == "015146"
+    assert len(zones) == 1
+    assert zones[0]["key"] == "015146-1"
 
 
 # ---------------------------------------------------------------------------
@@ -818,16 +821,20 @@ async def test_portal_registry_fanout_and_location_resolver(
 
 def test_parse_portal_url_offline_and_rejects_arbitrary_urls() -> None:
     s = parse_portal_url("https://www.subito.it/appartamenti/trilocale-milano-673002245.htm")
-    assert s.portal == "subito" and s.portal_listing_id == "673002245"
+    assert s.portal == "subito"
+    assert s.portal_listing_id == "673002245"
 
     im = parse_portal_url("https://www.immobiliare.it/annunci/115987654/")
-    assert im.portal == "immobiliare" and im.portal_listing_id == "115987654"
+    assert im.portal == "immobiliare"
+    assert im.portal_listing_id == "115987654"
 
     id_ = parse_portal_url("https://www.idealista.it/immobile/29104567/")
-    assert id_.portal == "idealista" and id_.portal_listing_id == "29104567"
+    assert id_.portal == "idealista"
+    assert id_.portal_listing_id == "29104567"
 
     ca = parse_portal_url("https://www.casa.it/immobili/49887766/")
-    assert ca.portal == "casa" and ca.portal_listing_id == "49887766"
+    assert ca.portal == "casa"
+    assert ca.portal_listing_id == "49887766"
 
     for bad in [
         "http://169.254.169.254/latest/meta-data/",
@@ -964,18 +971,19 @@ def test_import_valid_json_html_and_manual_listing(test_settings: Settings) -> N
 
 
 def test_apify_client_requires_token(test_settings: Settings, db: Database) -> None:
+    import asyncio
+
     hc = HttpClient(settings=test_settings, db=db, host_rate_limits={})
     client = ApifyActorClient(hc)
     with pytest.raises(ValueError, match="APIFY_TOKEN"):
-        import asyncio
-
         asyncio.run(client.run_actor("some~actor", {"maxItems": 5}))
 
 
 def test_import_from_html_and_json_autodetect_all_4_portals() -> None:
     # 1. Subito JSON auto-detect
     subito_listings = import_from_json(json.dumps({"ads": [_make_subito_ad()]}))
-    assert len(subito_listings) == 1 and subito_listings[0].portal == "subito"
+    assert len(subito_listings) == 1
+    assert subito_listings[0].portal == "subito"
 
     # 2. Idealista v3.5 JSON auto-detect
     idealista_listings = import_from_json(
@@ -1127,10 +1135,14 @@ async def test_immobiliare_and_idealista_apify_paths(tmp_db_path: Path, db: Data
         imm_out = await ImmobiliareAdapter(hc).search(SearchQuery(provincia="VA"))
         id_out = await IdealistaAdapter(hc).search(SearchQuery(provincia="MN"))
 
-    assert imm_out.status.status == "live" and imm_out.status.backend == "apify"
-    assert len(imm_out.listings) == 1 and imm_out.listings[0].provincia == "VA"
-    assert id_out.status.status == "live" and id_out.status.backend == "apify"
-    assert len(id_out.listings) == 1 and id_out.listings[0].provincia == "MN"
+    assert imm_out.status.status == "live"
+    assert imm_out.status.backend == "apify"
+    assert len(imm_out.listings) == 1
+    assert imm_out.listings[0].provincia == "VA"
+    assert id_out.status.status == "live"
+    assert id_out.status.backend == "apify"
+    assert len(id_out.listings) == 1
+    assert id_out.listings[0].provincia == "MN"
 
 
 # ---------------------------------------------------------------------------
@@ -1361,4 +1373,404 @@ async def test_crr2_comune_lookup_beats_province_substring_and_backfills_registr
         assert alzate_reg["provincia"] is not None
         assert alzate_reg["provincia"]["sigla"] == "CO"
         assert "alzate-brianza-como" in alzate_reg["search_urls"]["idealista"]
+
+
+# ---------------------------------------------------------------------------
+# Deep Audit Wave 2 regression tests (PI-4..PI-22, DRIFT-13/14)
+# ---------------------------------------------------------------------------
+
+
+def test_pi4_falsy_zero_and_false_preserved_casa_and_immobiliare() -> None:
+    from case_lombardia_mcp.portals.casa import parse_casa_json
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    casa_items = parse_casa_json(
+        {
+            "id": "9001",
+            "title": "Bilocale piano terra",
+            "price": 180000,
+            "floor": 0,
+            "condoFees": 0,
+            "elevator": False,
+            "balcony": False,
+            "terrace": False,
+            "garden": False,
+            "parking": False,
+            "airConditioning": False,
+            "furnished": False,
+            "features": {"floor": 3, "elevator": True, "furnished": True, "condoFees": 150},
+        }
+    )
+    assert len(casa_items) == 1
+    c = casa_items[0]
+    assert c.floor_num == 0.0
+    assert c.condo_fees_monthly == 0.0
+    assert c.has_elevator is False
+    assert c.has_balcony is False
+    assert c.has_terrace is False
+    assert c.has_garden is False
+    assert c.has_parking is False
+    assert c.has_ac is False
+    assert c.is_furnished is False
+
+    imm_items = parse_immobiliare_json(
+        {
+            "id": 9002,
+            "title": "Trilocale piano terra",
+            "price": {"value": None, "formattedValue": "€ 285.000"},
+            "properties": [
+                {
+                    "surface": "80 m²",
+                    "floor": {"value": 0, "abbreviation": "T"},
+                    "costs": {"condominiumExpenses": 0},
+                    "condominiumExpenses": 200,
+                    "elevator": False,
+                    "balcony": False,
+                    "terrace": False,
+                    "garden": False,
+                    "ga4Garage": False,
+                    "garage": True,
+                    "airConditioning": False,
+                    "furniture": False,
+                    "furnished": True,
+                }
+            ],
+        }
+    )
+    assert len(imm_items) == 1
+    im = imm_items[0]
+    assert im.price_eur == 285000.0
+    assert im.floor_num == 0.0
+    assert im.condo_fees_monthly == 0.0
+    assert im.has_elevator is False
+    assert im.has_balcony is False
+    assert im.has_terrace is False
+    assert im.has_garden is False
+    assert im.has_parking is False
+    assert im.has_ac is False
+    assert im.is_furnished is False
+
+
+def test_pi5_pi22_parse_bool_flag_subito_enums_terrace_and_empty_id() -> None:
+    from case_lombardia_mcp.portals.base import parse_bool_flag
+    from case_lombardia_mcp.portals.subito import parse_subito_json
+
+    for unknown in ({}, [], "Non indicato", "Non specificato", "n/d", "N/A", "-", "nd", "2", "foobar"):
+        assert parse_bool_flag(unknown) is None, f"Expected None for {unknown!r}"
+    for falsy in ("Non presente", "Assente", "Nessuna", "Nessuno", "Vuoto", "No", "Senza", "0", False):
+        assert parse_bool_flag(falsy) is False, f"Expected False for {falsy!r}"
+    for truthy in ("1", "Sì", "Si", "True", True, "Box privato"):
+        assert parse_bool_flag(truthy) is True, f"Expected True for {truthy!r}"
+
+    ad = _make_subito_ad()
+    ad["features"] = [
+        {"uri": "/elevator", "values": [{"key": "2", "value": "No"}]},
+        {"uri": "/garden", "values": [{"key": "2", "value": "Non indicato"}]},
+        {"uri": "/balcony", "values": [{"key": "2", "value": "Senza terrazzo"}]},
+        {"uri": "/parking", "values": [{"key": "1", "value": "Box privato"}]},
+    ]
+    parsed = parse_subito_ad(ad)
+    assert parsed is not None
+    assert parsed.has_elevator is False
+    assert parsed.has_garden is None
+    assert parsed.has_balcony is False
+    assert parsed.has_terrace is False
+    assert parsed.has_parking is True
+
+    # PI-22: reject Subito ad with missing urn and id
+    assert parse_subito_ad({"subject": "No ID"}) is None
+    assert parse_subito_json({"ads": [{"subject": "No ID"}]}) == []
+
+
+def test_pi10_explicit_json_null_guards() -> None:
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    assert parse_immobiliare_json({"props": None}) == []
+    assert parse_immobiliare_json({"props": {"pageProps": None}}) == []
+    assert (
+        parse_immobiliare_json(
+            {"props": {"pageProps": {"dehydratedState": {"queries": [{"state": None}]}}}}
+        )
+        == []
+    )
+    items = parse_immobiliare_json(
+        {"id": 12345, "title": "Test", "properties": [{"multimedia": {"photos": 42}}]}
+    )
+    assert len(items) == 1
+    assert items[0].photos == []
+    assert (
+        import_from_html(
+            '<html><script id="__NEXT_DATA__">{"props": null}</script></html>',
+            portal="subito",
+        )
+        == []
+    )
+
+
+async def test_pi13_apify_rejects_nan_max_charge_usd(tmp_db_path: Path, db: Database) -> None:
+    settings = Settings(db_path=tmp_db_path, apify_token="tok_valid", apify_max_charge_usd=0.5)
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+        client = ApifyActorClient(hc)
+        with pytest.raises(ValueError, match="finite"):
+            await client.run_actor("some~actor", {"maxItems": 1}, max_charge_usd=float("nan"))
+
+
+def test_pi14_normalize_property_type_and_schema_org() -> None:
+    from case_lombardia_mcp.portals.base import normalize_property_type
+    from case_lombardia_mcp.portals.idealista import parse_idealista_json
+
+    assert normalize_property_type("Trilocale con box auto") == "apartment"
+    assert normalize_property_type("Bilocale con 2 camere in zona Villapizzone") == "apartment"
+    assert normalize_property_type("Villa singola con box doppio") == "villa"
+    assert normalize_property_type("Box auto singolo") == "garage"
+    for generic in ("RealEstateListing", "Product", "Offer", "Place"):
+        assert normalize_property_type(generic) == "apartment"
+
+    ld_items = parse_idealista_json(
+        {
+            "@type": "RealEstateListing",
+            "name": "Immobile luminoso a Milano",
+            "url": "https://www.idealista.it/immobile/777123/",
+            "address": {"addressLocality": "Milano", "addressRegion": "Lombardia"},
+        }
+    )
+    assert len(ld_items) == 1
+    assert ld_items[0].property_type == "apartment"
+    assert ld_items[0].provincia == "MI"
+
+
+@respx.mock
+async def test_pi15_subito_milano_zone_gating_accents_and_url_builder(
+    test_settings: Settings, db: Database
+) -> None:
+    respx.get("https://hades.subito.it/v1/geo/regions/4/cities/8/towns").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "towns": [
+                    {"key": "015146", "value": "Milano", "istat": "015146"},
+                    {"key": "015209", "value": "Sesto San Giovanni", "istat": "015209"},
+                ]
+            },
+        )
+    )
+    async with HttpClient(settings=test_settings, db=db, host_rate_limits={}) as hc:
+        adapter = SubitoAdapter(hc)
+        sesto = await adapter.resolve_location(
+            provincia="MI", comune="Sesto San Giovanni", zone="Centro"
+        )
+        assert sesto["istat_code"] == "015209"
+        assert sesto["zone_key"] is None
+
+        citta_studi = await adapter.resolve_location(
+            provincia="MI", comune="Milano", zone="Citta Studi"
+        )
+        assert citta_studi["istat_code"] == "015146"
+        assert citta_studi["zone_key"] == "015146-5"
+
+    url = build_subito_search_url(SearchQuery(comune="Sesto San Giovanni"))
+    assert "/milano/sesto-san-giovanni/" in url
+
+
+@respx.mock
+async def test_pi16_idealista_v35_apify_fallback_filters_center_and_ld(
+    tmp_db_path: Path, db: Database
+) -> None:
+    settings = Settings(
+        db_path=tmp_db_path,
+        idealista_api_key="k",
+        idealista_api_secret="s",
+        apify_token="apify_tok_fallback",
+    )
+    respx.post("https://api.idealista.com/oauth/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "tok", "expires_in": 3600})
+    )
+    respx.post("https://api.idealista.com/3.5/it/search").mock(
+        return_value=httpx.Response(429, json={"error": "rate_limit"})
+    )
+    respx.post(
+        f"https://api.apify.com/v2/actors/{settings.idealista_apify_actor}/run-sync-get-dataset-items"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "propertyCode": "555111",
+                    "url": "https://www.idealista.it/immobile/555111/",
+                    "price": 300000,
+                    "size": 90,
+                    "rooms": 3,
+                    "municipality": "Treviglio",
+                    "province": "BG",
+                },
+                {
+                    "propertyCode": "555222",
+                    "url": "https://www.idealista.it/immobile/555222/",
+                    "price": 300000,
+                    "size": 90,
+                    "rooms": 5,  # Exceeds max_rooms=4 -> filtered out!
+                    "municipality": "Treviglio",
+                    "province": "BG",
+                },
+            ],
+        )
+    )
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+        adapter = IdealistaAdapter(hc)
+        # _build_v35_form must NOT send exact-match bedrooms for Italian min_rooms
+        form = adapter._build_v35_form(SearchQuery(comune="Treviglio", min_rooms=3, max_rooms=4))
+        assert "bedrooms" not in form
+        # _resolve_center resolves Treviglio -> BG capoluogo, not MI
+        lat, lon = adapter._resolve_center(SearchQuery(comune="Treviglio"))
+        assert lat == pytest.approx(45.6947, abs=0.01)
+        assert lon == pytest.approx(9.66871, abs=0.01)
+        assert "treviglio-bergamo" in build_idealista_search_url(SearchQuery(comune="Treviglio"))
+
+        # v3.5 429 falls back to Apify with warning and enforces max_rooms=4
+        out = await adapter.search(SearchQuery(comune="Treviglio", min_rooms=3, max_rooms=4))
+
+    assert out.status.status == "live"
+    assert out.status.backend == "apify"
+    assert len(out.listings) == 1
+    assert out.listings[0].portal_listing_id == "555111"
+    assert any("429" in w or "Official API" in w for w in out.warnings)
+
+
+@respx.mock
+async def test_pi17_registry_human_zone_and_cancelled_error(
+    test_settings: Settings, db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    respx.get("https://hades.subito.it/v1/geo/regions/4/cities/8/towns").mock(
+        return_value=httpx.Response(
+            200, json={"towns": [{"key": "015146", "value": "Milano", "istat": "015146"}]}
+        )
+    )
+    respx.get("https://www.immobiliare.it/api-next/geography/autocomplete/").mock(
+        return_value=httpx.Response(200, json=[])
+    )
+    async with HttpClient(settings=test_settings, db=db, host_rate_limits={}) as hc:
+        registry = PortalRegistry(hc)
+        loc = await registry.resolve_location(provincia="MI", comune="Milano", zone="Isola")
+        assert "/milano/isola/" in loc["search_urls"]["immobiliare"]
+
+        async def _raise_cancel(_q: SearchQuery) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(registry.subito, "search", _raise_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await registry.search(SearchQuery(portals=["subito"], provincia="MI"))
+
+
+def test_pi18_importer_bom_full_html_subito_next_and_apify_items(test_settings: Settings) -> None:
+    assert test_settings.import_dir is not None
+    # UTF-8 BOM file import
+    bom_file = test_settings.import_dir / "bom.json"
+    bom_file.write_bytes(b"\xef\xbb\xbf" + json.dumps({"ads": [_make_subito_ad()]}).encode("utf-8"))
+    bom_res = import_from_file("bom.json", settings=test_settings)
+    assert len(bom_res) == 1
+    assert bom_res[0].portal == "subito"
+
+    # Subito Next.js page with >100 KiB padding AND "realestate" substring
+    padding = "<!-- " + ("x" * 110_000) + " -->"
+    subito_next_html = (
+        f"<html><head><title>Subito realestate</title>{padding}</head><body>"
+        '<a href="https://www.subito.it/appartamenti/foo.htm">subito.it</a>'
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps({"props": {"pageProps": {"ad": _make_subito_ad()}}})
+        + "</script></body></html>"
+    )
+    sub_res = import_from_html(subito_next_html)
+    assert len(sub_res) == 1
+    assert sub_res[0].portal == "subito"
+
+    # Apify {"items": [...]} envelope
+    apify_res = import_from_json(
+        {
+            "items": [
+                {
+                    "propertyCode": "66778899",
+                    "url": "https://www.idealista.it/immobile/66778899/",
+                    "price": 260000,
+                    "size": 80,
+                    "municipality": "Como",
+                    "province": "CO",
+                }
+            ]
+        }
+    )
+    assert len(apify_res) == 1
+    assert apify_res[0].portal == "idealista"
+
+
+def test_pi19_parse_italian_number_multi_comma_thousands() -> None:
+    from case_lombardia_mcp.portals.base import parse_italian_number
+
+    assert parse_italian_number("1,250,000") == 1250000.0
+    assert parse_italian_number("1,250,000 €") == 1250000.0
+    assert parse_italian_number("92,5 mq") == 92.5
+
+
+@respx.mock
+async def test_pi20_immobiliare_lombardia_filter(test_settings: Settings, db: Database) -> None:
+    respx.get("https://www.immobiliare.it/api-next/geography/autocomplete/").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {"id": "1", "label": "Roma", "fkRegione": "", "idProvincia": "RM"},
+                {"id": "2", "label": "Frosinone", "fkRegione": "laz", "idProvincia": ""},
+                {"id": "3", "label": "Milano", "fkRegione": "", "idProvincia": "MI"},
+                {"id": "4", "label": "Generico", "fkRegione": "", "idProvincia": ""},
+            ],
+        )
+    )
+    async with HttpClient(settings=test_settings, db=db, host_rate_limits={}) as hc:
+        matches = await ImmobiliareAdapter(hc).resolve_location("test")
+    labels = [m["label"] for m in matches]
+    assert "Roma" not in labels
+    assert "Frosinone" not in labels
+    assert "Milano" in labels
+    gen = next(m for m in matches if m["label"] == "Generico")
+    assert gen["fkRegione"] is None
+
+
+def test_pi22_casa_finditer_and_shared_json_ld() -> None:
+    state = {
+        "pdp": {
+            "listing": {
+                "id": "5001122",
+                "title": "Bilocale Pavia",
+                "price": 175000,
+                "mq": 60,
+                "geo": {"town": "Pavia", "province": "PV"},
+            }
+        }
+    }
+    html = (
+        "<script>window.__INITIAL_STATE__ = window.__INITIAL_STATE__ || {};</script>"
+        "<script>window.__INITIAL_STATE__ = " + json.dumps(state) + ";</script>"
+    )
+    items = parse_casa_html(html)
+    assert len(items) == 1
+    assert items[0].portal_listing_id == "5001122"
+
+    ld = {
+        "@context": "https://schema.org",
+        "@type": "Apartment",
+        "name": "Trilocale Bergamo",
+        "url": "https://www.casa.it/immobili/889900/",
+        "numberOfFullBathrooms": 2,
+        "address": {"addressLocality": "Bergamo", "addressRegion": "Lombardia"},
+        "offers": {"price": 240000},
+        "image": ["https://img.casa.it/1.jpg"],
+    }
+    casa_ld_html = f'<html><script type="application/ld+json">{json.dumps(ld)}</script></html>'
+    ld_items = parse_casa_html(casa_ld_html)
+    assert len(ld_items) == 1
+    assert ld_items[0].bathrooms == 2
+    assert ld_items[0].provincia == "BG"
+    assert ld_items[0].photos == ["https://img.casa.it/1.jpg"]
+
 

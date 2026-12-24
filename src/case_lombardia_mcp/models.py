@@ -18,6 +18,16 @@ PropertyType = Literal[
     "land",
     "other",
 ]
+SearchPropertyType = Literal[
+    "apartment",
+    "villa",
+    "loft",
+    "room",
+    "garage",
+    "commercial",
+    "land",
+    "all",
+]
 ListingStatus = Literal["active", "removed", "relisted", "expired"]
 CoordPrecision = Literal["exact", "approximate", "centroid", "none"]
 CommuteMode = Literal["drive", "bike", "walk"]
@@ -59,6 +69,7 @@ class Listing(BaseModel):
     title: str = ""
     description: str = ""
     price_eur: float | None = None
+    initial_price_eur: float | None = None
     condo_fees_monthly: float | None = None
     sqm: float | None = None
     rooms: int | None = None
@@ -88,6 +99,7 @@ class Listing(BaseModel):
     agency_name: str | None = None
     portal_published_at: str | None = None
     photos: list[str] = Field(default_factory=list)
+    red_flags: list[RedFlag] = Field(default_factory=list)
     raw_payload: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -114,16 +126,7 @@ class SearchQuery(BaseModel):
     """Unified multi-portal Lombardia property search request."""
 
     contract_type: ContractType = "sale"
-    property_type: Literal[
-        "apartment",
-        "villa",
-        "loft",
-        "room",
-        "garage",
-        "commercial",
-        "land",
-        "all",
-    ] = "apartment"
+    property_type: SearchPropertyType = "apartment"
     provincia: str | None = None
     comune: str | None = None
     istat_code: str | None = None
@@ -146,8 +149,8 @@ class SearchQuery(BaseModel):
         default_factory=lambda: ["subito", "immobiliare", "idealista", "casa"]
     )
     sort: Literal["date_desc", "price_asc", "price_desc", "relevance"] = "date_desc"
-    limit: int = 30
-    offset: int = 0
+    limit: int = Field(default=30, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
 
 
 class PropertyCluster(BaseModel):
@@ -250,6 +253,7 @@ class OmiValuation(BaseModel):
     """OMI zone resolution, 2026/1 €/m² valuation bands, and asking-price fairness check."""
 
     semestre: str
+    contract_type: ContractType = "sale"
     codice_catastale: str | None = None
     codice_istat: str | None = None
     comune: str | None = None
@@ -290,6 +294,7 @@ class HydroHazard(BaseModel):
     classe_fattibilita_geologica: str | None = None
     classe_fattibilita_info: str | None = None
     vincoli: list[str] = Field(default_factory=list)
+    municipality_stats: dict[str, Any] | None = None
     risk_tier: HazardRiskTier = "unknown"
     sources_used: list[str] = Field(default_factory=list)
     degraded_features: list[str] = Field(default_factory=list)
@@ -361,6 +366,7 @@ class NeighborhoodAudit(BaseModel):
     nearest_nuisances_m: dict[str, float] = Field(default_factory=dict)
     quietness_penalties: list[dict[str, Any]] = Field(default_factory=list)
     airport_exposure: list[dict[str, Any]] = Field(default_factory=list)
+    rated_places: list[dict[str, Any]] = Field(default_factory=list)
     degraded_features: list[str] = Field(default_factory=list)
     attributions: list[str] = Field(default_factory=list)
 

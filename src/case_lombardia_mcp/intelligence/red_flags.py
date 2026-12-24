@@ -18,7 +18,7 @@ from case_lombardia_mcp.models import (
 # Clause delimiters: strictly bound negation scope to the current clause (DC-11)
 # Avoid splitting on the abbreviation dot in "cat." (e.g. "cat. C/2" / "cat. C3")
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[,;:\n]|(?<!\bcat)\.)+|\b(?:ma|per[oò]|tuttavia|mentre|bens[iì])\b",
+    r"(?:[,;:\n!?]|(?<!\bcat)\.)+|\b(?:ma|per[oò]|tuttavia|mentre|bens[iì])\b",
     re.IGNORECASE,
 )
 
@@ -76,7 +76,9 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
         triggers=_compile(
             r"\basta\s+giudiziaria\b",
             r"\besecuzione\s+immobiliare\b",
-            r"\btribunale\b",
+            r"\bvendita\s+(?:giudiziaria|forzata|senza\s+incanto|con\s+incanto)\b",
+            r"\b(?:vendita\s+(?:giudiziaria|forzata|senza\s+incanto|con\s+incanto)|procedura\s+esecutiva|decreto\s+di\s+trasferimento|lotto\s+(?:unico|\d+)|r\.?\s*g\.?\s*e\.?|falliment\w*|esecuzion[ei]\s+immobiliar[ei]|delegato\s+alla\s+vendita|custode\s+giudiziario|giudice\s+dell['’]esecuzione)\b.{0,40}\btribunale\b",
+            r"\btribunale\b.{0,40}\b(?:vendita\s+(?:giudiziaria|forzata|senza\s+incanto|con\s+incanto)|procedura\s+esecutiva|decreto\s+di\s+trasferimento|lotto\s+(?:unico|\d+)|r\.?\s*g\.?\s*e\.?|falliment\w*|esecuzion[ei]|delegato\s+alla\s+vendita|custode\s+giudiziario|giudice\s+dell['’]esecuzione|asta)\b",
             r"\bofferta\s+minima\b",
             r"\bsaldo\s+e\s+stralcio\b",
             r"\bprezzo\s+base\s+d['’]asta\b",
@@ -101,7 +103,9 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             "bloccata da PGT/regolamento edilizio o altezze ASL."
         ),
         triggers=_compile(
-            r"\bA\s*/?\s*10\b",
+            r"\bA\s*/\s*10\b",
+            r"(?-i:\bA10\b)",
+            r"\b(?:cat(?:egoria)?\.?|accatastat[oa](?:\s+come)?)\s*A\s*/?\s*10\b",
             r"\bC/[236]\b",
             r"\bcat(?:egoria)?\.?\s*C\s*/?\s*[236]\b",
             r"\buso\s+ufficio\b",
@@ -138,6 +142,10 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bsenza\s+inquilin\w*\b",
             r"\bno\s+inquilin\w*\b",
             r"\blibero\s+(?:subito|al\s+rogito|da\s+subito|immediatamente)\b",
+            r"\b(?:da|per)\s+mettere\s+a\s+reddito\b",
+            r"\bmessa\s+a\s+reddito\b",
+            r"\bper\s+essere\s+mess[oa]\s+a\s+reddito\b",
+            r"\boccupat[oa]\s+da(?:l|lla|i|lle)?\s+proprietari[oaie]?\b",
         ),
     ),
     _RedFlagRule(

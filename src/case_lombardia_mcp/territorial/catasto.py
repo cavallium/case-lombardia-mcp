@@ -10,7 +10,12 @@ from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 
 from case_lombardia_mcp.db import Database
-from case_lombardia_mcp.geo_math import validate_lombardia_coords, wgs84_to_utm32n
+from case_lombardia_mcp.geo_math import (
+    point_in_geojson,
+    utm32n_to_wgs84,
+    validate_lombardia_coords,
+    wgs84_to_utm32n,
+)
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS, OMI_PROVINCE_BBOXES, resolve_province
 from case_lombardia_mcp.models import CadastreInfo
@@ -24,10 +29,11 @@ RL_CATASTO_BASE_URL = (
 RL_GEOMETRY_UPDATED_AT = "2021-06-30"
 CATASTO_CACHE_TTL_S = 30 * 86400
 
-NATIONAL_REF_RE = re.compile(r"^([A-Z]\d{3})([A-Z]?)_(\d{4})(\w{2})\.(.+)$")
-ZONING_REF_RE = re.compile(r"^([A-Z]\d{3})([A-Z]?)_(\d{4})(\w{2})$")
-_INSPIRE_PLA_RE = re.compile(r"IT\.AGE\.PLA\.([A-Z]\d{3}[A-Z]?_\d{4}\w{2}\.[^\s<\"']+)")
-_INSPIRE_MAP_RE = re.compile(r"IT\.AGE\.MAP\.([A-Z]\d{3}[A-Z]?_\d{4}\w{2})")
+# Match both official 11-char refs (A794A001200.45, F205_038900.97) and 12-char variants (G388A_001200.45)
+NATIONAL_REF_RE = re.compile(r"^([A-Z]\d{3})([A-Z_])_?(\d{4})(\w{2})\.(.+)$")
+ZONING_REF_RE = re.compile(r"^([A-Z]\d{3})([A-Z_])_?(\d{4})(\w{2})$")
+_INSPIRE_PLA_RE = re.compile(r"IT\.AGE\.PLA\.([A-Z]\d{3}[A-Z_]_?\d{4}\w{2}\.[^\s<\"']+)")
+_INSPIRE_MAP_RE = re.compile(r"IT\.AGE\.MAP\.([A-Z]\d{3}[A-Z_]_?\d{4}\w{2})")
 
 ROAD_OFFSETS: tuple[tuple[float, float], ...] = (
     (0.00005, 0.0),
@@ -170,15 +176,15 @@ def parse_ade_getfeatureinfo_html(html: str) -> dict[str, Any]:
         if not v:
             continue
         if "nationalcadastralreference" in k.replace(" ", "") and "zoning" not in k:
-            if NATIONAL_REF_RE.match(v):
+            if parcel_ref is None and NATIONAL_REF_RE.match(v):
                 parcel_ref = v
         elif "nationalcadastralzoningreference" in k.replace(" ", ""):
-            if ZONING_REF_RE.match(v):
+            if zoning_ref is None and ZONING_REF_RE.match(v):
                 zoning_ref = v
         elif "localid" in k.replace(" ", ""):
-            if v.startswith("IT.AGE.PLA."):
+            if parcel_local_id is None and v.startswith("IT.AGE.PLA."):
                 parcel_local_id = v
-            elif v.startswith("IT.AGE.MAP."):
+            elif zoning_local_id is None and v.startswith("IT.AGE.MAP."):
                 zoning_local_id = v
 
     # Regex fallback across full document text in case AdE template markup changes
@@ -263,13 +269,104 @@ def _choose_rl_layers(lat: float, lon: float, provincia: str | None) -> tuple[in
     return (16, 17)
 
 
+def _valid_arcgis_json(payload: Any) -> bool:
+    """Reject HTTP 200 ArcGIS JSON error envelopes from api_cache."""
+    return isinstance(payload, dict) and not payload.get("error")
+
+
+def _ring_signed_area(ring: list[Any]) -> float:
+    """Shoelace signed area in WGS84 (lon, lat): < 0 is clockwise (ArcGIS exterior), > 0 is CCW (hole)."""
+    if len(ring) < 3:
+        return 0.0
+    area2 = 0.0
+    n = len(ring)
+    for i in range(n):
+        p1 = ring[i]
+        p2 = ring[(i + 1) % n]
+        if not (
+            isinstance(p1, (list, tuple))
+            and isinstance(p2, (list, tuple))
+            and len(p1) >= 2
+            and len(p2) >= 2
+        ):
+            continue
+        area2 += float(p1[0]) * float(p2[1]) - float(p2[0]) * float(p1[1])
+    return 0.5 * area2
+
+
 def _arcgis_rings_to_geojson(geometry: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Convert ArcGIS JSON rings into GeoJSON Polygon or MultiPolygon using ring signed area.
+
+    In ArcGIS REST JSON, clockwise rings (signed area < 0) are exterior rings and
+    counter-clockwise rings (signed area > 0) are interior holes.
+    """
     if not geometry or not isinstance(geometry, dict):
         return None
     rings = geometry.get("rings")
     if not rings or not isinstance(rings, list):
         return None
-    return {"type": "Polygon", "coordinates": rings}
+    valid_rings = [r for r in rings if isinstance(r, list) and len(r) >= 3]
+    if not valid_rings:
+        return None
+    if len(valid_rings) == 1:
+        return {"type": "Polygon", "coordinates": [valid_rings[0]]}
+
+    exteriors: list[list[Any]] = []
+    holes: list[list[Any]] = []
+    for ring in valid_rings:
+        if _ring_signed_area(ring) < 0:
+            exteriors.append(ring)
+        else:
+            holes.append(ring)
+
+    if not exteriors:
+        # Fallback if all rings have non-negative signed area (non-ArcGIS CCW orientation)
+        return {"type": "Polygon", "coordinates": valid_rings}
+
+    polygons: list[list[list[Any]]] = [[ext] for ext in exteriors]
+    for hole in holes:
+        assigned = False
+        first_pt = hole[0]
+        if isinstance(first_pt, (list, tuple)) and len(first_pt) >= 2:
+            h_lon, h_lat = float(first_pt[0]), float(first_pt[1])
+            for poly in polygons:
+                if point_in_geojson(h_lat, h_lon, {"type": "Polygon", "coordinates": [poly[0]]}):
+                    poly.append(hole)
+                    assigned = True
+                    break
+        if not assigned:
+            polygons[0].append(hole)
+
+    if len(polygons) == 1:
+        return {"type": "Polygon", "coordinates": polygons[0]}
+    return {"type": "MultiPolygon", "coordinates": polygons}
+
+
+def _convert_utm32n_features_to_wgs84(features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert ArcGIS polygon ring vertices from UTM32N (EPSG:32632) to WGS84 [lon, lat]."""
+    converted: list[dict[str, Any]] = []
+    for feat in features:
+        if not isinstance(feat, dict):
+            continue
+        geom = feat.get("geometry")
+        if isinstance(geom, dict) and isinstance(geom.get("rings"), list):
+            new_rings: list[list[list[float]]] = []
+            for ring in geom["rings"]:
+                if not isinstance(ring, list):
+                    continue
+                new_ring: list[list[float]] = []
+                for pt in ring:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        pt_lat, pt_lon = utm32n_to_wgs84(float(pt[0]), float(pt[1]))
+                        new_ring.append([pt_lon, pt_lat])
+                if new_ring:
+                    new_rings.append(new_ring)
+            new_feat = dict(feat)
+            new_feat["geometry"] = {**geom, "rings": new_rings}
+            converted.append(new_feat)
+        else:
+            converted.append(feat)
+    return converted
 
 
 class CatastoService:
@@ -355,40 +452,84 @@ class CatastoService:
         *,
         provincia: str | None = None,
     ) -> tuple[list[dict[str, Any]], int | None, bool]:
-        """Query RL catastoRL Layer 16/17 via UTM32N (EPSG:32632).
+        """Query RL catastoRL Layer 16/17 (primary inSR=32632/outSR=4326, fallback 4326/4326 -> 32632/32632).
 
         Returns (features, layer_used, rl_failed).
         """
         easting, northing = wgs84_to_utm32n(lat, lon)
         primary_layer, fallback_layer = _choose_rl_layers(lat, lon, provincia)
-        params = {
-            "geometry": f"{easting:.2f},{northing:.2f}",
+        base_params = {
             "geometryType": "esriGeometryPoint",
             "spatialRel": "esriSpatialRelIntersects",
-            "inSR": "32632",
-            "outSR": "4326",
             "outFields": "*",
             "returnGeometry": "true",
             "f": "json",
         }
+        sr_variants: tuple[tuple[dict[str, str], bool], ...] = (
+            (
+                {
+                    "geometry": f"{easting:.2f},{northing:.2f}",
+                    "inSR": "32632",
+                    "outSR": "4326",
+                    **base_params,
+                },
+                False,
+            ),
+            (
+                {
+                    "geometry": f"{lon:.6f},{lat:.6f}",
+                    "inSR": "4326",
+                    "outSR": "4326",
+                    **base_params,
+                },
+                False,
+            ),
+            (
+                {
+                    "geometry": f"{easting:.2f},{northing:.2f}",
+                    "inSR": "32632",
+                    "outSR": "32632",
+                    **base_params,
+                },
+                True,
+            ),
+        )
 
         rl_failed = False
         for layer in (primary_layer, fallback_layer):
             url = f"{RL_CATASTO_BASE_URL}/{layer}/query"
-            try:
-                data = await self.http.get_json(url, params=params, allow_text_plain_json=True)
-            except RedactedHttpError as exc:
-                logger.warning("RL catastoRL layer %s failed: %s", layer, exc)
-                rl_failed = True
-                continue
+            layer_succeeded = False
+            for variant_params, needs_utm_convert in sr_variants:
+                try:
+                    data = await self.http.get_json(
+                        url,
+                        params=variant_params,
+                        allow_text_plain_json=True,
+                        cache_validator=_valid_arcgis_json,
+                    )
+                except RedactedHttpError as exc:
+                    logger.warning(
+                        "RL catastoRL layer %s (inSR=%s, outSR=%s) failed: %s",
+                        layer,
+                        variant_params["inSR"],
+                        variant_params["outSR"],
+                        exc,
+                    )
+                    continue
 
-            if not isinstance(data, dict) or data.get("error"):
-                rl_failed = True
-                continue
+                if not isinstance(data, dict) or data.get("error"):
+                    continue
 
-            features = data.get("features") or []
-            if features:
-                return features, layer, False
+                layer_succeeded = True
+                features = data.get("features") or []
+                if features:
+                    if needs_utm_convert:
+                        features = _convert_utm32n_features_to_wgs84(features)
+                    return features, layer, False
+                break
+
+            if not layer_succeeded:
+                rl_failed = True
 
         return [], None, rl_failed
 
@@ -411,7 +552,7 @@ class CatastoService:
             return CadastreInfo.model_validate(cached)
 
         degraded: list[str] = []
-        attributions = [ATTRIBUTIONS["ade_catasto"], ATTRIBUTIONS["rl_catasto"]]
+        attributions = [ATTRIBUTIONS["ade_catasto"]]
         getmap_url = build_getmap_url(lat, lon)
 
         ade_failed = False
@@ -433,11 +574,17 @@ class CatastoService:
         # Road-offset retry if AdE returned zoning only (no parcel)
         if not ade_failed and not ade.get("has_parcel") and ade.get("has_zoning"):
             found_offset = False
+            offset_errors = 0
             for dlat, dlon in ROAD_OFFSETS:
                 off_lat, off_lon = lat + dlat, lon + dlon
                 try:
                     off_ade = await self._query_ade_wms(off_lat, off_lon)
-                except RedactedHttpError:
+                except RedactedHttpError as exc:
+                    logger.warning("AdE INSPIRE WMS offset lookup failed: %s", exc)
+                    offset_errors += 1
+                    continue
+                if off_ade.get("service_exception"):
+                    offset_errors += 1
                     continue
                 if off_ade.get("has_parcel"):
                     ade = off_ade
@@ -446,7 +593,11 @@ class CatastoService:
                     found_offset = True
                     break
             if not found_offset:
-                zoning_only = True
+                if offset_errors > 0:
+                    if "ade_wms_unavailable" not in degraded:
+                        degraded.append("ade_wms_unavailable")
+                else:
+                    zoning_only = True
 
         info = CadastreInfo(
             lat=lat,
@@ -459,7 +610,7 @@ class CatastoService:
             inspire_local_id=ade.get("inspire_local_id"),
             zoning_only=zoning_only,
             offset_retry_used=offset_retry_used,
-            geometry_updated_at=RL_GEOMETRY_UPDATED_AT,
+            geometry_updated_at=None,
             getmap_url=getmap_url,
             degraded_features=degraded,
             attributions=attributions,
@@ -532,6 +683,9 @@ class CatastoService:
                     info.parcel_geometry_geojson = _arcgis_rings_to_geojson(
                         selected_feat.get("geometry")
                     )
+                    info.geometry_updated_at = RL_GEOMETRY_UPDATED_AT
+                    if ATTRIBUTIONS["rl_catasto"] not in info.attributions:
+                        info.attributions.append(ATTRIBUTIONS["rl_catasto"])
             elif rl_failed:
                 info.degraded_features.append("rl_catasto_unavailable")
             else:

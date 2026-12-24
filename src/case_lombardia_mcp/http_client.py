@@ -8,9 +8,9 @@ import json
 import logging
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -45,6 +45,7 @@ SENSITIVE_HEADERS: frozenset[str] = frozenset(
     }
 )
 
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+)@")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&;\s]|^)(key|token|api_key|apikey|access_token|client_secret|secret)=([^&\s'\"\)\}\]]+)"
 )
@@ -66,28 +67,37 @@ class RedactedHttpError(RuntimeError):
         content_type: str | None = None,
         extra_secrets: Iterable[str] = (),
     ) -> None:
+        secret_tuple = tuple(extra_secrets)
         self.status_code = status_code
-        self.url = redact_url(url) if url else ""
+        self.url = redact_url(url, extra_secrets=secret_tuple) if url else ""
         self.content_type = content_type
-        self.message = redact_secrets(message, extra_secrets=extra_secrets)
+        self.message = redact_secrets(message, extra_secrets=secret_tuple)
         super().__init__(self.message)
 
 
-def redact_url(url: str) -> str:
-    """Replace sensitive query parameter values in a URL with [REDACTED]."""
+def _strip_netloc_userinfo(netloc: str) -> str:
+    return netloc.rsplit("@", 1)[1] if "@" in netloc else netloc
+
+
+def redact_url(url: str, extra_secrets: Iterable[str] = ()) -> str:
+    """Strip URL userinfo, redact sensitive query params, and scrub extra secrets."""
+    secret_tuple = tuple(extra_secrets)
     try:
         parts = urlsplit(url)
     except ValueError:
-        return redact_secrets(url)
-    if not parts.query:
-        return url
-    pairs = parse_qsl(parts.query, keep_blank_values=True)
-    redacted_pairs = [
-        (k, "[REDACTED]" if k.lower() in SENSITIVE_QUERY_PARAMS else v)
-        for k, v in pairs
-    ]
-    new_query = urlencode(redacted_pairs, safe="[]")
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+        return redact_secrets(url, extra_secrets=secret_tuple)
+    clean_netloc = _strip_netloc_userinfo(parts.netloc)
+    if parts.query:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        redacted_pairs = [
+            (k, "[REDACTED]" if k.lower() in SENSITIVE_QUERY_PARAMS else v)
+            for k, v in pairs
+        ]
+        new_query = urlencode(redacted_pairs, safe="[]")
+    else:
+        new_query = ""
+    rebuilt = urlunsplit((parts.scheme, clean_netloc, parts.path, new_query, parts.fragment))
+    return redact_secrets(rebuilt, extra_secrets=secret_tuple)
 
 
 def redact_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -101,12 +111,24 @@ def redact_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
 
 
 def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
-    """Redact query params, auth headers, and any configured secret literals from arbitrary text."""
-    out = _QUERY_SECRET_RE.sub(r"\1\2=[REDACTED]", text)
-    out = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", out)
+    """Redact userinfo, query params, auth headers, and raw/URL-encoded secret literals."""
+    out = text
+    variants: set[str] = set()
     for secret in extra_secrets:
-        if secret:
-            out = out.replace(secret, "[REDACTED]")
+        if not secret:
+            continue
+        variants.add(secret)
+        encoded = quote(secret, safe="")
+        if encoded:
+            variants.add(encoded)
+        encoded_plus = quote_plus(secret)
+        if encoded_plus:
+            variants.add(encoded_plus)
+    for token in sorted(variants, key=len, reverse=True):
+        out = out.replace(token, "[REDACTED]")
+    out = _URL_USERINFO_RE.sub(r"\1", out)
+    out = _QUERY_SECRET_RE.sub(r"\1\2=[REDACTED]", out)
+    out = _HEADER_SECRET_RE.sub(r"\1[REDACTED]", out)
     return out
 
 
@@ -117,14 +139,15 @@ def make_cache_key(
     params: Mapping[str, Any] | None = None,
     body: Any = None,
 ) -> str:
-    """Build a deterministic SHA-256 api_cache key with all sensitive params stripped."""
+    """Build a deterministic SHA-256 api_cache key with all sensitive params and userinfo stripped."""
     parts = urlsplit(url)
+    clean_netloc = _strip_netloc_userinfo(parts.netloc)
     clean_url_pairs = sorted(
         (k, v)
         for k, v in parse_qsl(parts.query, keep_blank_values=True)
         if k.lower() not in SENSITIVE_QUERY_PARAMS
     )
-    clean_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(clean_url_pairs), ""))
+    clean_url = urlunsplit((parts.scheme, clean_netloc, parts.path, urlencode(clean_url_pairs), ""))
 
     clean_params: dict[str, Any] = {}
     if params:
@@ -184,13 +207,16 @@ def _is_json_content_type(content_type: str | None, *, allow_text_plain: bool = 
     if not content_type:
         return False
     media_type = content_type.split(";", 1)[0].strip().lower()
-    if media_type in ("application/json", "text/json", "application/geo+json"):
-        return True
-    if media_type.endswith("+json"):
-        return True
-    if allow_text_plain and media_type == "text/plain":
-        return True
-    return False
+    return (
+        media_type in ("application/json", "text/json", "application/geo+json")
+        or media_type.endswith("+json")
+        or (allow_text_plain and media_type == "text/plain")
+    )
+
+
+def _response_url(resp: httpx.Response, fallback_url: str) -> str:
+    req = getattr(resp, "_request", None)
+    return str(req.url) if req is not None else fallback_url
 
 
 class HttpClient:
@@ -207,7 +233,10 @@ class HttpClient:
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.db = db
-        self._timeout_s = timeout_s if timeout_s is not None else self.settings.http_timeout_s
+        self._default_timeout = (
+            float(timeout_s) if timeout_s is not None else self.settings.http_timeout_s
+        )
+        self._timeout_s = self._default_timeout
         limits = HOST_RATE_LIMITS_S if host_rate_limits is None else host_rate_limits
         self._rate_limiter = HostRateLimiter(limits)
         self._transport = transport
@@ -217,7 +246,7 @@ class HttpClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 headers={"User-Agent": USER_AGENT},
-                timeout=httpx.Timeout(self._timeout_s or DEFAULT_HTTP_TIMEOUT_S),
+                timeout=httpx.Timeout(self._default_timeout or DEFAULT_HTTP_TIMEOUT_S),
                 follow_redirects=True,
                 transport=self._transport,
             )
@@ -258,7 +287,8 @@ class HttpClient:
         if headers:
             req_headers.update(headers)
 
-        safe_url = redact_url(url)
+        extra_secrets = self._extra_secrets()
+        safe_url = redact_url(url, extra_secrets=extra_secrets)
         safe_headers = redact_headers(req_headers)
         logger.debug("HTTP %s %s headers=%s", method.upper(), safe_url, safe_headers)
 
@@ -271,7 +301,7 @@ class HttpClient:
                 headers=req_headers,
                 json=json_body,
                 data=data,
-                timeout=timeout if timeout is not None else self._timeout_s,
+                timeout=timeout if timeout is not None else self._default_timeout,
                 follow_redirects=follow_redirects,
             )
             return resp
@@ -280,7 +310,7 @@ class HttpClient:
                 f"HTTP transport error on {method.upper()} {safe_url}: {exc}",
                 status_code=None,
                 url=safe_url,
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             ) from None
 
     async def get_json(
@@ -293,6 +323,7 @@ class HttpClient:
         cache_provider: str | None = None,
         cache_operation: str | None = None,
         cache_ttl_seconds: int = 0,
+        cache_validator: Callable[[Any], bool] | None = None,
         allow_text_plain_json: bool = False,
         raise_for_status: bool = True,
     ) -> Any:
@@ -321,7 +352,14 @@ class HttpClient:
             allow_text_plain_json=allow_text_plain_json,
             raise_for_status=raise_for_status,
         )
-        if cache_key is not None and self.db is not None and cache_provider and cache_operation:
+        if (
+            cache_key is not None
+            and self.db is not None
+            and cache_provider
+            and cache_operation
+            and resp.status_code < 400
+            and (cache_validator is None or bool(cache_validator(data)))
+        ):
             await self.db.set_cache(
                 cache_key,
                 cache_provider,
@@ -343,6 +381,7 @@ class HttpClient:
         cache_provider: str | None = None,
         cache_operation: str | None = None,
         cache_ttl_seconds: int = 0,
+        cache_validator: Callable[[Any], bool] | None = None,
         allow_text_plain_json: bool = False,
         raise_for_status: bool = True,
     ) -> Any:
@@ -379,7 +418,14 @@ class HttpClient:
             allow_text_plain_json=allow_text_plain_json,
             raise_for_status=raise_for_status,
         )
-        if cache_key is not None and self.db is not None and cache_provider and cache_operation:
+        if (
+            cache_key is not None
+            and self.db is not None
+            and cache_provider
+            and cache_operation
+            and resp.status_code < 400
+            and (cache_validator is None or bool(cache_validator(parsed)))
+        ):
             await self.db.set_cache(
                 cache_key,
                 cache_provider,
@@ -397,7 +443,8 @@ class HttpClient:
         allow_text_plain_json: bool,
         raise_for_status: bool,
     ) -> Any:
-        safe_url = redact_url(str(resp.request.url) if resp.request else url)
+        extra_secrets = self._extra_secrets()
+        safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
         ctype = resp.headers.get("content-type")
         if raise_for_status and resp.status_code >= 400:
             snippet = resp.text[:300]
@@ -406,7 +453,7 @@ class HttpClient:
                 status_code=resp.status_code,
                 url=safe_url,
                 content_type=ctype,
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             )
         if not _is_json_content_type(ctype, allow_text_plain=allow_text_plain_json):
             raise RedactedHttpError(
@@ -414,7 +461,7 @@ class HttpClient:
                 status_code=resp.status_code,
                 url=safe_url,
                 content_type=ctype,
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             )
         try:
             return resp.json()
@@ -424,7 +471,7 @@ class HttpClient:
                 status_code=resp.status_code,
                 url=safe_url,
                 content_type=ctype,
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             ) from None
 
     async def get_text(
@@ -437,6 +484,7 @@ class HttpClient:
         cache_provider: str | None = None,
         cache_operation: str | None = None,
         cache_ttl_seconds: int = 0,
+        cache_validator: Callable[[str], bool] | None = None,
         raise_for_status: bool = True,
     ) -> str:
         """GET text (e.g., HTML WMS GetFeatureInfo or CSV) with optional api_cache."""
@@ -448,17 +496,25 @@ class HttpClient:
                 return str(cached["text"])
 
         resp = await self.request("GET", url, params=params, headers=headers, timeout=timeout)
-        safe_url = redact_url(str(resp.request.url) if resp.request else url)
+        extra_secrets = self._extra_secrets()
+        safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
         if raise_for_status and resp.status_code >= 400:
             raise RedactedHttpError(
                 f"HTTP {resp.status_code} from {safe_url}: {resp.text[:300]}",
                 status_code=resp.status_code,
                 url=safe_url,
                 content_type=resp.headers.get("content-type"),
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             )
         text = resp.text
-        if cache_key is not None and self.db is not None and cache_provider and cache_operation:
+        if (
+            cache_key is not None
+            and self.db is not None
+            and cache_provider
+            and cache_operation
+            and resp.status_code < 400
+            and (cache_validator is None or bool(cache_validator(text)))
+        ):
             await self.db.set_cache(
                 cache_key,
                 cache_provider,
@@ -479,13 +535,14 @@ class HttpClient:
     ) -> bytes:
         """GET raw bytes (e.g., gzipped OMI CSV/GeoJSON or DPC CSV) with redacted errors."""
         resp = await self.request("GET", url, params=params, headers=headers, timeout=timeout)
-        safe_url = redact_url(str(resp.request.url) if resp.request else url)
+        extra_secrets = self._extra_secrets()
+        safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
         if raise_for_status and resp.status_code >= 400:
             raise RedactedHttpError(
                 f"HTTP {resp.status_code} from {safe_url}",
                 status_code=resp.status_code,
                 url=safe_url,
                 content_type=resp.headers.get("content-type"),
-                extra_secrets=self._extra_secrets(),
+                extra_secrets=extra_secrets,
             )
         return resp.content

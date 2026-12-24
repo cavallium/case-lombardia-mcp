@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import os
 from collections.abc import Coroutine, Mapping, Sequence
 from typing import Any, Literal, TypeVar
 
 from case_lombardia_mcp import __version__
 from case_lombardia_mcp.config import (
+    DEFAULT_CASA_APIFY_ACTOR,
+    DEFAULT_DB_PATH,
+    DEFAULT_IDEALISTA_APIFY_ACTOR,
+    DEFAULT_IMMOBILIARE_APIFY_ACTOR,
     DOSSIER_BRANCH_TIMEOUTS_S,
     EXCLUDED_FTTH_MCP,
     EXCLUDED_TPL_MCP,
@@ -21,6 +27,7 @@ from case_lombardia_mcp.intelligence import (
     BuyerIntelligenceService,
     DeduplicationEngine,
     analyze_listing_risks,
+    assess_ape_epbd,
     calculate_tco_mortgage,
     detect_red_flags,
 )
@@ -35,7 +42,6 @@ from case_lombardia_mcp.models import (
     EvaluationContext,
     GeoPoint,
     HazardAssessment,
-    HazardRiskTier,
     HydroHazard,
     Listing,
     NeighborhoodAudit,
@@ -61,89 +67,252 @@ from case_lombardia_mcp.portals import (
     import_manual_listing,
     parse_portal_url,
 )
+from case_lombardia_mcp.shared_utils import (
+    TIER_RANK,
+    combine_risk_tiers,
+    dedupe_preserve,
+    fold_italian,
+    seismic_to_tier,
+)
 from case_lombardia_mcp.territorial import TerritorialService
+
+__all__ = [
+    "TIER_RANK",
+    "CaseLombardiaOrchestrator",
+    "analyze_cluster_risks",
+    "combine_risk_tiers",
+    "dedupe_preserve",
+    "seismic_to_tier",
+    "validate_commute_destinations",
+]
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
-_TIER_RANK: dict[HazardRiskTier, int] = {
-    "unknown": 0,
-    "low": 1,
-    "moderate": 2,
-    "high": 3,
-    "very_high": 4,
-}
+
+def _validate_limit(limit: int, *, offset: int = 0) -> None:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
 
 
-def _dedupe_preserve(items: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+def validate_commute_destinations(destinations: Sequence[Mapping[str, Any]]) -> None:
+    """Validate that every commute destination has finite non-bool numeric lat and lon."""
+    for idx, dest in enumerate(destinations):
+        if not isinstance(dest, Mapping):
+            raise ValueError(
+                f"Destination at index {idx} must be a dict with 'name', 'lat', and 'lon'."
+            )
+        lat = dest.get("lat")
+        lon = dest.get("lon")
+        if isinstance(lat, bool) or not isinstance(lat, (int, float)) or not math.isfinite(lat):
+            raise ValueError(
+                f"Destination at index {idx} must include a finite numeric 'lat' (got {lat!r})."
+            )
+        if isinstance(lon, bool) or not isinstance(lon, (int, float)) or not math.isfinite(lon):
+            raise ValueError(
+                f"Destination at index {idx} must include a finite numeric 'lon' (got {lon!r})."
+            )
 
 
-def _seismic_to_tier(seismic: SeismicHazard | None) -> HazardRiskTier:
-    if seismic is None or not seismic.zona_sismica:
-        return "unknown"
-    mapping: dict[str, HazardRiskTier] = {
-        "1": "very_high",
-        "2": "high",
-        "3": "moderate",
-        "4": "low",
-    }
-    return mapping.get(str(seismic.zona_sismica).strip(), "unknown")
-
-
-def _combine_risk_tiers(*tiers: HazardRiskTier) -> HazardRiskTier:
-    best: HazardRiskTier = "unknown"
-    best_rank = 0
-    for tier in tiers:
-        rank = _TIER_RANK.get(tier, 0)
-        if rank > best_rank:
-            best = tier
-            best_rank = rank
-    return best
-
-
-def _hydrate_cluster_red_flags(cluster: PropertyCluster) -> PropertyCluster:
-    """Attach deduplicated red flags from active listings onto a PropertyCluster."""
-    if cluster.red_flags:
-        return cluster
+def analyze_cluster_risks(
+    cluster: PropertyCluster,
+    *,
+    extra_title: str = "",
+    extra_description: str = "",
+    ape_class: str | None = None,
+    provincia: str | None = None,
+    sqm: float | None = None,
+    floor_num: float | None = None,
+    has_elevator: bool | None = None,
+    heating_type: str | None = None,
+) -> RiskAnalysisResult:
+    """Aggregate deduplicated red flags across ALL active listings in a cluster + APE/EPBD audit."""
     rf_by_code: dict[str, RedFlag] = {}
     sources = [x for x in cluster.listings if x.status == "active"] or list(cluster.listings)
     if sources:
         for item in sources:
+            eff_floor = (
+                floor_num
+                if floor_num is not None
+                else (item.floor_num if item.floor_num is not None else cluster.floor_num)
+            )
+            eff_elev = (
+                has_elevator
+                if has_elevator is not None
+                else (item.has_elevator if item.has_elevator is not None else cluster.has_elevator)
+            )
+            eff_heat = (
+                heating_type
+                if heating_type is not None
+                else (item.heating_type or cluster.heating_type)
+            )
             for rf in detect_red_flags(
                 title=item.title,
                 description=item.description,
-                floor_num=item.floor_num,
-                has_elevator=item.has_elevator,
-                heating_type=item.heating_type,
+                floor_num=eff_floor,
+                has_elevator=eff_elev,
+                heating_type=eff_heat,
             ):
                 rf_by_code.setdefault(rf.code, rf)
     else:
         for rf in detect_red_flags(
             title=cluster.canonical_title,
             description="",
-            floor_num=cluster.floor_num,
-            has_elevator=cluster.has_elevator,
-            heating_type=cluster.heating_type,
+            floor_num=floor_num if floor_num is not None else cluster.floor_num,
+            has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
+            heating_type=heating_type if heating_type is not None else cluster.heating_type,
         ):
             rf_by_code.setdefault(rf.code, rf)
-    cluster.red_flags = list(rf_by_code.values())
+
+    if extra_title.strip() or extra_description.strip():
+        for rf in detect_red_flags(
+            title=extra_title,
+            description=extra_description,
+            floor_num=floor_num if floor_num is not None else cluster.floor_num,
+            has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
+            heating_type=heating_type if heating_type is not None else cluster.heating_type,
+        ):
+            rf_by_code.setdefault(rf.code, rf)
+
+    flags = list(rf_by_code.values())
+    eff_ape = ape_class if ape_class is not None else cluster.ape_class
+    eff_prov = provincia if provincia is not None else cluster.provincia
+    eff_sqm = sqm if sqm is not None else cluster.sqm
+    ape = assess_ape_epbd(eff_ape, provincia=eff_prov, sqm=eff_sqm)
+
+    return RiskAnalysisResult(
+        red_flags=flags,
+        critical_count=sum(1 for f in flags if f.severity == "CRITICAL"),
+        high_count=sum(1 for f in flags if f.severity == "HIGH"),
+        medium_count=sum(1 for f in flags if f.severity == "MEDIUM"),
+        info_count=sum(1 for f in flags if f.severity == "INFO"),
+        total_penalty=round(sum(f.score_penalty for f in flags), 2),
+        ape_assessment=ape,
+    )
+
+
+def _hydrate_cluster_red_flags(cluster: PropertyCluster) -> PropertyCluster:
+    """Attach deduplicated red flags from all active listings onto a PropertyCluster."""
+    cluster.red_flags = analyze_cluster_risks(cluster).red_flags
     return cluster
 
 
-def _cluster_primary_text(cluster: PropertyCluster) -> tuple[str, str]:
-    active = [x for x in cluster.listings if x.status == "active"] or list(cluster.listings)
-    if not active:
-        return cluster.canonical_title, ""
-    best = max(active, key=lambda x: len(x.description or "") + len(x.title or ""))
-    return best.title or cluster.canonical_title, best.description or ""
+def _hydrate_ingested_listings(
+    original: Sequence[Listing],
+    clusters: Sequence[PropertyCluster],
+) -> list[Listing]:
+    """Replace pre-ingest listings with persisted DB listings hydrated via clusters."""
+    by_key: dict[tuple[str, str], Listing] = {}
+    for cl in clusters:
+        for item in cl.listings:
+            by_key[(item.portal, item.portal_listing_id)] = item
+    return [by_key.get((item.portal, item.portal_listing_id), item) for item in original]
+
+
+def _parse_fctx_bool(raw: Any, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        if math.isfinite(raw) and raw in (0, 1):
+            return bool(raw)
+        return default
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("true", "1", "yes", "si", "sì"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    return default
+
+
+def _parse_fctx_seller_type(
+    raw: Any, default: Literal["private", "builder"]
+) -> Literal["private", "builder"]:
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm == "private":
+            return "private"
+        if norm == "builder":
+            return "builder"
+    return default
+
+
+def _parse_fctx_float(raw: Any, default: float | None) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (ValueError, TypeError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _parse_fctx_int(raw: Any, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return default
+        return int(raw)
+    except (ValueError, TypeError):
+        return default
+
+
+def _resolve_tco_params(
+    *,
+    fctx: Mapping[str, Any] | None,
+    prima_casa: bool | None = None,
+    seller_type: Literal["private", "builder"] | None = None,
+    down_payment_pct: float | None = None,
+    base_tan_pct: float | None = None,
+    term_years: int | None = None,
+    net_monthly_income: float | None = None,
+) -> tuple[bool, Literal["private", "builder"], float, float, int, float | None]:
+    """Resolve effective TCO params: explicit caller override > profile.financial_ctx > defaults."""
+    ctx = fctx if isinstance(fctx, Mapping) else {}
+    eff_prima_casa = (
+        prima_casa
+        if prima_casa is not None
+        else _parse_fctx_bool(ctx.get("prima_casa"), True)
+    )
+    eff_seller_type: Literal["private", "builder"] = (
+        seller_type
+        if seller_type is not None
+        else _parse_fctx_seller_type(ctx.get("seller_type"), "private")
+    )
+    if down_payment_pct is not None:
+        eff_down_pct = down_payment_pct
+    else:
+        parsed_down = _parse_fctx_float(ctx.get("down_payment_pct"), 20.0)
+        eff_down_pct = parsed_down if parsed_down is not None else 20.0
+    if base_tan_pct is not None:
+        eff_tan_pct = base_tan_pct
+    else:
+        parsed_tan = _parse_fctx_float(ctx.get("base_tan_pct"), 3.0)
+        eff_tan_pct = parsed_tan if parsed_tan is not None else 3.0
+    eff_term = (
+        term_years
+        if term_years is not None
+        else _parse_fctx_int(ctx.get("term_years"), 25)
+    )
+    eff_income = (
+        net_monthly_income
+        if net_monthly_income is not None
+        else _parse_fctx_float(ctx.get("net_monthly_income"), None)
+    )
+    return (
+        eff_prima_casa,
+        eff_seller_type,
+        eff_down_pct,
+        eff_tan_pct,
+        eff_term,
+        eff_income,
+    )
 
 
 class CaseLombardiaOrchestrator:
@@ -200,6 +369,50 @@ class CaseLombardiaOrchestrator:
     async def _run_timed(self, coro: Coroutine[Any, Any, T], timeout_s: float) -> T:
         return await asyncio.wait_for(coro, timeout=timeout_s)
 
+    async def analyze_listing_risks(
+        self,
+        *,
+        title: str = "",
+        description: str = "",
+        cluster_id: str | None = None,
+        ape_class: str | None = None,
+        provincia: str | None = None,
+        sqm: float | None = None,
+        floor_num: float | None = None,
+        has_elevator: bool | None = None,
+        heating_type: str | None = None,
+    ) -> RiskAnalysisResult:
+        """Analyze risks for a tracked cluster (all active listings) or standalone text."""
+        await self.initialize()
+        if cluster_id is not None:
+            cid = cluster_id.strip()
+            if not cid:
+                raise ValueError("cluster_id must be a non-empty string when provided.")
+            cl = await self.db.get_cluster(cid, include_listings=True)
+            if cl is None:
+                raise ValueError(f"Cluster {cid!r} not found.")
+            return analyze_cluster_risks(
+                cl,
+                extra_title=title,
+                extra_description=description,
+                ape_class=ape_class,
+                provincia=provincia,
+                sqm=sqm,
+                floor_num=floor_num,
+                has_elevator=has_elevator,
+                heating_type=heating_type,
+            )
+        return analyze_listing_risks(
+            title=title,
+            description=description,
+            ape_class=ape_class,
+            provincia=provincia,
+            sqm=sqm,
+            floor_num=floor_num,
+            has_elevator=has_elevator,
+            heating_type=heating_type,
+        )
+
     # ------------------------------------------------------------------
     # Pipeline 1: Multi-portal Search -> Ingest -> Dedup -> Red Flags
     # ------------------------------------------------------------------
@@ -211,6 +424,7 @@ class CaseLombardiaOrchestrator:
         ingest: bool = True,
     ) -> PortalSearchResult:
         """Search requested portals, auto-ingest/deduplicate into SQLite, and attach red flags."""
+        _validate_limit(query.limit, offset=query.offset)
         await self.initialize()
         result = await self.portals.search(query)
         if ingest and result.listings:
@@ -219,6 +433,7 @@ class CaseLombardiaOrchestrator:
                 run_red_flags=True,
             )
             result.clusters = clusters
+            result.listings = _hydrate_ingested_listings(result.listings, clusters)
         return result
 
     # ------------------------------------------------------------------
@@ -251,6 +466,7 @@ class CaseLombardiaOrchestrator:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Inspect live Subito URN, tracked clusters/listings, price drops/spreads, or mark removed."""
+        _validate_limit(limit)
         await self.initialize()
 
         if action == "mark_removed":
@@ -270,7 +486,62 @@ class CaseLombardiaOrchestrator:
             }
 
         if action == "price_drops":
-            drops = await self.db.list_price_drops(limit=limit)
+            has_filters = any(
+                v is not None
+                for v in (comune, provincia, contract_type, min_price, max_price)
+            )
+            if not has_filters:
+                drops = await self.db.list_price_drops(limit=limit)
+            else:
+                want_comune = fold_italian(comune) if comune and comune.strip() else None
+                want_prov = provincia.strip().upper() if provincia and provincia.strip() else None
+                drops = []
+                batch_size = max(limit * 3, 100)
+                offset = 0
+                listing_cache: dict[int, Listing | None] = {}
+                while len(drops) < limit:
+                    batch = await self.db.list_price_drops(limit=batch_size, offset=offset)
+                    if not batch:
+                        break
+                    for drop in batch:
+                        lid_raw = drop.get("listing_id")
+                        if lid_raw is None:
+                            continue
+                        lid_int = int(lid_raw)
+                        if lid_int not in listing_cache:
+                            listing_cache[lid_int] = await self.db.get_listing(lid_int)
+                        lobj = listing_cache[lid_int]
+                        if want_comune is not None:
+                            c_val = (lobj.comune if lobj is not None else None) or drop.get("comune") or ""
+                            if fold_italian(str(c_val)) != want_comune:
+                                continue
+                        if want_prov is not None:
+                            p_val = (lobj.provincia if lobj is not None else None) or ""
+                            if p_val.strip().upper() != want_prov:
+                                continue
+                        if contract_type is not None and (
+                            lobj is None or lobj.contract_type != contract_type
+                        ):
+                            continue
+                        eff_price = (
+                            drop.get("price_eur")
+                            if drop.get("price_eur") is not None
+                            else (lobj.price_eur if lobj is not None else None)
+                        )
+                        if min_price is not None and (
+                            eff_price is None or float(eff_price) < min_price
+                        ):
+                            continue
+                        if max_price is not None and (
+                            eff_price is None or float(eff_price) > max_price
+                        ):
+                            continue
+                        drops.append(drop)
+                        if len(drops) >= limit:
+                            break
+                    if len(batch) < batch_size:
+                        break
+                    offset += batch_size
             return {
                 "action": "price_drops",
                 "count": len(drops),
@@ -284,6 +555,7 @@ class CaseLombardiaOrchestrator:
                 contract_type=contract_type,
                 min_price=min_price,
                 max_price=max_price,
+                active_only=True,
                 include_listings=True,
                 limit=max(limit * 3, 150),
             )
@@ -308,6 +580,8 @@ class CaseLombardiaOrchestrator:
                 comune=comune,
                 provincia=provincia,
                 contract_type=contract_type,
+                min_price=min_price,
+                max_price=max_price,
                 include_listings=True,
                 limit=max(limit * 3, 150),
             )
@@ -338,23 +612,31 @@ class CaseLombardiaOrchestrator:
             }
 
         # action == "inspect"
-        if subito_urn:
-            live_listing = await fetch_allowlisted_subito_urn(subito_urn, self.portals.subito)
+        clean_subito_urn = subito_urn.strip() if subito_urn else ""
+        if clean_subito_urn:
+            live_listing = await fetch_allowlisted_subito_urn(clean_subito_urn, self.portals.subito)
             if live_listing is None:
                 return {
                     "action": "inspect",
                     "mode": "subito_urn",
                     "found": False,
-                    "subito_urn": subito_urn,
+                    "subito_urn": clean_subito_urn,
                 }
             ingested_clusters = await self.deduplicator.ingest_listings(
                 [live_listing],
                 run_red_flags=True,
             )
-            row = await self.db.get_listing_by_portal_id(
-                live_listing.portal, live_listing.portal_listing_id
-            )
-            lid = int(row["listing_id"]) if row else None
+            hydrated_live = _hydrate_ingested_listings([live_listing], ingested_clusters)[0]
+            lid = hydrated_live.listing_id
+            if lid is None:
+                row = await self.db.get_listing_by_portal_id(
+                    live_listing.portal, live_listing.portal_listing_id
+                )
+                lid = int(row["listing_id"]) if row else None
+                if lid is not None:
+                    db_item = await self.db.get_listing(lid)
+                    if db_item is not None:
+                        hydrated_live = db_item
             snapshots = await self.db.get_listing_snapshots(lid) if lid is not None else []
             cluster = ingested_clusters[0] if ingested_clusters else None
             return {
@@ -362,20 +644,21 @@ class CaseLombardiaOrchestrator:
                 "mode": "subito_urn",
                 "found": True,
                 "listing_id": lid,
-                "listing": live_listing.model_dump(),
+                "listing": hydrated_live.model_dump(),
                 "cluster": cluster.model_dump() if cluster is not None else None,
                 "snapshots": snapshots,
                 "red_flags": [rf.model_dump() for rf in (cluster.red_flags if cluster else [])],
             }
 
-        if cluster_id:
-            cl = await self.db.get_cluster(cluster_id, include_listings=True)
+        clean_cluster_id = cluster_id.strip() if cluster_id else ""
+        if clean_cluster_id:
+            cl = await self.db.get_cluster(clean_cluster_id, include_listings=True)
             if cl is None:
                 return {
                     "action": "inspect",
                     "mode": "cluster",
                     "found": False,
-                    "cluster_id": cluster_id,
+                    "cluster_id": clean_cluster_id,
                 }
             cl = _hydrate_cluster_red_flags(cl)
             snapshots_by_listing: dict[str, list[dict[str, Any]]] = {}
@@ -384,8 +667,8 @@ class CaseLombardiaOrchestrator:
                     snapshots_by_listing[str(item.listing_id)] = (
                         await self.db.get_listing_snapshots(item.listing_id)
                     )
-            matches = await self.db.get_cluster_matches(cluster_id)
-            shortlist_item = await self.db.get_shortlist_item(cluster_id)
+            matches = await self.db.get_cluster_matches(clean_cluster_id)
+            shortlist_item = await self.db.get_shortlist_item(clean_cluster_id)
             return {
                 "action": "inspect",
                 "mode": "cluster",
@@ -538,6 +821,7 @@ class CaseLombardiaOrchestrator:
         clusters: list[PropertyCluster] = []
         if ingest and imported:
             clusters = await self.deduplicator.ingest_listings(imported, run_red_flags=True)
+            imported = _hydrate_ingested_listings(imported, clusters)
 
         rf_summary: list[dict[str, Any]] = []
         for cl in clusters:
@@ -572,42 +856,35 @@ class CaseLombardiaOrchestrator:
         enrich_live: bool = False,
         commute_mode: str = "drive",
     ) -> EvaluationContext:
-        title, desc = _cluster_primary_text(cluster)
-        risk = analyze_listing_risks(
-            title=title,
-            description=desc,
-            ape_class=cluster.ape_class,
-            provincia=cluster.provincia,
-            sqm=cluster.sqm,
-            floor_num=cluster.floor_num,
-            has_elevator=cluster.has_elevator,
-            heating_type=cluster.heating_type,
-        )
+        risk = analyze_cluster_risks(cluster)
 
         tco: TcoMortgageResult | None = None
         if cluster.min_price_eur is not None and cluster.min_price_eur > 0:
-            fctx = profile.financial_ctx or {}
+            (
+                eff_prima_casa,
+                eff_seller_type,
+                eff_down_pct,
+                eff_tan_pct,
+                eff_term,
+                eff_income,
+            ) = _resolve_tco_params(fctx=profile.financial_ctx)
             try:
                 tco = calculate_tco_mortgage(
                     price_eur=cluster.min_price_eur,
                     contract_type=cluster.contract_type,
-                    prima_casa=bool(fctx.get("prima_casa", True)),
-                    seller_type=fctx.get("seller_type", "private"),
+                    prima_casa=eff_prima_casa,
+                    seller_type=eff_seller_type,
                     provincia=cluster.provincia or "MI",
                     comune=cluster.comune or None,
                     sqm=cluster.sqm,
                     ape_class=cluster.ape_class,
                     condo_fees_monthly=cluster.condo_fees_monthly or 0.0,
-                    down_payment_pct=float(fctx.get("down_payment_pct", 20.0)),
-                    base_tan_pct=float(fctx.get("base_tan_pct", 3.0)),
-                    term_years=int(fctx.get("term_years", 25)),
-                    net_monthly_income=(
-                        float(fctx["net_monthly_income"])
-                        if fctx.get("net_monthly_income") is not None
-                        else None
-                    ),
+                    down_payment_pct=eff_down_pct,
+                    base_tan_pct=eff_tan_pct,
+                    term_years=eff_term,
+                    net_monthly_income=eff_income,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 logger.debug("Skipping TCO during scoring for %s: %s", cluster.cluster_id, exc)
 
         omi_val: OmiValuation | None = None
@@ -626,6 +903,7 @@ class CaseLombardiaOrchestrator:
                         lon=cluster.lon,
                         comune=cluster.comune or None,
                         provincia=cluster.provincia,
+                        contract_type=cluster.contract_type,
                         asking_price_eur=cluster.min_price_eur,
                         sqm=cluster.sqm,
                     ),
@@ -664,8 +942,11 @@ class CaseLombardiaOrchestrator:
                 )
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException) and not isinstance(res, Exception):
+                    raise res
             for name, res in zip(branch_names, results, strict=True):
-                if isinstance(res, BaseException):
+                if isinstance(res, Exception):
                     continue
                 if name == "omi" and isinstance(res, OmiValuation):
                     omi_val = res
@@ -703,15 +984,18 @@ class CaseLombardiaOrchestrator:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Load BuyerProfile, evaluate tracked clusters on-demand, and return ranked 0-100 scores."""
+        _validate_limit(limit)
+        validate_commute_mode(commute_mode)
         await self.initialize()
-        if enrich_live:
-            validate_commute_mode(commute_mode)
 
         profile: BuyerProfile | None = None
-        if profile_id:
-            profile = await self.buyer_intel.get_profile(profile_id)
+        if profile_id is not None:
+            pid = profile_id.strip()
+            if not pid:
+                raise ValueError("profile_id must be a non-empty string when provided.")
+            profile = await self.buyer_intel.get_profile(pid)
             if profile is None:
-                raise ValueError(f"BuyerProfile {profile_id!r} not found.")
+                raise ValueError(f"BuyerProfile {pid!r} not found.")
         else:
             profile = await self.buyer_intel.get_default_profile(
                 contract_type=contract_type or "sale"
@@ -721,7 +1005,8 @@ class CaseLombardiaOrchestrator:
 
         clusters: list[PropertyCluster] = []
         if cluster_ids:
-            for cid in cluster_ids:
+            unique_cids = dedupe_preserve(cid.strip() for cid in cluster_ids if cid and cid.strip())
+            for cid in unique_cids:
                 cl = await self.db.get_cluster(cid, include_listings=True)
                 if cl is not None:
                     clusters.append(_hydrate_cluster_red_flags(cl))
@@ -730,6 +1015,7 @@ class CaseLombardiaOrchestrator:
                 comune=comune,
                 provincia=provincia,
                 contract_type=effective_contract,
+                active_only=True,
                 include_listings=True,
                 limit=max(limit * 2, 100),
             )
@@ -787,12 +1073,12 @@ class CaseLombardiaOrchestrator:
         radius_m: int = 700,
         hydro_radius_m: int = 50,
         include_radon: bool = True,
-        prima_casa: bool = True,
-        seller_type: Literal["private", "builder"] = "private",
+        prima_casa: bool | None = None,
+        seller_type: Literal["private", "builder"] | None = None,
         rendita_catastale: float | None = None,
-        down_payment_pct: float = 20.0,
-        base_tan_pct: float = 3.0,
-        term_years: int = 25,
+        down_payment_pct: float | None = None,
+        base_tan_pct: float | None = None,
+        term_years: int | None = None,
         net_monthly_income: float | None = None,
         allow_border_override: bool = False,
     ) -> PropertyDossier:
@@ -802,12 +1088,18 @@ class CaseLombardiaOrchestrator:
         # Always enforce strict drive/bike/walk-only scope upfront (rejects 'transit' -> tpl-lombardia-mcp)
         valid_commute_mode = validate_commute_mode(commute_mode)
 
-        if cluster_id is None and (lat is None or lon is None) and not address:
+        clean_cluster_id = cluster_id.strip() if cluster_id else ""
+        clean_address = address.strip() if address else ""
+        if not clean_cluster_id and (lat is None or lon is None) and not clean_address:
             raise ValueError(
                 "Provide at least one of: (lat, lon), address, or cluster_id for property_full_dossier."
             )
         if (lat is None) != (lon is None):
             raise ValueError("Provide both lat and lon together, or neither.")
+
+        caller_title = title
+        caller_description = description
+        caller_asking_price_override = asking_price_eur is not None
 
         degraded: list[str] = []
         attributions: list[str] = []
@@ -816,17 +1108,18 @@ class CaseLombardiaOrchestrator:
         # STAGE 1: Resolve Cluster Metadata, BuyerProfile & Coordinates
         # ==================================================================
         cluster: PropertyCluster | None = None
-        if cluster_id:
-            loaded = await self.db.get_cluster(cluster_id, include_listings=True)
+        address_eff: str | None = clean_address or None
+        if clean_cluster_id:
+            loaded = await self.db.get_cluster(clean_cluster_id, include_listings=True)
             if loaded is None:
-                degraded.append(f"cluster_not_found:{cluster_id}")
+                degraded.append(f"cluster_not_found:{clean_cluster_id}")
             else:
                 cluster = _hydrate_cluster_red_flags(loaded)
                 if lat is None and lon is None and cluster.lat is not None and cluster.lon is not None:
                     lat = cluster.lat
                     lon = cluster.lon
-                if not address and cluster.canonical_address:
-                    address = (
+                if not address_eff and cluster.canonical_address:
+                    address_eff = (
                         f"{cluster.canonical_address}, {cluster.comune}"
                         if cluster.comune and cluster.comune.lower() not in cluster.canonical_address.lower()
                         else cluster.canonical_address
@@ -847,26 +1140,29 @@ class CaseLombardiaOrchestrator:
                     if condo_fees_monthly is not None
                     else cluster.condo_fees_monthly
                 )
-                c_title, c_desc = _cluster_primary_text(cluster)
-                title = title or c_title
-                description = description or c_desc
+                title = title or cluster.canonical_title
 
         profile: BuyerProfile | None = None
-        if profile_id:
-            profile = await self.buyer_intel.get_profile(profile_id)
+        if profile_id is not None:
+            clean_profile_id = profile_id.strip()
+            if not clean_profile_id:
+                raise ValueError("profile_id must be a non-empty string when provided.")
+            profile = await self.buyer_intel.get_profile(clean_profile_id)
             if profile is None:
-                degraded.append(f"profile_not_found:{profile_id}")
+                degraded.append(f"profile_not_found:{clean_profile_id}")
 
         active_pois: list[dict[str, Any]] = list(commute_pois or [])
         if not active_pois and profile is not None and profile.commute_pois:
             active_pois = list(profile.commute_pois)
+        if active_pois:
+            validate_commute_destinations(active_pois)
 
         geocode: GeoPoint | None = None
-        if (lat is None or lon is None) and address:
+        if (lat is None or lon is None) and address_eff:
             try:
                 pts = await self._run_timed(
                     self.maps.geocode(
-                        address,
+                        address_eff,
                         limit=1,
                         allow_border_override=allow_border_override,
                     ),
@@ -926,6 +1222,7 @@ class CaseLombardiaOrchestrator:
                             lon=lon,
                             comune=comune,
                             provincia=provincia,
+                            contract_type=contract_type,
                             asking_price_eur=asking_price_eur,
                             sqm=sqm,
                             allow_border_override=allow_border_override,
@@ -1005,11 +1302,15 @@ class CaseLombardiaOrchestrator:
                 return_exceptions=True,
             )
 
+            for res in raw_results:
+                if isinstance(res, BaseException) and not isinstance(res, Exception):
+                    raise res
+
             for (name, _), res in zip(branches, raw_results, strict=True):
                 if isinstance(res, TimeoutError):
                     degraded.append(f"{name}_timeout")
                     continue
-                if isinstance(res, BaseException):
+                if isinstance(res, Exception):
                     logger.warning("Dossier Stage 2 branch %s failed: %s", name, res)
                     degraded.append(f"{name}_failed:{type(res).__name__}")
                     continue
@@ -1072,58 +1373,78 @@ class CaseLombardiaOrchestrator:
                 lon=lon,
                 hydro=hydro_val,
                 seismic=seismic_val,
-                overall_risk_tier=_combine_risk_tiers(
+                overall_risk_tier=combine_risk_tiers(
                     hydro_val.risk_tier if hydro_val is not None else "unknown",
-                    _seismic_to_tier(seismic_val),
+                    seismic_to_tier(seismic_val.zona_sismica if seismic_val is not None else None),
                 ),
-                degraded_features=_dedupe_preserve(h_degraded),
-                attributions=_dedupe_preserve(h_attrs),
+                degraded_features=dedupe_preserve(h_degraded),
+                attributions=dedupe_preserve(h_attrs),
             )
 
         # ==================================================================
         # STAGE 3: Risk Analysis, TCO/Mortgage & Profile Evaluation
         # ==================================================================
-        risk_analysis: RiskAnalysisResult = analyze_listing_risks(
-            title=title,
-            description=description,
-            ape_class=ape_class,
-            provincia=provincia,
-            sqm=sqm,
-            floor_num=floor_num,
-            has_elevator=has_elevator,
-            heating_type=heating_type,
-        )
+        if cluster is not None:
+            risk_analysis = analyze_cluster_risks(
+                cluster,
+                extra_title=caller_title,
+                extra_description=caller_description,
+                ape_class=ape_class,
+                provincia=provincia,
+                sqm=sqm,
+                floor_num=floor_num,
+                has_elevator=has_elevator,
+                heating_type=heating_type,
+            )
+            cluster.red_flags = list(risk_analysis.red_flags)
+        else:
+            risk_analysis = analyze_listing_risks(
+                title=title,
+                description=description,
+                ape_class=ape_class,
+                provincia=provincia,
+                sqm=sqm,
+                floor_num=floor_num,
+                has_elevator=has_elevator,
+                heating_type=heating_type,
+            )
 
         tco_mortgage: TcoMortgageResult | None = None
         if asking_price_eur is not None and asking_price_eur > 0:
-            fctx = profile.financial_ctx if profile is not None else {}
-            eff_income = (
-                net_monthly_income
-                if net_monthly_income is not None
-                else (
-                    float(fctx["net_monthly_income"])
-                    if fctx.get("net_monthly_income") is not None
-                    else None
-                )
+            (
+                eff_prima_casa,
+                eff_seller_type,
+                eff_down_pct,
+                eff_tan_pct,
+                eff_term,
+                eff_income,
+            ) = _resolve_tco_params(
+                fctx=profile.financial_ctx if profile is not None else None,
+                prima_casa=prima_casa,
+                seller_type=seller_type,
+                down_payment_pct=down_payment_pct,
+                base_tan_pct=base_tan_pct,
+                term_years=term_years,
+                net_monthly_income=net_monthly_income,
             )
             try:
                 tco_mortgage = calculate_tco_mortgage(
                     price_eur=asking_price_eur,
                     contract_type=contract_type,
-                    prima_casa=prima_casa,
-                    seller_type=seller_type,
+                    prima_casa=eff_prima_casa,
+                    seller_type=eff_seller_type,
                     rendita_catastale=rendita_catastale,
                     provincia=provincia or "MI",
                     comune=comune,
                     sqm=sqm,
                     ape_class=ape_class,
                     condo_fees_monthly=condo_fees_monthly or 0.0,
-                    down_payment_pct=down_payment_pct,
-                    base_tan_pct=base_tan_pct,
-                    term_years=term_years,
+                    down_payment_pct=eff_down_pct,
+                    base_tan_pct=eff_tan_pct,
+                    term_years=eff_term,
                     net_monthly_income=eff_income,
                 )
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 degraded.append(f"tco_invalid:{exc}")
 
         cluster_score: ClusterScore | None = None
@@ -1138,26 +1459,61 @@ class CaseLombardiaOrchestrator:
                 ape_report=risk_analysis.ape_assessment,
                 tco_summary=tco_mortgage,
             )
-            eval_target = cluster or PropertyCluster(
-                cluster_id=cluster_id or "ephemeral_dossier",
-                contract_type=contract_type,
-                canonical_title=title or address or "Valutazione immobile",
-                comune=comune or "",
-                provincia=provincia,
-                canonical_address=address,
-                lat=lat,
-                lon=lon,
-                coord_precision="exact" if (lat is not None and lon is not None) else "none",
-                sqm=sqm,
-                floor_num=floor_num,
-                has_elevator=has_elevator,
-                ape_class=ape_class,
-                heating_type=heating_type,
-                condo_fees_monthly=condo_fees_monthly,
-                min_price_eur=asking_price_eur,
-                max_price_eur=asking_price_eur,
-                red_flags=risk_analysis.red_flags,
-            )
+            if cluster is not None:
+                coord_prec = (
+                    "exact"
+                    if (
+                        lat is not None
+                        and lon is not None
+                        and (cluster.lat is None or cluster.lon is None or lat != cluster.lat or lon != cluster.lon)
+                    )
+                    else cluster.coord_precision
+                )
+                eval_target = cluster.model_copy(
+                    update={
+                        "contract_type": contract_type,
+                        "comune": comune or cluster.comune,
+                        "provincia": provincia or cluster.provincia,
+                        "canonical_address": address_eff or cluster.canonical_address,
+                        "lat": lat,
+                        "lon": lon,
+                        "coord_precision": coord_prec,
+                        "min_price_eur": asking_price_eur,
+                        "max_price_eur": (
+                            asking_price_eur
+                            if caller_asking_price_override
+                            else cluster.max_price_eur
+                        ),
+                        "sqm": sqm,
+                        "ape_class": ape_class,
+                        "floor_num": floor_num,
+                        "has_elevator": has_elevator,
+                        "heating_type": heating_type,
+                        "condo_fees_monthly": condo_fees_monthly,
+                        "red_flags": list(risk_analysis.red_flags),
+                    }
+                )
+            else:
+                eval_target = PropertyCluster(
+                    cluster_id=clean_cluster_id or "ephemeral_dossier",
+                    contract_type=contract_type,
+                    canonical_title=title or address_eff or "Valutazione immobile",
+                    comune=comune or "",
+                    provincia=provincia,
+                    canonical_address=address_eff,
+                    lat=lat,
+                    lon=lon,
+                    coord_precision="exact" if (lat is not None and lon is not None) else "none",
+                    sqm=sqm,
+                    floor_num=floor_num,
+                    has_elevator=has_elevator,
+                    ape_class=ape_class,
+                    heating_type=heating_type,
+                    condo_fees_monthly=condo_fees_monthly,
+                    min_price_eur=asking_price_eur,
+                    max_price_eur=asking_price_eur,
+                    red_flags=list(risk_analysis.red_flags),
+                )
             cluster_score = self.buyer_intel.evaluate_cluster(eval_target, profile, eval_ctx)
 
         return PropertyDossier(
@@ -1172,8 +1528,8 @@ class CaseLombardiaOrchestrator:
             risk_analysis=risk_analysis,
             tco_mortgage=tco_mortgage,
             cluster_score=cluster_score,
-            degraded_features=_dedupe_preserve(degraded),
-            attributions=_dedupe_preserve(attributions),
+            degraded_features=dedupe_preserve(degraded),
+            attributions=dedupe_preserve(attributions),
         )
 
     # ------------------------------------------------------------------
@@ -1208,11 +1564,31 @@ class CaseLombardiaOrchestrator:
             "server": "case-lombardia-mcp",
             "version": __version__,
             "configured_env_vars": {
+                "CASE_LOMBARDIA_DB_PATH": (
+                    bool(os.environ.get("CASE_LOMBARDIA_DB_PATH", "").strip())
+                    or self.settings.db_path != DEFAULT_DB_PATH
+                ),
+                "CASE_LOMBARDIA_IMPORT_DIR": self.settings.import_dir is not None,
                 "GOOGLE_MAPS_API_KEY": bool(self.settings.google_maps_api_key),
                 "IDEALISTA_API_KEY": bool(self.settings.idealista_api_key),
                 "IDEALISTA_API_SECRET": bool(self.settings.idealista_api_secret),
                 "APIFY_TOKEN": apify_on,
-                "CASE_LOMBARDIA_IMPORT_DIR": self.settings.import_dir is not None,
+                "APIFY_MAX_CHARGE_USD": (
+                    bool(os.environ.get("APIFY_MAX_CHARGE_USD", "").strip())
+                    or self.settings.apify_max_charge_usd != 0.50
+                ),
+                "IMMOBILIARE_APIFY_ACTOR": (
+                    bool(os.environ.get("IMMOBILIARE_APIFY_ACTOR", "").strip())
+                    or self.settings.immobiliare_apify_actor != DEFAULT_IMMOBILIARE_APIFY_ACTOR
+                ),
+                "IDEALISTA_APIFY_ACTOR": (
+                    bool(os.environ.get("IDEALISTA_APIFY_ACTOR", "").strip())
+                    or self.settings.idealista_apify_actor != DEFAULT_IDEALISTA_APIFY_ACTOR
+                ),
+                "CASA_APIFY_ACTOR": (
+                    bool(os.environ.get("CASA_APIFY_ACTOR", "").strip())
+                    or self.settings.casa_apify_actor != DEFAULT_CASA_APIFY_ACTOR
+                ),
             },
             "capabilities": self.settings.configured_capabilities(),
             "active_providers": {

@@ -18,12 +18,12 @@ IRPEF_AGENCY_CAP_EUR = 1_000.0
 
 
 def french_monthly_payment(principal: float, tan_pct: float, term_years: int) -> float:
-    """Compute French mortgage amortization monthly payment (safe for `tan_pct == 0.0`)."""
-    if not math.isfinite(principal) or principal < 0:
+    """Compute French mortgage amortization monthly payment (safe for `tan_pct == 0.0` & large terms)."""
+    if isinstance(principal, bool) or not math.isfinite(principal) or principal < 0:
         raise ValueError(f"principal must be finite and >= 0, got {principal}")
-    if not math.isfinite(tan_pct) or tan_pct < 0:
+    if isinstance(tan_pct, bool) or not math.isfinite(tan_pct) or tan_pct < 0:
         raise ValueError(f"tan_pct must be finite and >= 0, got {tan_pct}")
-    if term_years <= 0:
+    if isinstance(term_years, bool) or term_years <= 0:
         raise ValueError(f"term_years must be > 0, got {term_years}")
 
     if principal == 0.0:
@@ -34,43 +34,41 @@ def french_monthly_payment(principal: float, tan_pct: float, term_years: int) ->
         return principal / n_months
 
     r = (tan_pct / 100.0) / 12.0
-    factor = (1.0 + r) ** n_months
-    return principal * (r * factor) / (factor - 1.0)
+    # Overflow-safe form: (1 + r)^(-n) underflows cleanly to 0.0 for huge n/r
+    denom = 1.0 - (1.0 + r) ** (-n_months)
+    if denom <= 0.0:
+        return principal / n_months
+    return principal * r / denom
 
 
-def _year_one_interest(principal: float, tan_pct: float, term_years: int) -> float:
-    """Compute exact total interest paid during the first 12 months of a French mortgage."""
-    if principal <= 0.0 or abs(tan_pct) < 1e-12:
-        return 0.0
+def _annual_interest_schedule(
+    principal: float, tan_pct: float, term_years: int
+) -> list[float]:
+    """Compute exact interest paid per mortgage year (index 0 = Year 1) under French amortization."""
+    if principal <= 0.0 or term_years <= 0 or abs(tan_pct) < 1e-12:
+        return [0.0] * max(0, term_years)
     monthly = french_monthly_payment(principal, tan_pct, term_years)
     r = (tan_pct / 100.0) / 12.0
     balance = principal
-    interest_sum = 0.0
-    for _ in range(min(12, term_years * 12)):
-        interest = balance * r
-        principal_paid = monthly - interest
-        interest_sum += interest
-        balance = max(0.0, balance - principal_paid)
-    return interest_sum
+    yearly: list[float] = []
+    for _ in range(term_years):
+        yr_interest = 0.0
+        for _ in range(12):
+            if balance <= 0.0:
+                break
+            interest = balance * r
+            principal_paid = monthly - interest
+            yr_interest += interest
+            balance = max(0.0, balance - principal_paid)
+        yearly.append(yr_interest)
+    return yearly
 
 
-def _cumulative_interest_over_years(
-    principal: float, tan_pct: float, term_years: int, horizon_years: int
-) -> float:
-    """Compute exact cumulative interest paid over `horizon_years` of a French mortgage."""
-    if principal <= 0.0 or abs(tan_pct) < 1e-12:
-        return 0.0
-    monthly = french_monthly_payment(principal, tan_pct, term_years)
-    r = (tan_pct / 100.0) / 12.0
-    balance = principal
-    interest_sum = 0.0
-    months = min(horizon_years * 12, term_years * 12)
-    for _ in range(months):
-        interest = balance * r
-        principal_paid = monthly - interest
-        interest_sum += interest
-        balance = max(0.0, balance - principal_paid)
-    return interest_sum
+def _validate_finite_non_neg(name: str, value: float | None) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value}")
 
 
 def _notary_purchase_fee(price_eur: float) -> float:
@@ -116,9 +114,8 @@ def _compute_buy_vs_rent(
     *,
     price_eur: float,
     upfront_sunk_eur: float,
-    loan_amount: float,
-    base_tan_pct: float,
-    term_years: int,
+    annual_interests: list[float],
+    eff_prima: bool,
     ongoing_non_mortgage_yr: float,
     comparable_monthly_rent_eur: float,
     annual_rent_growth_pct: float = 2.0,
@@ -135,11 +132,18 @@ def _compute_buy_vs_rent(
     rent_tot_10 = 0.0
 
     cum_rent = 0.0
+    cum_interest = 0.0
+    cum_rebate = 0.0
     g = annual_rent_growth_pct / 100.0
     for yr in range(1, 31):
         cum_rent += annual_rent_y1 * ((1.0 + g) ** (yr - 1))
-        cum_interest = _cumulative_interest_over_years(loan_amount, base_tan_pct, term_years, yr)
-        cum_buy_unrec = upfront_sunk_eur + cum_interest + ongoing_non_mortgage_yr * yr
+        yr_interest = annual_interests[yr - 1] if yr <= len(annual_interests) else 0.0
+        cum_interest += yr_interest
+        if eff_prima and yr <= len(annual_interests):
+            cum_rebate += min(IRPEF_INTEREST_CAP_EUR, yr_interest) * IRPEF_DEDUCTION_RATE
+        cum_buy_unrec = (
+            upfront_sunk_eur + cum_interest - cum_rebate + ongoing_non_mortgage_yr * yr
+        )
         if yr == 5:
             buy_unrec_5 = cum_buy_unrec
             rent_tot_5 = cum_rent
@@ -194,14 +198,29 @@ def calculate_tco_mortgage(
     cedolare_secca: bool = True,
 ) -> TcoMortgageResult:
     """Compute Italian closing costs, French mortgage stress test (+50..+300 bps), and 1/5/10-yr TCO."""
-    if not math.isfinite(price_eur) or price_eur <= 0:
-        raise ValueError(f"price_eur must be > 0, got {price_eur}")
-    if condo_fees_monthly < 0:
-        raise ValueError(f"condo_fees_monthly must be >= 0, got {condo_fees_monthly}")
-    if renovation_capex_eur < 0:
-        raise ValueError(f"renovation_capex_eur must be >= 0, got {renovation_capex_eur}")
-    if not math.isfinite(base_tan_pct) or base_tan_pct < 0:
-        raise ValueError(f"base_tan_pct must be >= 0, got {base_tan_pct}")
+    if isinstance(price_eur, bool) or not math.isfinite(price_eur) or price_eur <= 0:
+        raise ValueError(f"price_eur must be finite and > 0, got {price_eur}")
+    _validate_finite_non_neg("rendita_catastale", rendita_catastale)
+    _validate_finite_non_neg("sqm", sqm)
+    _validate_finite_non_neg("condo_fees_monthly", condo_fees_monthly)
+    _validate_finite_non_neg("annual_energy_cost_eur", annual_energy_cost_eur)
+    _validate_finite_non_neg("agency_fee_pct", agency_fee_pct)
+    _validate_finite_non_neg("down_payment_eur", down_payment_eur)
+    _validate_finite_non_neg("down_payment_pct", down_payment_pct)
+    _validate_finite_non_neg("base_tan_pct", base_tan_pct)
+    _validate_finite_non_neg("net_monthly_income", net_monthly_income)
+    _validate_finite_non_neg("istruttoria_eur", istruttoria_eur)
+    _validate_finite_non_neg("perizia_eur", perizia_eur)
+    _validate_finite_non_neg("scoppio_incendio_eur", scoppio_incendio_eur)
+    _validate_finite_non_neg("renovation_capex_eur", renovation_capex_eur)
+    _validate_finite_non_neg("maintenance_rate_pct", maintenance_rate_pct)
+    _validate_finite_non_neg("tari_annual_eur", tari_annual_eur)
+    _validate_finite_non_neg("imu_rate_pct", imu_rate_pct)
+    _validate_finite_non_neg("comparable_monthly_rent_eur", comparable_monthly_rent_eur)
+    if isinstance(term_years, bool):
+        raise ValueError(f"term_years must be an int, got {term_years!r}")
+    if isinstance(deposit_months, bool) or deposit_months < 0:
+        raise ValueError(f"deposit_months must be >= 0, got {deposit_months!r}")
 
     energy_yr = _estimate_annual_energy(
         annual_energy_cost_eur=annual_energy_cost_eur,
@@ -396,13 +415,21 @@ def calculate_tco_mortgage(
                 f"DTI base {stress_tests[0]['dti_pct']}% oltre il 30%: margine stretto in caso di rialzo tassi."
             )
 
-    # IRPEF interest rebate (prima casa: 19% up to €4,000/yr = max €760/yr)
-    year1_int = _year_one_interest(loan_amount, base_tan_pct, term_years) if loan_amount > 0 else 0.0
-    irpef_rebate_yr = (
+    # Exact per-year IRPEF mortgage interest rebate (prima casa: 19% up to €4,000/yr = max €760/yr)
+    annual_interests = (
+        _annual_interest_schedule(loan_amount, base_tan_pct, term_years) if loan_amount > 0 else []
+    )
+    year1_int = annual_interests[0] if annual_interests else 0.0
+    irpef_rebate_y1 = (
         round(min(IRPEF_INTEREST_CAP_EUR, year1_int) * IRPEF_DEDUCTION_RATE, 2)
         if (eff_prima and loan_amount > 0)
         else 0.0
     )
+
+    def _annual_irpef_rebate(yr: int) -> float:
+        if not eff_prima or loan_amount <= 0.0 or yr > len(annual_interests):
+            return 0.0
+        return min(IRPEF_INTEREST_CAP_EUR, annual_interests[yr - 1]) * IRPEF_DEDUCTION_RATE
 
     # Ongoing monthly & 1/5/10-year TCO
     maintenance_yr = round(price_eur * (max(0.0, maintenance_rate_pct) / 100.0), 2)
@@ -424,24 +451,27 @@ def calculate_tco_mortgage(
         "maintenance_reserve_monthly": round(maintenance_yr / 12.0, 2),
         "tari_monthly": round(tari_yr / 12.0, 2),
         "imu_monthly": round(imu_yr / 12.0, 2),
-        "irpef_interest_rebate_monthly": round(-irpef_rebate_yr / 12.0, 2),
+        "irpef_interest_rebate_monthly": round(-irpef_rebate_y1 / 12.0, 2),
     }
     monthly_all_in = round(sum(monthly_breakdown.values()), 2)
 
-    non_mortgage_yr = condo_fees_monthly * 12.0 + energy_yr + maintenance_yr + tari_yr + imu_yr - irpef_rebate_yr
+    non_mortgage_yr = condo_fees_monthly * 12.0 + energy_yr + maintenance_yr + tari_yr + imu_yr
 
     def _tco_for_years(horizon_yr: int) -> float:
         mtg_months = min(horizon_yr, term_years) * 12 if loan_amount > 0 else 0
-        return round(total_upfront + base_monthly * mtg_months + non_mortgage_yr * horizon_yr, 2)
+        cum_rebate = sum(_annual_irpef_rebate(yr) for yr in range(1, horizon_yr + 1))
+        return round(
+            total_upfront + base_monthly * mtg_months + non_mortgage_yr * horizon_yr - cum_rebate,
+            2,
+        )
 
     buy_vs_rent: dict[str, Any] | None = None
     if comparable_monthly_rent_eur is not None and comparable_monthly_rent_eur > 0:
         buy_vs_rent = _compute_buy_vs_rent(
             price_eur=price_eur,
             upfront_sunk_eur=total_upfront,
-            loan_amount=loan_amount,
-            base_tan_pct=base_tan_pct,
-            term_years=term_years if loan_amount > 0 else 1,
+            annual_interests=annual_interests,
+            eff_prima=eff_prima,
             ongoing_non_mortgage_yr=non_mortgage_yr,
             comparable_monthly_rent_eur=comparable_monthly_rent_eur,
         )

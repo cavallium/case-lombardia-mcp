@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from typing import Any
 
 from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
+
+logger = logging.getLogger(__name__)
 
 OPEN_METEO_AQI_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
@@ -69,6 +72,7 @@ class OpenMeteoClient:
             cache_provider="open_meteo",
             cache_operation="air_quality",
             cache_ttl_seconds=AQI_CACHE_TTL_S,
+            cache_validator=lambda d: isinstance(d, dict) and "current" in d and not d.get("error"),
         )
         current = data.get("current") if isinstance(data, Mapping) else None
         if not isinstance(current, Mapping):
@@ -116,6 +120,7 @@ class OpenMeteoClient:
             cache_provider="open_meteo",
             cache_operation="solar",
             cache_ttl_seconds=SOLAR_CACHE_TTL_S,
+            cache_validator=lambda d: isinstance(d, dict) and "daily" in d and not d.get("error"),
         )
         daily = data.get("daily") if isinstance(data, Mapping) else None
         if not isinstance(daily, Mapping):
@@ -158,6 +163,9 @@ class OpenMeteoClient:
             cache_provider="open_meteo",
             cache_operation="elevation",
             cache_ttl_seconds=ELEVATION_CACHE_TTL_S,
+            cache_validator=lambda d: (
+                isinstance(d, dict) and isinstance(d.get("elevation"), list) and not d.get("error")
+            ),
         )
         elevations = data.get("elevation") if isinstance(data, Mapping) else None
         if not isinstance(elevations, list) or not elevations or elevations[0] is None:
@@ -194,12 +202,22 @@ class OpenMeteoClient:
                 cache_provider="rl_prim",
                 cache_operation="radon_l12",
                 cache_ttl_seconds=RADON_CACHE_TTL_S,
+                cache_validator=lambda d: (
+                    isinstance(d, dict) and "error" not in d and "results" in d
+                ),
                 allow_text_plain_json=True,
             )
-        except (RedactedHttpError, TimeoutError, ValueError):
+        except (RedactedHttpError, TimeoutError, ValueError) as exc:
+            logger.debug("RL PRIM radon identify failed at (%.5f, %.5f): %s", lat, lon, exc)
             return None
 
         if not isinstance(data, Mapping) or "error" in data:
+            logger.debug(
+                "RL PRIM radon identify returned error payload at (%.5f, %.5f): %s",
+                lat,
+                lon,
+                data.get("error") if isinstance(data, Mapping) else type(data).__name__,
+            )
             return None
         results = data.get("results")
         if not isinstance(results, list) or not results:

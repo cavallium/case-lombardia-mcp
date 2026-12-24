@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
-from case_lombardia_mcp.config import IDROGEO_INNER_TIMEOUT_S
 from case_lombardia_mcp.db import Database
 from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS
 from case_lombardia_mcp.models import HazardRiskTier, HydroHazard
+from case_lombardia_mcp.shared_utils import normalize_istat_code
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +34,64 @@ MIN_RADIUS_M = 30
 MAX_RADIUS_M = 500
 HYDRO_CACHE_TTL_S = 30 * 86400
 
+_POINT_HAZARD_SOURCES: frozenset[str] = frozenset(
+    {
+        "ispra_idrogeo_point",
+        "rl_attestato_territorio",
+        "ispra_wms_fallback",
+    }
+)
+
 _FLOOD_RANK: dict[str, int] = {"P1": 1, "P2": 2, "P3": 3}
 _LANDSLIDE_RANK: dict[str, int] = {"AA": 1, "P1": 2, "P2": 3, "P3": 4, "P4": 5}
+_ROMAN_TO_RANK: dict[str, int] = {"I": 1, "II": 2, "III": 3, "IV": 4}
+
+_FEASIBILITY_ARABIC_PREFIX_RE = re.compile(
+    r"\b(?:classe|cl\.?)\s*([1-4])(?:[a-d]\d?)?\b",
+    re.IGNORECASE,
+)
+_FEASIBILITY_ARABIC_LEADING_RE = re.compile(
+    r"^\s*([1-4])(?:[a-d]\d?)?(?:\s*[-–—:(,]|$)",
+    re.IGNORECASE,
+)
+_FEASIBILITY_ROMAN_PREFIX_RE = re.compile(
+    r"\b(?:classe|cl\.?)\s*(IV|III|II|I)(?:[a-d]\d?)?\b",
+    re.IGNORECASE,
+)
+_FEASIBILITY_ROMAN_LEADING_RE = re.compile(
+    r"^\s*(IV|III|II|I)(?:[a-d]\d?)?(?:\s*[-–—:(,]|$)",
+    re.IGNORECASE,
+)
+
+_WMS_LANDSLIDE_KEY_RE = re.compile(
+    r"(?:peric|hazard|class|livell|liv_|grado|scenar|pai|fran|sigla)",
+    re.IGNORECASE,
+)
+_WMS_LANDSLIDE_LEVEL_RE = re.compile(r"\b(P[1-4]|AA)\b", re.IGNORECASE)
+
+
+def _valid_arcgis_json(payload: Any) -> bool:
+    """Reject HTTP 200 ArcGIS JSON error envelopes from api_cache."""
+    return isinstance(payload, dict) and not payload.get("error")
+
+
+def _parse_feasibility_class_rank(raw: str | None) -> int:
+    """Parse RL geological feasibility class (Arabic 1-4 / subclasses / Roman I-IV) to rank 1..4 (0 if unknown)."""
+    if not raw:
+        return 0
+    text = str(raw).strip()
+    if not text:
+        return 0
+
+    m = _FEASIBILITY_ARABIC_PREFIX_RE.search(text) or _FEASIBILITY_ARABIC_LEADING_RE.match(text)
+    if m:
+        return int(m.group(1))
+
+    mr = _FEASIBILITY_ROMAN_PREFIX_RE.search(text) or _FEASIBILITY_ROMAN_LEADING_RE.match(text)
+    if mr:
+        return _ROMAN_TO_RANK.get(mr.group(1).upper(), 0)
+
+    return 0
 
 
 def clamp_idrogeo_radius(radius_meter: int) -> int:
@@ -89,19 +146,20 @@ def _compute_hydro_risk_tier(
     max_landslide: str | None,
     iffi_count: int,
     classe_fattibilita: str | None,
+    has_avalanche: bool = False,
 ) -> HazardRiskTier:
-    if not sources_used:
+    if not any(src in _POINT_HAZARD_SOURCES for src in sources_used):
         return "unknown"
-    cf_low = (classe_fattibilita or "").lower()
-    if max_landslide == "P4" or max_flood == "P3" or "classe 4" in cf_low:
+    cf_rank = _parse_feasibility_class_rank(classe_fattibilita)
+    if max_landslide == "P4" or max_flood == "P3" or cf_rank >= 4:
         return "very_high"
-    if max_landslide == "P3" or max_flood == "P2" or "classe 3" in cf_low:
+    if max_landslide == "P3" or max_flood == "P2" or cf_rank == 3 or has_avalanche:
         return "high"
     if (
         max_landslide in ("P2", "P1", "AA")
         or max_flood == "P1"
         or iffi_count > 0
-        or "classe 2" in cf_low
+        or cf_rank == 2
     ):
         return "moderate"
     return "low"
@@ -118,15 +176,14 @@ class HydroService:
         idrogeo_timeout_s: float | None = None,
     ) -> None:
         self.http = http
+        self.settings = http.settings
         self.db = db
         self._idrogeo_timeout_s = idrogeo_timeout_s
 
     def _effective_idrogeo_timeout(self) -> float:
         if self._idrogeo_timeout_s is not None:
             return float(self._idrogeo_timeout_s)
-        return float(
-            getattr(self.http.settings, "idrogeo_inner_timeout_s", IDROGEO_INNER_TIMEOUT_S)
-        )
+        return float(self.settings.idrogeo_inner_timeout_s)
 
     async def _fetch_idrogeo_point(self, lat: float, lon: float, radius: int) -> dict[str, Any]:
         """Fetch ISPRA IdroGEO point check with strict inner timeout."""
@@ -147,20 +204,17 @@ class HydroService:
     async def _fetch_idrogeo_comune_stats(
         self,
         cod_com: str,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Fetch fast (~0.3s) IdroGEO municipality PIR & IFFI stats."""
-        code = str(cod_com).strip().zfill(6)
+    ) -> dict[str, Any] | None:
+        """Fetch fast (~0.3s) IdroGEO municipality PIR stats."""
+        code = normalize_istat_code(cod_com)
+        if not code:
+            return None
         pir_url = f"{IDROGEO_BASE_URL}/pir/comuni/{code}"
-        iffi_url = f"{IDROGEO_BASE_URL}/iffi/comuni/{code}"
-
-        pir_res, iffi_res = await asyncio.gather(
-            self.http.get_json(pir_url, timeout=5.0),
-            self.http.get_json(iffi_url, timeout=5.0),
-            return_exceptions=True,
-        )
-        pir = pir_res if isinstance(pir_res, dict) else None
-        iffi = iffi_res if isinstance(iffi_res, dict) else None
-        return pir, iffi
+        try:
+            pir_res = await self.http.get_json(pir_url, timeout=5.0)
+        except RedactedHttpError:
+            return None
+        return pir_res if isinstance(pir_res, dict) and pir_res else None
 
     async def _fetch_rl_attestato_hydro(self, lat: float, lon: float) -> list[dict[str, Any]]:
         """Single-call Regione Lombardia attestato_territorio_master/MapServer/identify."""
@@ -179,6 +233,7 @@ class HydroService:
             RL_ATTESTATO_IDENTIFY_URL,
             params=params,
             allow_text_plain_json=True,
+            cache_validator=_valid_arcgis_json,
         )
         if not isinstance(data, dict) or data.get("error"):
             err_msg = data.get("error") if isinstance(data, dict) else "invalid response"
@@ -237,7 +292,7 @@ class HydroService:
             lat, lon, allow_border_override=allow_border_override
         )
         radius = clamp_idrogeo_radius(radius_meter)
-        cod_key = str(cod_com).strip().zfill(6) if cod_com else ""
+        cod_key = normalize_istat_code(cod_com) or ""
         cache_key = f"v1:hydro:{lat:.4f},{lon:.4f}:r{radius}:{cod_key}"
 
         cached = await self.db.get_cache(cache_key)
@@ -249,6 +304,9 @@ class HydroService:
             self._fetch_rl_attestato_hydro(lat, lon),
             return_exceptions=True,
         )
+        for res in (idrogeo_res, rl_res):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
 
         flood_levels: set[str] = set()
         landslide_levels: set[str] = set()
@@ -263,7 +321,10 @@ class HydroService:
         resolved_cod_istat: str | None = cod_key or None
         bacino: str | None = None
         classe_fatt: str | None = None
+        classe_fatt_rank = 0
         classe_fatt_info: str | None = None
+        municipality_stats: dict[str, Any] | None = None
+        has_avalanche = False
         idrogeo_timed_out = False
 
         # Process ISPRA IdroGEO point result
@@ -272,9 +333,9 @@ class HydroService:
             if ATTRIBUTIONS["ispra_idrogeo"] not in attributions:
                 attributions.append(ATTRIBUTIONS["ispra_idrogeo"])
 
-            raw_cod = idrogeo_res.get("cod_com")
-            if raw_cod not in (None, ""):
-                resolved_cod_istat = str(raw_cod).strip().zfill(6)
+            norm_cod = normalize_istat_code(idrogeo_res.get("cod_com"))
+            if norm_cod:
+                resolved_cod_istat = norm_cod
             if idrogeo_res.get("nome_com"):
                 comune_name = str(idrogeo_res["nome_com"]).strip()
             if idrogeo_res.get("nome_adbd"):
@@ -301,7 +362,10 @@ class HydroService:
             idrogeo_timed_out = True
             degraded.append("idrogeo_point_timeout")
         else:
-            if isinstance(idrogeo_res, RedactedHttpError) and "timed out" in str(idrogeo_res).lower():
+            msg = str(idrogeo_res).lower()
+            if isinstance(idrogeo_res, RedactedHttpError) and (
+                "timeout" in msg or "timed out" in msg
+            ):
                 idrogeo_timed_out = True
                 degraded.append("idrogeo_point_timeout")
             else:
@@ -331,10 +395,17 @@ class HydroService:
                         flood_levels.add(mapped)
                 elif layer_id == 10:
                     cf = attrs.get("CLASSE_FATTIBILITA") or attrs.get("CLASSE")
-                    if cf:
-                        classe_fatt = str(cf).strip()
                     cf_info = attrs.get("INFO_CLASSE_FATTIB") or attrs.get("DESCRIZIONE")
-                    if cf_info:
+                    if cf:
+                        cf_str = str(cf).strip()
+                        cf_rank = _parse_feasibility_class_rank(cf_str)
+                        if classe_fatt is None or cf_rank > classe_fatt_rank:
+                            classe_fatt = cf_str
+                            classe_fatt_rank = cf_rank
+                            classe_fatt_info = str(cf_info).strip() if cf_info else None
+                        elif cf_rank == classe_fatt_rank and not classe_fatt_info and cf_info:
+                            classe_fatt_info = str(cf_info).strip()
+                    elif cf_info and not classe_fatt_info:
                         classe_fatt_info = str(cf_info).strip()
                 elif isinstance(layer_id, int) and 11 <= layer_id <= 23:
                     entry = {
@@ -364,6 +435,7 @@ class HydroService:
                     if label not in vincoli:
                         vincoli.append(label)
                 elif layer_id in (37, 38):
+                    has_avalanche = True
                     label = "Pericolo valanghe"
                     if label not in vincoli:
                         vincoli.append(label)
@@ -392,25 +464,26 @@ class HydroService:
                             flood_levels.add("P2")
                         elif "scenariop1" in kl or ("idraulica" in vl and "p1" in vl):
                             flood_levels.add("P1")
-                        elif "frane" in feat_id or "frana" in kl:
-                            for lvl in ("P4", "P3", "P2", "P1", "AA"):
-                                if lvl.lower() in vl:
-                                    landslide_levels.add(lvl)
+                        elif ("frane" in feat_id or "frana" in kl) and _WMS_LANDSLIDE_KEY_RE.search(kl):
+                            for match in _WMS_LANDSLIDE_LEVEL_RE.finditer(str(v)):
+                                landslide_levels.add(match.group(1).upper())
                         elif "valang" in feat_id or "valang" in kl:
+                            has_avalanche = True
                             if "Pericolo valanghe" not in vincoli:
                                 vincoli.append("Pericolo valanghe")
             except RedactedHttpError as exc:
                 logger.warning("ISPRA GeoServer WMS fallback failed: %s", exc)
                 degraded.append("ispra_wms_fallback_unavailable")
 
-        # Enrich with municipality-level PIR/IFFI endpoints when cod_com is known
+        # Enrich with municipality-level PIR stats when cod_com is known
         if resolved_cod_istat:
-            pir_com, iffi_com = await self._fetch_idrogeo_comune_stats(resolved_cod_istat)
-            if pir_com or iffi_com:
+            pir_com = await self._fetch_idrogeo_comune_stats(resolved_cod_istat)
+            if pir_com:
+                municipality_stats = pir_com
                 sources_used.append("ispra_idrogeo_comune")
                 if ATTRIBUTIONS["ispra_idrogeo"] not in attributions:
                     attributions.append(ATTRIBUTIONS["ispra_idrogeo"])
-                if not comune_name and pir_com:
+                if not comune_name:
                     c_name = pir_com.get("comune") or pir_com.get("nome_com")
                     if c_name:
                         comune_name = str(c_name).strip()
@@ -426,6 +499,7 @@ class HydroService:
             max_landslide=max_landslide,
             iffi_count=len(iffi_landslides),
             classe_fattibilita=classe_fatt,
+            has_avalanche=has_avalanche,
         )
 
         hazard = HydroHazard(
@@ -445,17 +519,19 @@ class HydroService:
             classe_fattibilita_geologica=classe_fatt,
             classe_fattibilita_info=classe_fatt_info,
             vincoli=vincoli,
+            municipality_stats=municipality_stats,
             risk_tier=risk_tier,
             sources_used=sources_used,
             degraded_features=degraded,
             attributions=attributions,
         )
 
-        # Cache only when at least one source succeeded and no transient outage/timeout occurred
+        # Cache only when at least one point-level source succeeded and no transient outage/timeout occurred
+        has_point_source = any(src in _POINT_HAZARD_SOURCES for src in sources_used)
         has_transient_outage = any(
             flag.endswith(("_unavailable", "_timeout")) for flag in degraded
         )
-        if sources_used and not idrogeo_timed_out and not has_transient_outage:
+        if has_point_source and not idrogeo_timed_out and not has_transient_outage:
             await self.db.set_cache(
                 cache_key,
                 "hydro",

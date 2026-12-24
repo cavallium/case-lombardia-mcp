@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from case_lombardia_mcp.config import LOMBARDIA_BORDER_BOUNDS, LOMBARDIA_BOUNDS
@@ -245,6 +246,67 @@ def point_in_ring(lat: float, lon: float, ring: Sequence[Sequence[float]]) -> bo
     return inside
 
 
+def point_to_segment_distance_m(
+    lat: float,
+    lon: float,
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float,
+) -> float:
+    """Shortest distance in meters from `(lat, lon)` to segment `[(lat1, lon1), (lat2, lon2)]`.
+
+    Uses a local equirectangular tangent-plane projection centered at `(lat, lon)`
+    (accurate to <0.5% within 5 km).
+    """
+    cos_lat = math.cos(math.radians(lat))
+    m_per_deg_lat = _EARTH_MEAN_RADIUS_M * math.pi / 180.0
+    m_per_deg_lon = m_per_deg_lat * cos_lat
+
+    ax = (lon1 - lon) * m_per_deg_lon
+    ay = (lat1 - lat) * m_per_deg_lat
+    bx = (lon2 - lon) * m_per_deg_lon
+    by = (lat2 - lat) * m_per_deg_lat
+
+    dx = bx - ax
+    dy = by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 0.0:
+        return math.hypot(ax, ay)
+
+    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / seg_len_sq))
+    px = ax + t * dx
+    py = ay + t * dy
+    return math.hypot(px, py)
+
+
+def _extract_lat_lon(pt: Sequence[float] | Mapping[str, Any]) -> tuple[float, float]:
+    if isinstance(pt, Mapping):
+        return float(pt["lat"]), float(pt["lon"])
+    return float(pt[0]), float(pt[1])
+
+
+def point_to_polyline_distance_m(
+    lat: float,
+    lon: float,
+    coords: Sequence[Sequence[float] | Mapping[str, Any]],
+) -> float:
+    """Shortest distance in meters from `(lat, lon)` to a polyline of `(lat, lon)` vertices.
+
+    Each vertex may be a `(lat, lon)` sequence or a `{"lat": ..., "lon": ...}` mapping
+    (as returned by Overpass `out tags geom;`). Raises `ValueError` if `coords` is empty.
+    """
+    pts = [_extract_lat_lon(pt) for pt in coords]
+    if not pts:
+        raise ValueError("Polyline coords cannot be empty")
+    if len(pts) == 1:
+        return haversine_m(lat, lon, pts[0][0], pts[0][1])
+    return min(
+        point_to_segment_distance_m(lat, lon, a[0], a[1], b[0], b[1])
+        for a, b in itertools.pairwise(pts)
+    )
+
+
 def _point_in_polygon_coords(
     lat: float,
     lon: float,
@@ -254,15 +316,16 @@ def _point_in_polygon_coords(
         return False
     if not point_in_ring(lat, lon, polygon_rings[0]):
         return False
-    for hole in polygon_rings[1:]:
-        if point_in_ring(lat, lon, hole):
-            return False
-    return True
+    return not any(point_in_ring(lat, lon, hole) for hole in polygon_rings[1:])
 
 
 def point_in_geojson(lat: float, lon: float, geometry: dict[str, Any]) -> bool:
     """Test whether (lat, lon) falls inside a GeoJSON Polygon or MultiPolygon (handling holes)."""
-    geom = geometry.get("geometry", geometry) if geometry.get("type") == "Feature" else geometry
+    if not isinstance(geometry, dict):
+        return False
+    geom = geometry.get("geometry") if geometry.get("type") == "Feature" else geometry
+    if not isinstance(geom, dict):
+        return False
     gtype = geom.get("type")
     coords = geom.get("coordinates")
     if not coords:
@@ -276,7 +339,11 @@ def point_in_geojson(lat: float, lon: float, geometry: dict[str, Any]) -> bool:
 
 def geojson_bbox(geometry: dict[str, Any]) -> tuple[float, float, float, float]:
     """Compute (min_lat, min_lon, max_lat, max_lon) bounding box for a Polygon/MultiPolygon."""
-    geom = geometry.get("geometry", geometry) if geometry.get("type") == "Feature" else geometry
+    if not isinstance(geometry, dict):
+        raise ValueError("GeoJSON geometry must be a dict")
+    geom = geometry.get("geometry") if geometry.get("type") == "Feature" else geometry
+    if not isinstance(geom, dict):
+        raise ValueError("GeoJSON Feature has null or invalid geometry")
     gtype = geom.get("type")
     coords = geom.get("coordinates")
     if not coords:

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import csv
-import gzip
-import io
-from functools import lru_cache
-from importlib.resources import files
+import re
 from typing import Any
 from urllib.parse import urlencode
 
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
-from case_lombardia_mcp.lombardia import MILANO_SUBITO_ZONES, PROVINCES, resolve_province
+from case_lombardia_mcp.lombardia import (
+    ISTAT_PROV_PREFIX_TO_SIGLA,
+    MILANO_SUBITO_ZONES,
+    PROVINCES,
+    lookup_lombardia_comune,
+    resolve_province,
+)
 from case_lombardia_mcp.models import (
     CoordPrecision,
     Listing,
@@ -34,6 +36,7 @@ from case_lombardia_mcp.portals.base import (
     parse_italian_number,
     slugify_location,
 )
+from case_lombardia_mcp.shared_utils import fold_italian
 
 HADES_BASE_URL = "https://hades.subito.it/v1"
 LOMBARDIA_REGION_ID = "4"
@@ -83,35 +86,17 @@ SORT_TO_SUBITO: dict[str, str] = {
     "relevance": "relevance",
 }
 
-ISTAT_PROV_PREFIX_TO_SIGLA: dict[str, str] = {
-    info.istat_prov: sigla for sigla, info in PROVINCES.items()
-}
+_TERRACE_NEG_RE = re.compile(r"\b(?:senza|no|non|assent\w*)\s+terrazz")
 
 
-@lru_cache(maxsize=1)
-def _lombardia_comuni_index() -> dict[str, tuple[str, str]]:
-    """Offline lowercase comune -> (provincia_sigla, cod_istat) lookup from bundled DPC Lombardia table."""
-    index: dict[str, tuple[str, str]] = {}
-    try:
-        seed = files("case_lombardia_mcp.data").joinpath("dpc_seismic_lombardia_2025.csv.gz")
-        raw = gzip.decompress(seed.read_bytes()).decode("utf-8")
-        for row in csv.DictReader(io.StringIO(raw)):
-            comune = (row.get("comune") or "").strip().lower()
-            prov = (row.get("provincia") or "").strip().upper()
-            istat = (row.get("cod_istat") or "").strip().zfill(6)
-            if comune and prov in PROVINCES and istat:
-                index.setdefault(comune, (prov, istat))
-    except OSError:
-        pass
-    return index
-
-
-def _lookup_lombardia_comune(comune: str) -> tuple[str, str] | None:
-    """Resolve a Lombardia municipality name to (provincia_sigla, cod_istat) offline."""
-    target = comune.strip().lower()
-    if not target:
-        return None
-    return _lombardia_comuni_index().get(target)
+def _is_milano_municipality(
+    istat_code: str | None, ci: int | None, comune: str | None
+) -> bool:
+    return istat_code == "015146" or (
+        istat_code is None
+        and ci == 8
+        and (not comune or fold_italian(comune) == "milano")
+    )
 
 
 def build_subito_search_url(query: SearchQuery) -> str:
@@ -125,6 +110,9 @@ def build_subito_search_url(query: SearchQuery) -> str:
         sigla = ISTAT_PROV_PREFIX_TO_SIGLA.get(query.istat_code[:3])
         if sigla:
             prov_info = PROVINCES[sigla]
+    if prov_info is None and query.comune:
+        found = lookup_lombardia_comune(query.comune)
+        prov_info = PROVINCES[found[0]] if found is not None else resolve_province(query.comune)
 
     if prov_info is not None:
         path_parts.append(slugify_location(prov_info.name))
@@ -165,9 +153,11 @@ def _resolve_milano_zone_key(zone: str | None) -> str | None:
         return z
     if z.isdigit() and f"015146-{z}" in MILANO_SUBITO_ZONES:
         return f"015146-{z}"
-    z_low = z.lower()
+    z_folded = fold_italian(z)
+    if not z_folded:
+        return None
     for key, label in MILANO_SUBITO_ZONES.items():
-        if z_low in label.lower():
+        if z_folded in fold_italian(label):
             return key
     return None
 
@@ -186,18 +176,20 @@ def _feature_first(feature: dict[str, Any]) -> tuple[str | None, str | None]:
 
 def _feature_bool(feature: dict[str, Any]) -> bool | None:
     key, val = _feature_first(feature)
-    if key is not None:
-        parsed = parse_bool_flag(key)
+    if val is not None:
+        parsed = parse_bool_flag(val)
         if parsed is not None:
             return parsed
-    if val is not None:
-        return parse_bool_flag(val)
+    if key is not None and key.strip().lower() in {"0", "1", "true", "false"}:
+        return parse_bool_flag(key)
     return None
 
 
-def parse_subito_ad(ad: dict[str, Any]) -> Listing:
+def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     """Parse a single Subito Hades ad JSON object (including all 19 observed features[]) into Listing."""
-    urn = str(ad.get("urn") or ad.get("id") or "")
+    urn = str(ad.get("urn") or ad.get("id") or "").strip()
+    if not urn:
+        return None
     urls = ad.get("urls") if isinstance(ad.get("urls"), dict) else {}
     url = str(urls.get("default") or urls.get("mobile") or ad.get("url") or "")
 
@@ -313,7 +305,12 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing:
             elif uri == "/balcony":
                 has_balcony = _feature_bool(feat)
                 if val and "terrazz" in val.lower():
-                    has_terrace = True
+                    val_folded = fold_italian(val)
+                    if _TERRACE_NEG_RE.search(val_folded) or has_balcony is False:
+                        if has_terrace is None:
+                            has_terrace = False
+                    elif has_balcony is not False:
+                        has_terrace = True
             elif uri == "/terrace":
                 has_terrace = _feature_bool(feat)
             elif uri == "/garden":
@@ -391,12 +388,21 @@ def parse_subito_json(payload: Any) -> list[Listing]:
     if isinstance(payload, dict):
         ads = payload.get("ads")
         if isinstance(ads, list):
-            return [parse_subito_ad(ad) for ad in ads if isinstance(ad, dict)]
-        if "urn" in payload or "features" in payload:
-            return [parse_subito_ad(payload)]
+            return [
+                parsed
+                for ad in ads
+                if isinstance(ad, dict) and (parsed := parse_subito_ad(ad)) is not None
+            ]
+        if "urn" in payload or "id" in payload or "features" in payload:
+            parsed = parse_subito_ad(payload)
+            return [parsed] if parsed is not None else []
         return []
     if isinstance(payload, list):
-        return [parse_subito_ad(ad) for ad in payload if isinstance(ad, dict)]
+        return [
+            parsed
+            for ad in payload
+            if isinstance(ad, dict) and (parsed := parse_subito_ad(ad)) is not None
+        ]
     return []
 
 
@@ -464,7 +470,11 @@ class SubitoAdapter:
         prov_info = resolve_province(provincia) if provincia else None
         fallback_istat: str | None = None
         if comune:
-            found = _lookup_lombardia_comune(comune)
+            found = lookup_lombardia_comune(
+                comune, provincia=prov_info.sigla if prov_info is not None else None
+            )
+            if found is None and prov_info is None:
+                found = lookup_lombardia_comune(comune)
             if found is not None:
                 if prov_info is None:
                     prov_info = PROVINCES[found[0]]
@@ -481,29 +491,29 @@ class SubitoAdapter:
                 towns = await self.list_towns(ci)
             except RedactedHttpError:
                 towns = []
-            target = comune.strip().lower()
+            target = fold_italian(comune)
             for t in towns:
-                val = str(t.get("value") or "").strip().lower()
+                val = fold_italian(str(t.get("value") or ""))
                 if val == target:
                     town_match = t
                     break
             if town_match is None:
                 for t in towns:
-                    val = str(t.get("value") or "").strip().lower()
-                    if target in val:
+                    val = fold_italian(str(t.get("value") or ""))
+                    if target and target in val:
                         town_match = t
                         break
             if town_match is not None:
                 istat_code = str(town_match.get("istat") or town_match.get("key") or "") or None
             elif fallback_istat:
                 istat_code = fallback_istat
-        elif comune and comune.strip().lower() == "milano":
+        elif comune and fold_italian(comune) == "milano":
             ci = PROVINCES["MI"].subito_ci
             istat_code = "015146"
 
         zone_key: str | None = None
         if zone:
-            if istat_code == "015146" or (comune and comune.strip().lower() == "milano") or ci == 8:
+            if _is_milano_municipality(istat_code, ci, comune):
                 zone_key = _resolve_milano_zone_key(zone)
             elif "-" in zone:
                 zone_key = zone.strip()
@@ -570,15 +580,12 @@ class SubitoAdapter:
             if sigla:
                 prov_info = PROVINCES[sigla]
         if prov_info is None and query.comune:
-            found = _lookup_lombardia_comune(query.comune)
-            if found is not None:
-                prov_info = PROVINCES[found[0]]
-            else:
-                prov_info = resolve_province(query.comune)
+            found = lookup_lombardia_comune(query.comune)
+            prov_info = PROVINCES[found[0]] if found is not None else resolve_province(query.comune)
         ci = prov_info.subito_ci if prov_info is not None else None
 
         if istat_code is None and query.comune:
-            if query.comune.strip().lower() == "milano":
+            if fold_italian(query.comune) == "milano":
                 ci = PROVINCES["MI"].subito_ci
                 istat_code = "015146"
             elif ci is not None:
@@ -591,7 +598,7 @@ class SubitoAdapter:
 
         zone_key: str | None = None
         if query.zone:
-            if istat_code == "015146" or ci == 8:
+            if _is_milano_municipality(istat_code, ci, query.comune):
                 zone_key = _resolve_milano_zone_key(query.zone)
             elif "-" in query.zone:
                 zone_key = query.zone.strip()
@@ -673,7 +680,11 @@ class SubitoAdapter:
                     break
 
                 fetched_count += len(raw_ads)
-                parsed_page = [parse_subito_ad(ad) for ad in raw_ads if isinstance(ad, dict)]
+                parsed_page = [
+                    parsed
+                    for ad in raw_ads
+                    if isinstance(ad, dict) and (parsed := parse_subito_ad(ad)) is not None
+                ]
                 if post_filtered:
                     all_matched.extend(apply_post_filters(parsed_page, query))
                 else:

@@ -1,0 +1,299 @@
+"""Canonical shared utilities across core, portals, territorial, maps, and intelligence layers."""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from collections.abc import Iterable
+from typing import Any
+
+from case_lombardia_mcp.models import HazardRiskTier
+
+# Canonical Italian APE energy class ordering: lower rank = higher energy efficiency.
+ENERGY_CLASS_ORDER: dict[str, int] = {
+    "A4": 0,
+    "A3": 1,
+    "A2": 2,
+    "A1": 3,
+    "B": 4,
+    "C": 5,
+    "D": 6,
+    "E": 7,
+    "F": 8,
+    "G": 9,
+}
+
+TIER_RANK: dict[HazardRiskTier, int] = {
+    "unknown": 0,
+    "low": 1,
+    "moderate": 2,
+    "high": 3,
+    "very_high": 4,
+}
+
+_SEISMIC_ZONE_MAP: dict[str, HazardRiskTier] = {
+    "1": "very_high",
+    "2": "high",
+    "3": "moderate",
+    "3A": "moderate",
+    "3B": "moderate",
+    "3S": "moderate",
+    "4": "low",
+}
+
+_TOP_FLOOR_RE = re.compile(r"\b(?:ultimo|attico|superattico|mansarda|sottotetto)\b")
+_FLOOR_NEG_RE = re.compile(r"(?:^|(?<!\d)\s|[,:(/])-\s*([1-5])(?:\b|$)")
+_FLOOR_S_NEG_RE = re.compile(r"\bs-?([1-5])\b")
+_SEMINTERRATO_RE = re.compile(
+    r"\b(?:seminterrato|seminterr\.?|interrato|sottostrada|sottosuolo)\b|(?:^|\s)s(?:\s|$)"
+)
+_RIALZATO_RE = re.compile(
+    r"\b(?:rialzato|rialz\.?|p\.?r\.?|piano\s+rialzato)\b|(?:^|\s)r(?:\s|$)"
+)
+_AMMEZZATO_RE = re.compile(r"\b(?:ammezzato|mezzanino)\b|(?:^|\s)m(?:\s|$)")
+_TERRA_RE = re.compile(
+    r"\b(?:terra|p\.?t\.?|piano\s+0|piano\s+zero)\b|(?:^|\s)t(?:\s|$)"
+)
+_FLOOR_OF_TOTAL_RE = re.compile(r"(?<!-)\b(\d{1,2})\s*[°º]?\s*(?:su|di|/)\s*(\d{1,2})\b")
+_FLOOR_INT_RE = re.compile(r"(?<!-)(?<!- )\b(\d{1,3})\s*[°º]?\b")
+
+_ITALIAN_ORDINALS: dict[str, float] = {
+    "primo": 1.0,
+    "secondo": 2.0,
+    "terzo": 3.0,
+    "quarto": 4.0,
+    "quinto": 5.0,
+    "sesto": 6.0,
+    "settimo": 7.0,
+    "ottavo": 8.0,
+    "nono": 9.0,
+    "decimo": 10.0,
+    "undicesimo": 11.0,
+    "dodicesimo": 12.0,
+}
+
+_APE_MISSING_RE = re.compile(
+    r"\b(?:"
+    r"esente|"
+    r"non\s+soggett\w*|"
+    r"esclus\w*|"
+    r"in\s+corso|"
+    r"in\s+fase|"
+    r"da\s+definir\w*|"
+    r"da\s+certificar\w*|"
+    r"in\s+attesa|"
+    r"non\s+indicat\w*|"
+    r"non\s+classific\w*|"
+    r"n\s*/\s*[da]|"
+    r"n\.?\s*c\.?|"
+    r"n\.?\s*d\.?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Whole-string APE code or leading code followed by parenthetical / kWh metric (e.g. "g (290 kWh/m2a)")
+_APE_WHOLE_OR_LEADING_RE = re.compile(
+    r"^\s*(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+])"
+    r"(?:\s*(?:$|\(.*\)|[-–—/:]?\s*[\d.,]+\s*(?:kwh|ep|m2|m²).*$))",
+    re.IGNORECASE,
+)
+
+# Explicit APE context before class letter (e.g. "Classe energetica: B", "APE D", "Classe A+")
+_APE_CONTEXT_RE = re.compile(
+    r"\b(?:classe(?:\s+energ(?:etica|\.?))?|ape|certificaz\w*\s+energ\w*|energ(?:etica|\.?))"
+    r"[\s:=–—-]{0,6}(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+])",
+    re.IGNORECASE,
+)
+
+# Unambiguous multi-character Italian APE tokens anywhere in a clean APE field
+_APE_MULTICHAR_RE = re.compile(
+    r"(?<![A-Za-z0-9])(A4|A3|A2|A1|A\+)(?![A-Za-z0-9+])",
+    re.IGNORECASE,
+)
+
+
+def strip_accents(text: str) -> str:
+    """Strip Unicode combining diacritics using NFD normalization."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+
+
+def fold_italian(text: str) -> str:
+    """Unicode NFD accent-strip, lowercase, normalize quotes, and collapse whitespace."""
+    if not text:
+        return ""
+    cleaned = strip_accents(text).lower()
+    cleaned = (
+        cleaned.replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def normalize_istat_code(raw: Any) -> str | None:
+    """Normalize an Italian municipality ISTAT code to 6 zero-padded digits or None if invalid.
+
+    - Rejects empty strings, booleans, non-digits, and all-zero codes (never turns '' into '000000').
+    - Slices 7/8-digit Regione Lombardia prefixed codes (e.g. '03015146' -> '015146').
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer() or raw <= 0:
+            return None
+        s = str(int(raw))
+    elif isinstance(raw, int):
+        if raw <= 0:
+            return None
+        s = str(raw)
+    else:
+        s = str(raw).strip()
+
+    if not s or not (s.isascii() and s.isdigit()):
+        return None
+    if len(s) in (7, 8):
+        s = s[-6:]
+    elif len(s) > 8:
+        return None
+    code = s.zfill(6)
+    if code == "000000":
+        return None
+    return code
+
+
+def normalize_floor(raw: Any) -> tuple[float | None, bool]:
+    """Canonical Italian floor parser returning `(floor_num, is_top_floor)`.
+
+    Mappings:
+      - Signed negatives `-1..-5`, `S1..S5`, `S-1`, `seminterrato`, `interrato` -> `-1.0..-5.0`
+      - `terra` (word-bounded), `PT`, `T`, `0` -> `0.0`
+      - `rialzato`, `PR`, `R` -> `0.5`
+      - `ammezzato`, `mezzanino`, `M` -> `0.7`
+      - `N su M` / `N di M` / `N/M` -> `float(N)` and `is_top_floor=True` when `N == M`
+      - Italian ordinals `primo`..`dodicesimo` -> `1.0..12.0`
+      - Plain integers in `-5..40` -> `float`
+      - `ultimo`, `attico`, `superattico`, `mansarda`, `sottotetto` -> `is_top_floor=True`
+    """
+    if raw is None or isinstance(raw, bool):
+        return None, False
+
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            return None, False
+        val = float(raw)
+        if -5.0 <= val <= 40.0:
+            return val, False
+        return None, False
+
+    text = fold_italian(str(raw))
+    if not text:
+        return None, False
+
+    is_top = bool(_TOP_FLOOR_RE.search(text))
+
+    # Signed negative floors BEFORE positive integers
+    neg_m = _FLOOR_NEG_RE.search(text)
+    if neg_m:
+        return -float(int(neg_m.group(1))), is_top
+
+    s_neg_m = _FLOOR_S_NEG_RE.search(text)
+    if s_neg_m:
+        return -float(int(s_neg_m.group(1))), is_top
+
+    if _SEMINTERRATO_RE.search(text):
+        return -1.0, is_top
+    if _RIALZATO_RE.search(text):
+        return 0.5, is_top
+    if _AMMEZZATO_RE.search(text):
+        return 0.7, is_top
+    if _TERRA_RE.search(text):
+        return 0.0, is_top
+
+    # "N su M" / "N di M" / "N/M" (e.g. "5 su 5", "Piano 3 di 6")
+    of_total = _FLOOR_OF_TOTAL_RE.search(text)
+    if of_total:
+        num = int(of_total.group(1))
+        tot = int(of_total.group(2))
+        if 0 <= num <= 40:
+            if tot > 0 and num == tot:
+                is_top = True
+            return float(num), is_top
+
+    # Italian ordinal words (primo .. dodicesimo)
+    for word, val in _ITALIAN_ORDINALS.items():
+        if re.search(rf"\b{word}\b", text):
+            return val, is_top
+
+    # Plain positive integer 0..40 (never matching digits preceded by '-')
+    int_m = _FLOOR_INT_RE.search(text)
+    if int_m:
+        num = int(int_m.group(1))
+        if 0 <= num <= 40:
+            return float(num), is_top
+
+    return None, is_top
+
+
+def normalize_ape_class(raw: Any) -> str | None:
+    """Canonical Italian APE energy class parser returning `A4..G` or `None` if unknown/exempt.
+
+    - Maps `"A+"` -> `"A2"` and `"A"` -> `"A1"` consistently with `ENERGY_CLASS_ORDER`.
+    - Rejects exempt/pending/missing values (`ESENTE`, `NON SOGGETTO`, `IN CORSO`, `NC`, `N/D`, ...).
+    - Requires whole-string/leading-metric match or explicit APE/classe/energ context for single letters
+      so Italian prose like `"Da redigere a cura del venditore"` returns `None`.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text or _APE_MISSING_RE.search(text):
+        return None
+
+    match = (
+        _APE_WHOLE_OR_LEADING_RE.search(text)
+        or _APE_CONTEXT_RE.search(text)
+        or _APE_MULTICHAR_RE.search(text)
+    )
+    if not match:
+        return None
+
+    token = match.group(1).upper()
+    if token == "A+":
+        return "A2"
+    if token == "A":
+        return "A1"
+    return token if token in ENERGY_CLASS_ORDER else None
+
+
+def dedupe_preserve(items: Iterable[str]) -> list[str]:
+    """Return non-empty unique strings preserving first-seen order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def seismic_to_tier(zona: str | None) -> HazardRiskTier:
+    """Map Italian DPC seismic zone ('1'..'4') to canonical HazardRiskTier."""
+    if not zona:
+        return "unknown"
+    z = re.sub(r"^ZONA\s+", "", str(zona).strip().upper())
+    return _SEISMIC_ZONE_MAP.get(z, "unknown")
+
+
+def combine_risk_tiers(*tiers: str) -> HazardRiskTier:
+    """Combine one or more HazardRiskTier strings, returning the highest severity tier."""
+    best: HazardRiskTier = "unknown"
+    best_rank = 0
+    for tier in tiers:
+        t_norm = tier.strip().lower() if isinstance(tier, str) else "unknown"
+        rank = TIER_RANK.get(t_norm, 0)  # type: ignore[arg-type]
+        if rank > best_rank:
+            best = t_norm  # type: ignore[assignment]
+            best_rank = rank
+    return best

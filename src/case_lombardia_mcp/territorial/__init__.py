@@ -10,11 +10,17 @@ from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient
 from case_lombardia_mcp.models import (
     CadastreInfo,
+    ContractType,
     HazardAssessment,
-    HazardRiskTier,
     HydroHazard,
     OmiValuation,
     SeismicHazard,
+)
+from case_lombardia_mcp.shared_utils import (
+    TIER_RANK,
+    combine_risk_tiers,
+    dedupe_preserve,
+    seismic_to_tier,
 )
 from case_lombardia_mcp.territorial.catasto import (
     CatastoService,
@@ -26,55 +32,18 @@ from case_lombardia_mcp.territorial.omi import OmiService
 from case_lombardia_mcp.territorial.seismic import SeismicService
 
 __all__ = [
+    "TIER_RANK",
     "CatastoService",
     "HydroService",
     "OmiService",
     "SeismicService",
     "TerritorialService",
     "build_getmap_url",
+    "combine_risk_tiers",
+    "dedupe_preserve",
     "parse_ade_getfeatureinfo_html",
+    "seismic_to_tier",
 ]
-
-_TIER_RANK: dict[HazardRiskTier, int] = {
-    "unknown": 0,
-    "low": 1,
-    "moderate": 2,
-    "high": 3,
-    "very_high": 4,
-}
-
-
-def _seismic_to_tier(seismic: SeismicHazard | None) -> HazardRiskTier:
-    if seismic is None or not seismic.zona_sismica:
-        return "unknown"
-    mapping: dict[str, HazardRiskTier] = {
-        "1": "very_high",
-        "2": "high",
-        "3": "moderate",
-        "4": "low",
-    }
-    return mapping.get(str(seismic.zona_sismica).strip(), "unknown")
-
-
-def _combine_risk_tiers(*tiers: HazardRiskTier) -> HazardRiskTier:
-    best: HazardRiskTier = "unknown"
-    best_rank = 0
-    for t in tiers:
-        r = _TIER_RANK.get(t, 0)
-        if r > best_rank:
-            best = t
-            best_rank = r
-    return best
-
-
-def _dedupe_preserve(items: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
 
 
 class TerritorialService:
@@ -116,6 +85,7 @@ class TerritorialService:
         codice_catastale: str | None = None,
         provincia: str | None = None,
         zona: str | None = None,
+        contract_type: ContractType = "sale",
         destinazione: str = "Residenziale",
         tipologia: str | None = None,
         asking_price_eur: float | None = None,
@@ -130,6 +100,7 @@ class TerritorialService:
             codice_catastale=codice_catastale,
             provincia=provincia,
             zona=zona,
+            contract_type=contract_type,
             destinazione=destinazione,
             tipologia=tipologia,
             asking_price_eur=asking_price_eur,
@@ -220,6 +191,9 @@ class TerritorialService:
                 ),
                 return_exceptions=True,
             )
+            for res in (h_out, s_out):
+                if isinstance(res, BaseException) and not isinstance(res, Exception):
+                    raise res
             if isinstance(h_out, HydroHazard):
                 hydro_res = h_out
             else:
@@ -253,9 +227,9 @@ class TerritorialService:
             degraded.extend(seismic_res.degraded_features)
             attributions.extend(seismic_res.attributions)
 
-        overall_tier = _combine_risk_tiers(
+        overall_tier = combine_risk_tiers(
             hydro_res.risk_tier if hydro_res is not None else "unknown",
-            _seismic_to_tier(seismic_res),
+            seismic_to_tier(seismic_res.zona_sismica if seismic_res is not None else None),
         )
 
         return HazardAssessment(
@@ -265,6 +239,6 @@ class TerritorialService:
             hydro=hydro_res,
             seismic=seismic_res,
             overall_risk_tier=overall_tier,
-            degraded_features=_dedupe_preserve(degraded),
-            attributions=_dedupe_preserve(attributions),
+            degraded_features=dedupe_preserve(degraded),
+            attributions=dedupe_preserve(attributions),
         )

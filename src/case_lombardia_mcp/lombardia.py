@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import gzip
+import io
+import re
 from dataclasses import dataclass
+from functools import lru_cache
+from importlib.resources import files
 
 from case_lombardia_mcp.geo_math import haversine_m
+from case_lombardia_mcp.shared_utils import fold_italian, normalize_istat_code
 
 
 @dataclass(frozen=True)
@@ -317,6 +324,72 @@ ATTRIBUTIONS: dict[str, str] = {
 }
 
 
+_PROVINCE_PREFIX_RE = re.compile(
+    r"^(?:provincia\s+(?:autonoma\s+)?di|citta\s+metropolitana\s+di|prov\.?\s*(?:di\s+)?)\s+"
+)
+
+_MB_ALIASES: frozenset[str] = frozenset(
+    {
+        "monza",
+        "brianza",
+        "monza brianza",
+        "monza-brianza",
+        "monza e brianza",
+        "monza e della brianza",
+    }
+)
+
+ISTAT_PROV_PREFIX_TO_SIGLA: dict[str, str] = {
+    info.istat_prov: sigla for sigla, info in PROVINCES.items()
+}
+
+
+@lru_cache(maxsize=1)
+def _lombardia_comuni_index() -> dict[str, list[tuple[str, str]]]:
+    """Offline folded comune -> [(provincia_sigla, cod_istat), ...] lookup from bundled DPC table."""
+    index: dict[str, list[tuple[str, str]]] = {}
+    try:
+        seed = files("case_lombardia_mcp.data").joinpath("dpc_seismic_lombardia_2025.csv.gz")
+        raw = gzip.decompress(seed.read_bytes()).decode("utf-8")
+        for row in csv.DictReader(io.StringIO(raw)):
+            comune_key = fold_italian(row.get("comune") or "")
+            prov = (row.get("provincia") or "").strip().upper()
+            istat = normalize_istat_code(row.get("cod_istat"))
+            if comune_key and prov in PROVINCES and istat:
+                entries = index.setdefault(comune_key, [])
+                pair = (prov, istat)
+                if pair not in entries:
+                    entries.append(pair)
+    except OSError:
+        pass
+    return index
+
+
+def lookup_lombardia_comune(
+    comune: str,
+    provincia: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve a Lombardia municipality name to `(provincia_sigla, cod_istat)` offline.
+
+    Accent- and case-insensitive (e.g. `'Salò'`, `'SALÒ'`, and `'salo'` all match `('BS', '017170')`).
+    When `provincia` is provided, restricts the lookup to that Lombardia province.
+    """
+    target = fold_italian(comune)
+    if not target:
+        return None
+    candidates = _lombardia_comuni_index().get(target)
+    if not candidates:
+        return None
+    if provincia:
+        prov_info = resolve_province(provincia)
+        prov_sigla = prov_info.sigla if prov_info is not None else provincia.strip().upper()
+        for prov, istat in candidates:
+            if prov == prov_sigla:
+                return prov, istat
+        return None
+    return candidates[0]
+
+
 def to_omi_province(sigla: str) -> str:
     """Map any of the 12 Lombardia province codes or names to its AdE OMI province (MB -> MI)."""
     info = resolve_province(sigla)
@@ -326,23 +399,47 @@ def to_omi_province(sigla: str) -> str:
 
 
 def resolve_province(query: str) -> ProvinceInfo | None:
-    """Resolve a province by 2-letter sigla, name, 3-digit ISTAT code, or Subito ci."""
+    """Resolve a Lombardia province by 2-letter sigla, name, 3-digit ISTAT code, or Subito ci.
+
+    Never performs arbitrary substring matching so non-Lombardia 2-letter codes
+    ('TO', 'NO', 'MO', 'RE', 'LE', 'VI', 'NA', 'RI', etc.) always return None.
+    """
     q = query.strip()
     if not q:
         return None
     upper = q.upper()
     if upper in PROVINCES:
         return PROVINCES[upper]
-    q_low = q.lower()
+
+    q_norm = fold_italian(q)
+    q_norm = _PROVINCE_PREFIX_RE.sub("", q_norm).strip()
+    if not q_norm:
+        return None
+
+    if q_norm.upper() in PROVINCES:
+        return PROVINCES[q_norm.upper()]
+
     for info in PROVINCES.values():
-        if info.name.lower() == q_low or info.istat_prov == q or str(info.subito_ci) == q:
+        if (
+            fold_italian(info.name) == q_norm
+            or info.istat_prov == q_norm
+            or str(info.subito_ci) == q_norm
+        ):
             return info
-    # Partial match fallback (e.g. "monza", "monza brianza")
-    if "monza" in q_low or "brianza" in q_low:
+
+    if q_norm in _MB_ALIASES:
         return PROVINCES["MB"]
-    for info in PROVINCES.values():
-        if q_low in info.name.lower():
-            return info
+
+    # Prefix match ONLY when query has at least 4 characters and matches unambiguously
+    if len(q_norm) >= 4:
+        matches = [
+            info
+            for info in PROVINCES.values()
+            if fold_italian(info.name).startswith(q_norm)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+
     return None
 
 

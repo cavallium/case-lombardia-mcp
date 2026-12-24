@@ -21,6 +21,7 @@ from case_lombardia_mcp.portals.base import (
     ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    first_present,
     has_explicit_civic,
     normalize_contract_type,
     normalize_energy_class,
@@ -31,6 +32,7 @@ from case_lombardia_mcp.portals.base import (
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_json_ld_listings,
     slugify_location,
 )
 
@@ -137,8 +139,8 @@ def _parse_real_estate_obj(
             seo_url = seo["url"]
         re_obj = re_obj["realEstate"]
 
-    raw_id = re_obj.get("id") or re_obj.get("uuid")
-    url = str(seo_url or re_obj.get("url") or default_url or "")
+    raw_id = first_present(re_obj.get("id"), re_obj.get("uuid"))
+    url = str(first_present(seo_url, re_obj.get("url"), default_url) or "")
     if raw_id is None and url:
         m = _IMMOBILIARE_ID_RE.search(url)
         if m:
@@ -156,24 +158,32 @@ def _parse_real_estate_obj(
     title = str(re_obj.get("title") or prop.get("caption") or "").strip()
     description = str(prop.get("description") or re_obj.get("description") or "").strip()
 
-    price_obj = re_obj.get("price") if isinstance(re_obj.get("price"), dict) else {}
-    price_eur = parse_italian_number(
-        price_obj.get("value") if price_obj else re_obj.get("price")
-    )
+    price_raw = re_obj.get("price")
+    if isinstance(price_raw, dict):
+        price_eur = parse_italian_number(
+            first_present(
+                price_raw.get("value"),
+                price_raw.get("formattedValue"),
+                price_raw.get("amount"),
+            )
+        )
+    else:
+        price_eur = parse_italian_number(price_raw)
 
     costs = prop.get("costs") if isinstance(prop.get("costs"), dict) else {}
     condo_fees = parse_italian_number(
-        costs.get("condominiumExpenses") or prop.get("condominiumExpenses")
+        first_present(costs.get("condominiumExpenses"), prop.get("condominiumExpenses"))
     )
 
-    sqm = parse_italian_number(prop.get("surfaceValue") or prop.get("surface"))
+    sqm = parse_italian_number(first_present(prop.get("surfaceValue"), prop.get("surface")))
     rooms = parse_italian_int(prop.get("rooms"))
     bathrooms = parse_italian_int(prop.get("bathrooms"))
 
     floor_obj = prop.get("floor")
     floor_raw: str | None = None
     if isinstance(floor_obj, dict):
-        floor_raw = str(floor_obj.get("value") or floor_obj.get("abbreviation") or "") or None
+        floor_val = first_present(floor_obj.get("value"), floor_obj.get("abbreviation"))
+        floor_raw = str(floor_val) if floor_val is not None else None
     elif floor_obj is not None:
         floor_raw = str(floor_obj)
     floor_num, is_top_floor = parse_floor_info(floor_raw)
@@ -183,9 +193,9 @@ def _parse_real_estate_obj(
     energy = prop.get("energy") if isinstance(prop.get("energy"), dict) else {}
     energy_cls = energy.get("class")
     if isinstance(energy_cls, dict):
-        energy_raw = energy_cls.get("name") or energy_cls.get("value")
+        energy_raw = first_present(energy_cls.get("name"), energy_cls.get("value"))
     else:
-        energy_raw = energy_cls or prop.get("energyClass")
+        energy_raw = first_present(energy_cls, prop.get("energyClass"))
     ape_class = normalize_energy_class(energy_raw)
 
     condition = str(prop.get("ga4Condition") or prop.get("condition") or "").strip() or None
@@ -195,9 +205,11 @@ def _parse_real_estate_obj(
     has_balcony = parse_bool_flag(prop.get("balcony"))
     has_terrace = parse_bool_flag(prop.get("terrace"))
     has_garden = parse_bool_flag(prop.get("garden"))
-    has_parking = parse_bool_flag(prop.get("ga4Garage") or prop.get("garage") or prop.get("parking"))
+    has_parking = parse_bool_flag(
+        first_present(prop.get("ga4Garage"), prop.get("garage"), prop.get("parking"))
+    )
     has_ac = parse_bool_flag(prop.get("airConditioning"))
-    is_furnished = parse_bool_flag(prop.get("furniture") or prop.get("furnished"))
+    is_furnished = parse_bool_flag(first_present(prop.get("furniture"), prop.get("furnished")))
 
     feature_list = prop.get("featureList")
     if isinstance(feature_list, list):
@@ -225,7 +237,11 @@ def _parse_real_estate_obj(
     address_raw = str(loc.get("address") or "").strip() or None
     comune = str(loc.get("city") or "").strip() or None
     quartiere = str(loc.get("macrozone") or loc.get("microzone") or "").strip() or None
-    provincia = normalize_provincia(loc.get("province") or loc.get("region"))
+    provincia = (
+        normalize_provincia(loc.get("province"))
+        or normalize_provincia(loc.get("region"))
+        or normalize_provincia(comune)
+    )
 
     coord_precision: CoordPrecision = "none"
     if lat is not None and lon is not None:
@@ -238,14 +254,16 @@ def _parse_real_estate_obj(
 
     photos: list[str] = []
     multimedia = prop.get("multimedia") if isinstance(prop.get("multimedia"), dict) else {}
-    for p in multimedia.get("photos") or []:
-        if isinstance(p, dict):
-            urls = p.get("urls") if isinstance(p.get("urls"), dict) else {}
-            u = urls.get("large") or urls.get("medium") or urls.get("small") or p.get("url")
-            if isinstance(u, str) and u.startswith("http"):
-                photos.append(u)
-        elif isinstance(p, str) and p.startswith("http"):
-            photos.append(p)
+    raw_photos = multimedia.get("photos")
+    if isinstance(raw_photos, list):
+        for p in raw_photos:
+            if isinstance(p, dict):
+                urls = p.get("urls") if isinstance(p.get("urls"), dict) else {}
+                u = urls.get("large") or urls.get("medium") or urls.get("small") or p.get("url")
+                if isinstance(u, str) and u.startswith("http"):
+                    photos.append(u)
+            elif isinstance(p, str) and p.startswith("http"):
+                photos.append(p)
 
     typology = re_obj.get("typology")
     typ_name = typology.get("name") if isinstance(typology, dict) else typology
@@ -295,7 +313,10 @@ def _parse_real_estate_obj(
 
 
 def _extract_next_data_results(next_data: dict[str, Any]) -> list[dict[str, Any]]:
-    page_props = next_data.get("props", {}).get("pageProps", {})
+    props = next_data.get("props")
+    if not isinstance(props, dict):
+        return []
+    page_props = props.get("pageProps")
     if not isinstance(page_props, dict):
         return []
     found: list[dict[str, Any]] = []
@@ -318,7 +339,8 @@ def _extract_next_data_results(next_data: dict[str, Any]) -> list[dict[str, Any]
         for q in dehydrated["queries"]:
             if not isinstance(q, dict):
                 continue
-            state_data = q.get("state", {}).get("data")
+            state = q.get("state")
+            state_data = state.get("data") if isinstance(state, dict) else None
             if isinstance(state_data, dict):
                 if isinstance(state_data.get("results"), list):
                     found.extend(v for v in state_data["results"] if isinstance(v, dict))
@@ -367,61 +389,6 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
     return listings
 
 
-def _parse_json_ld_block(
-    soup: BeautifulSoup,
-    *,
-    portal: str,
-    default_url: str | None = None,
-) -> list[Listing]:
-    listings: list[Listing] = []
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw_text = script.string or script.get_text()
-        if not raw_text or not raw_text.strip():
-            continue
-        try:
-            data = json.loads(raw_text)
-        except ValueError:
-            continue
-        items = data if isinstance(data, list) else [data]
-        for obj in items:
-            if not isinstance(obj, dict):
-                continue
-            graph = obj.get("@graph")
-            candidates = graph if isinstance(graph, list) else [obj]
-            for node in candidates:
-                if not isinstance(node, dict):
-                    continue
-                node_type = str(node.get("@type") or "").lower()
-                if not any(
-                    t in node_type
-                    for t in ("apartment", "residence", "house", "realestatelisting", "product", "offer")
-                ):
-                    continue
-                offers = node.get("offers") if isinstance(node.get("offers"), dict) else {}
-                addr = node.get("address") if isinstance(node.get("address"), dict) else {}
-                geo = node.get("geo") if isinstance(node.get("geo"), dict) else {}
-                floor_size = node.get("floorSize") if isinstance(node.get("floorSize"), dict) else {}
-                item_dict: dict[str, Any] = {
-                    "url": node.get("url") or offers.get("url") or default_url or "",
-                    "title": node.get("name") or "",
-                    "description": node.get("description") or "",
-                    "price": offers.get("price") or node.get("price"),
-                    "sqm": floor_size.get("value") if floor_size else node.get("floorSize"),
-                    "rooms": node.get("numberOfRooms"),
-                    "bathrooms": node.get("numberOfBathroomsTotal") or node.get("numberOfFullBathrooms"),
-                    "address": addr.get("streetAddress"),
-                    "comune": addr.get("addressLocality"),
-                    "provincia": addr.get("addressRegion"),
-                    "lat": geo.get("latitude"),
-                    "lon": geo.get("longitude"),
-                    "photos": node.get("image") if isinstance(node.get("image"), list) else ([node["image"]] if isinstance(node.get("image"), str) else []),
-                }
-                parsed = ApifyActorClient.normalize_item(item_dict, portal)  # type: ignore[arg-type]
-                if parsed is not None:
-                    listings.append(parsed)
-    return listings
-
-
 def parse_immobiliare_html(html: str, *, default_url: str | None = None) -> list[Listing]:
     """Parse saved Immobiliare.it HTML (`__NEXT_DATA__` primary, JSON-LD fallback) into Listings."""
     soup = BeautifulSoup(html, "html.parser")
@@ -436,7 +403,9 @@ def parse_immobiliare_html(html: str, *, default_url: str | None = None) -> list
                     return parsed
             except ValueError:
                 pass
-    return _parse_json_ld_block(soup, portal="immobiliare", default_url=default_url)
+    return parse_json_ld_listings(
+        soup, portal="immobiliare", default_url=default_url, id_regex=_IMMOBILIARE_ID_RE
+    )
 
 
 class ImmobiliareAdapter:
@@ -491,9 +460,9 @@ class ImmobiliareAdapter:
         for entry in raw:
             if not isinstance(entry, dict):
                 continue
-            fk_reg = str(entry.get("fkRegione") or "").lower()
-            id_prov = str(entry.get("idProvincia") or "").upper()
-            if fk_reg and fk_reg != "lom" and id_prov not in LOMBARDIA_PROVINCE_CODES:
+            fk_reg = str(entry.get("fkRegione") or "").strip().lower()
+            id_prov = str(entry.get("idProvincia") or "").strip().upper()
+            if (fk_reg and fk_reg != "lom") or (id_prov and id_prov not in LOMBARDIA_PROVINCE_CODES):
                 continue
             center = entry.get("center") if isinstance(entry.get("center"), dict) else {}
             lombardia_matches.append(
@@ -501,7 +470,7 @@ class ImmobiliareAdapter:
                     "id": str(entry.get("id") or ""),
                     "label": str(entry.get("label") or ""),
                     "type": entry.get("type"),
-                    "fkRegione": fk_reg or "lom",
+                    "fkRegione": fk_reg or ("lom" if id_prov in LOMBARDIA_PROVINCE_CODES else None),
                     "idProvincia": id_prov or None,
                     "idComune": str(entry.get("idComune") or "") or None,
                     "keyurl": entry.get("keyurl"),
@@ -578,7 +547,7 @@ class ImmobiliareAdapter:
             )
             is not None
         ]
-        matched = apply_post_filters(parsed, query)
+        matched = apply_post_filters(parsed, query, include_core_filters=True)
         returned = matched[: query.limit]
         return PortalSearchOutput(
             portal=self.portal_name,

@@ -8,8 +8,8 @@ import gzip
 import importlib.resources
 import io
 import logging
+import math
 import re
-import unicodedata
 from functools import lru_cache
 from typing import Any
 
@@ -18,6 +18,7 @@ from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
 from case_lombardia_mcp.lombardia import ATTRIBUTIONS, LOMBARDIA_PROVINCE_CODES
 from case_lombardia_mcp.models import SeismicHazard
+from case_lombardia_mcp.shared_utils import normalize_istat_code, strip_accents
 
 logger = logging.getLogger(__name__)
 
@@ -50,12 +51,31 @@ SEISMIC_ZONA_DESCRIPTIONS: dict[str, str] = {
 }
 
 _DPC_CSV_PATH_RE = re.compile(r"/static/[a-f0-9]+/classificazione-sismica[^\"'\s]+\.csv", re.I)
+_SEISMIC_ZONE_RE = re.compile(r"^(?:zona\s*)?([1-4])(?:\.0+)?$", re.IGNORECASE)
+
+
+def _valid_arcgis_json(payload: Any) -> bool:
+    """Reject HTTP 200 ArcGIS JSON error envelopes from api_cache."""
+    return isinstance(payload, dict) and not payload.get("error")
+
+
+def _normalize_seismic_zone(raw: Any) -> str | None:
+    """Normalize RL/DPC seismic zone labels (e.g., 'Zona 3', 3.0, '3') to canonical '1'..'4'."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        s = str(int(raw))
+    else:
+        s = str(raw).strip()
+    m = _SEISMIC_ZONE_RE.match(s)
+    return m.group(1) if m else None
 
 
 def normalize_comune_name(name: str) -> str:
     """Normalize an Italian municipality name (strip accents, apostrophes, punctuation)."""
-    nfkd = unicodedata.normalize("NFKD", name.strip().lower())
-    no_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    no_accents = strip_accents(name.strip().lower())
     cleaned = re.sub(r"[^a-z0-9]+", " ", no_accents)
     return " ".join(cleaned.split())
 
@@ -72,15 +92,16 @@ def zona_from_ag(ag: float) -> str:
 
 
 def _parse_float(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     s = str(raw).strip().replace(",", ".")
     if not s or s.lower() in ("nodata", "null", "none", "nan"):
         return None
     try:
-        return float(s)
+        val = float(s)
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 @lru_cache(maxsize=1)
@@ -94,10 +115,10 @@ def load_bundled_dpc_rows() -> tuple[dict[str, Any], ...]:
     reader = csv.DictReader(io.StringIO(csv_text))
     rows: list[dict[str, Any]] = []
     for row in reader:
-        cod_istat = str(row.get("cod_istat") or "").strip().zfill(6)
+        cod_istat = normalize_istat_code(row.get("cod_istat"))
         comune = str(row.get("comune") or "").strip()
         provincia = str(row.get("provincia") or "").strip().upper()
-        zona = str(row.get("zona_sismica") or "").strip()
+        zona = _normalize_seismic_zone(row.get("zona_sismica"))
         if not (cod_istat and comune and provincia and zona):
             continue
         rows.append(
@@ -129,20 +150,20 @@ def _match_bundled_comune(comune: str, provincia: str | None = None) -> dict[str
         if _matches_prov(r) and normalize_comune_name(r["comune"]) == target:
             return r
 
-    # Pass 2: pre-merger token containment (e.g., "Vermezzo" -> "Vermezzo con Zelo")
+    # Pass 2: pre-merger whole-token containment (e.g., "Vermezzo" -> "Vermezzo con Zelo");
+    # ambiguous names (len(candidates) > 1) return None rather than guessing the shortest string.
     target_tokens = set(target.split())
     candidates: list[dict[str, Any]] = []
     for r in rows:
         if not _matches_prov(r):
             continue
         norm_r = normalize_comune_name(r["comune"])
-        if target in norm_r or (target_tokens and target_tokens.issubset(set(norm_r.split()))):
+        if target_tokens and target_tokens.issubset(set(norm_r.split())):
             candidates.append(r)
     if len(candidates) == 1:
         return candidates[0]
-    if candidates:
-        candidates.sort(key=lambda r: len(r["comune"]))
-        return candidates[0]
+    if len(candidates) > 1:
+        return None
 
     # Pass 3: relax province filter for exact normalized match (handles MB/MI legacy mismatches)
     if prov_up:
@@ -201,11 +222,9 @@ class SeismicService:
                     for sr in socrata_rows:
                         if not isinstance(sr, dict):
                             continue
-                        raw_istat = str(sr.get("istat") or "").strip()
-                        # RL Socrata uses 8-digit '03' + 6-digit ISTAT
-                        istat6 = raw_istat[-6:].zfill(6) if len(raw_istat) >= 6 else raw_istat.zfill(6)
+                        istat6 = normalize_istat_code(sr.get("istat"))
                         ag_val = _parse_float(sr.get("agmax"))
-                        if istat6 and ag_val is not None:
+                        if istat6 and ag_val is not None and 0.0 <= ag_val <= 2.0:
                             rl_ag_map[istat6] = ag_val
             except RedactedHttpError as exc:
                 logger.warning("RL Socrata c4xr-erjg fetch failed (continuing with DPC only): %s", exc)
@@ -223,16 +242,13 @@ class SeismicService:
             parsed: list[dict[str, Any]] = []
             for row in reader:
                 prov = (row.get("SIGLA_PROV") or row.get("provincia") or "").strip().upper()
-                reg = (row.get("REGIONE") or "").strip().upper()
-                if prov not in LOMBARDIA_PROVINCE_CODES and reg != "LOMBARDIA":
-                    continue
                 if prov not in LOMBARDIA_PROVINCE_CODES:
                     continue
-                cod_istat = str(
-                    row.get("COD_ISTAT_COMUNE") or row.get("cod_istat") or ""
-                ).strip().zfill(6)
+                cod_istat = normalize_istat_code(
+                    row.get("COD_ISTAT_COMUNE") or row.get("cod_istat")
+                )
                 comune = str(row.get("COMUNE") or row.get("comune") or "").strip()
-                zona = str(row.get("ZONA_SISMICA") or row.get("zona_sismica") or "").strip()
+                zona = _normalize_seismic_zone(row.get("ZONA_SISMICA") or row.get("zona_sismica"))
                 if not (cod_istat and comune and zona):
                     continue
                 parsed.append(
@@ -294,14 +310,19 @@ class SeismicService:
                 RL_PERIC_SISMICA_IDENTIFY_URL,
                 params=pga_params,
                 allow_text_plain_json=True,
+                cache_validator=_valid_arcgis_json,
             ),
             self.http.get_json(
                 RL_ATTESTATO_IDENTIFY_URL,
                 params=att_params,
                 allow_text_plain_json=True,
+                cache_validator=_valid_arcgis_json,
             ),
             return_exceptions=True,
         )
+        for res in (pga_res, att_res):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
 
         out: dict[str, Any] = {
             "ag_point": None,
@@ -323,7 +344,7 @@ class SeismicService:
                     "AG",
                 ):
                     val = _parse_float(attrs.get(key))
-                    if val is not None:
+                    if val is not None and math.isfinite(val) and 0.0 <= val <= 2.0:
                         out["ag_point"] = round(val, 6)
                         break
                 if out["ag_point"] is not None:
@@ -338,15 +359,16 @@ class SeismicService:
                 attrs = item.get("attributes") or {}
                 if layer_id == 64:
                     z = attrs.get("zona_sism") or attrs.get("ZONA_SISM") or attrs.get("ZONA")
-                    if z not in (None, ""):
-                        out["zona_sism"] = str(z).strip()
+                    norm_z = _normalize_seismic_zone(z)
+                    if norm_z:
+                        out["zona_sism"] = norm_z
                     c = attrs.get("COMUNE") or attrs.get("NOME_COM") or attrs.get("DEN_COM")
                     if c:
                         out["comune"] = str(c).strip()
                     ist = attrs.get("COD_ISTAT") or attrs.get("PRO_COM") or attrs.get("ISTAT")
-                    if ist not in (None, ""):
-                        s_ist = str(ist).strip()
-                        out["cod_istat"] = s_ist[-6:].zfill(6) if len(s_ist) >= 6 else s_ist.zfill(6)
+                    norm_ist = normalize_istat_code(ist)
+                    if norm_ist:
+                        out["cod_istat"] = norm_ist
                 elif layer_id == 65:
                     eff = (
                         attrs.get("EFFETTI_SCENARIO")
@@ -382,20 +404,21 @@ class SeismicService:
 
         Returns (row, used_legacy_fallback).
         """
-        if cod_istat:
-            row = await self.db.get_seismic_by_istat(cod_istat)
+        norm_istat = normalize_istat_code(cod_istat)
+        if norm_istat:
+            row = await self.db.get_seismic_by_istat(norm_istat)
             if row is not None:
                 return row, False
 
-        if comune:
+        if comune and comune.strip():
             row = await self.db.find_seismic_by_comune(comune, provincia=provincia)
             if row is not None:
-                return row, bool(cod_istat)
+                return row, bool(norm_istat)
 
             matched = _match_bundled_comune(comune, provincia=provincia)
             if matched is not None:
                 db_row = await self.db.get_seismic_by_istat(matched["cod_istat"])
-                return (db_row or matched), bool(cod_istat)
+                return (db_row or matched), bool(norm_istat)
 
         return None, False
 
@@ -412,7 +435,9 @@ class SeismicService:
         """Assess seismic zone, MPS04 PGA ag (comune & point), and local amplification."""
         if (lat is None) != (lon is None):
             raise ValueError("Provide both lat and lon together, or neither.")
-        if lat is None and not cod_istat and not comune:
+        norm_input_istat = normalize_istat_code(cod_istat)
+        clean_comune = comune.strip() if comune and comune.strip() else None
+        if lat is None and not norm_input_istat and not clean_comune:
             raise ValueError("Provide (lat, lon), cod_istat, or comune for seismic assessment.")
 
         await self.ensure_seeded()
@@ -425,8 +450,8 @@ class SeismicService:
         ]
 
         row, used_legacy = await self._lookup_comune_row(
-            cod_istat=cod_istat,
-            comune=comune,
+            cod_istat=norm_input_istat,
+            comune=clean_comune,
             provincia=provincia,
         )
         if used_legacy:
@@ -444,7 +469,7 @@ class SeismicService:
             pt = await self._fetch_point_seismic(lat, lon)
             ag_point = pt.get("ag_point")
             local_amplification = list(pt.get("local_amplification") or [])
-            rl_zona = pt.get("zona_sism")
+            rl_zona = _normalize_seismic_zone(pt.get("zona_sism"))
             degraded.extend(pt.get("degraded") or [])
 
             # If DPC lookup hadn't matched yet (e.g. coords-only or unmapped legacy ISTAT),
@@ -456,13 +481,15 @@ class SeismicService:
                     provincia=provincia,
                 )
 
-        resolved_cod_istat = row["cod_istat"] if row else (cod_istat.strip().zfill(6) if cod_istat else None)
-        resolved_comune = row["comune"] if row else comune
-        resolved_provincia = row["provincia"] if row else (provincia.strip().upper() if provincia else None)
+        resolved_cod_istat = row["cod_istat"] if row else norm_input_istat
+        resolved_comune = row["comune"] if row else clean_comune
+        resolved_provincia = (
+            row["provincia"] if row else (provincia.strip().upper() if provincia and provincia.strip() else None)
+        )
         resolved_ag_max = row["ag_max"] if row else None
         source_version = row["source_version"] if row else BUNDLED_SOURCE_VERSION
 
-        resolved_zona = (row["zona_sismica"] if row else None) or rl_zona
+        resolved_zona = _normalize_seismic_zone(row["zona_sismica"] if row else None) or rl_zona
         if not resolved_zona and ag_point is not None:
             resolved_zona = zona_from_ag(ag_point)
             degraded.append("zona_derived_from_point_ag")

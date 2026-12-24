@@ -287,7 +287,8 @@ async def test_catasto_lookup_primary_and_rl_enrichment_with_cache(
         assert info.geometry_stale_or_split is False
         assert info.geometry_updated_at == RL_GEOMETRY_UPDATED_AT
         assert info.rl_layer_used == 16
-        assert info.getmap_url is not None and "CP.CadastralParcel" in info.getmap_url
+        assert info.getmap_url is not None
+        assert "CP.CadastralParcel" in info.getmap_url
         assert any("CC-BY 4.0" in a for a in info.attributions)
 
         # Verify request parameters: EPSG:6706, VERSION=1.3.0, STYLES=,, inSR=32632, outSR=4326
@@ -430,7 +431,8 @@ async def test_catasto_pv_so_layer17_routing_and_parcel_mismatch_flag(
         assert info_split.geometry_stale_or_split is True
         assert info_split.parcel_geometry_geojson is None
         assert info_split.parcel_area_sqm is None
-        assert info_split.geometry_updated_at == RL_GEOMETRY_UPDATED_AT
+        assert info_split.geometry_updated_at is None
+        assert not any("CatastoRL" in a for a in info_split.attributions)
         assert "rl_parcel_geometry_mismatch" in info_split.degraded_features
 
 
@@ -683,9 +685,6 @@ async def test_hydro_idrogeo_clamping_and_rl_attestato_single_call(
         mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(
             return_value=httpx.Response(200, json={"comune": "Milano", "ar_kmq": 181.7})
         )
-        mock.get(f"{IDROGEO_BASE_URL}/iffi/comuni/015146").mock(
-            return_value=httpx.Response(200, json={"frane_totali": 0})
-        )
         rl_route = mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(
             return_value=httpx.Response(
                 200,
@@ -735,7 +734,6 @@ async def test_hydro_idrogeo_clamping_and_rl_attestato_single_call(
             )
         )
         respx.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(return_value=httpx.Response(200, json={}))
-        respx.get(f"{IDROGEO_BASE_URL}/iffi/comuni/015146").mock(return_value=httpx.Response(200, json={}))
         respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(200, json={"results": []}))
         res_hi = await svc.assess_hydro(45.4641, 9.1919, radius_meter=9999)
         assert res_hi.radius_meter == 500
@@ -1044,7 +1042,6 @@ async def test_territorial_facade_assess_hazards_scopes(
             )
         )
         respx.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(return_value=httpx.Response(200, json={}))
-        respx.get(f"{IDROGEO_BASE_URL}/iffi/comuni/015146").mock(return_value=httpx.Response(200, json={}))
         respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
             return_value=httpx.Response(
                 200, json={"results": [{"layerId": 0, "attributes": {"Classify.Pixel Value": "0.049630"}}]}
@@ -1259,10 +1256,958 @@ async def test_hydro_wms_null_scenariop3_and_no_cache_on_unavailable(
             )
         )
         mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(return_value=httpx.Response(200, json={}))
-        mock.get(f"{IDROGEO_BASE_URL}/iffi/comuni/015146").mock(return_value=httpx.Response(200, json={}))
         mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(200, json={"results": []}))
 
         res2 = await svc.assess_hydro(45.5200, 9.2100)
         assert pt_route.call_count == 1
         assert res2.max_flood_level == "P1"
+
+
+# ---------------------------------------------------------------------------
+# Wave 2 audit regression tests (TM-2..TM-21, DRIFT-3, DRIFT-12, DRIFT-14)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hydro_point_sources_failed_with_pir_comuni_returns_unknown_and_no_iffi_call(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-3 & DRIFT-3: All point sources failing + pir/comuni succeeding must stay risk_tier='unknown' and never call iffi/comuni."""
+    svc = HydroService(http_client, db)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(503))
+        mock.get(IDROGEO_WMS_URL).mock(return_value=httpx.Response(503))
+        mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(
+            return_value=httpx.Response(200, json={"comune": "Milano", "ar_kmq": 181.7})
+        )
+
+        # Pass 8-digit RL-prefixed ISTAT '03015146' -> normalized to '015146' (TM-13)
+        res = await svc.assess_hydro(45.4641, 9.1919, cod_com="03015146")
+        assert res.cod_istat == "015146"
+        assert res.comune == "Milano"
+        assert res.municipality_stats == {"comune": "Milano", "ar_kmq": 181.7}
+        assert "ispra_idrogeo_comune" in res.sources_used
+        assert res.risk_tier == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_hydro_timeout_message_detection_and_settings_timeout(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-21 & DRIFT-14: Detect 'timeout' (not just 'timed out') and read settings.idrogeo_inner_timeout_s directly."""
+    http_client.settings.idrogeo_inner_timeout_s = 7.5
+    svc = HydroService(http_client, db)
+    assert svc._effective_idrogeo_timeout() == pytest.approx(7.5)
+
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            side_effect=httpx.ReadTimeout("Read timeout exceeded")
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        res = await svc.assess_hydro(45.4700, 9.1800, cod_com="   ")
+        assert "idrogeo_point_timeout" in res.degraded_features
+        assert res.cod_istat is None
+
+
+@pytest.mark.asyncio
+async def test_hydro_feasibility_roman_subclasses_max_retention_and_avalanche_risk_tier(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-12: Parse Arabic/Roman/subclass feasibility classes, retain max, elevate avalanche to >=high, strict WMS landslide regex."""
+    svc = HydroService(http_client, db)
+
+    # 1) Layer 10 returns 'classe 4a' followed by 'classe 2' -> must retain max ('classe 4a', very_high)
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 10,
+                            "layerName": "Fattibilita",
+                            "attributes": {
+                                "CLASSE_FATTIBILITA": "4a",
+                                "INFO_CLASSE_FATTIB": "gravi limitazioni",
+                            },
+                        },
+                        {
+                            "layerId": 10,
+                            "layerName": "Fattibilita",
+                            "attributes": {
+                                "CLASSE_FATTIBILITA": "classe 2",
+                                "INFO_CLASSE_FATTIB": "modeste limitazioni",
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        res = await svc.assess_hydro(45.8000, 9.4000)
+        assert res.classe_fattibilita_geologica == "4a"
+        assert res.classe_fattibilita_info == "gravi limitazioni"
+        assert res.risk_tier == "very_high"
+
+    # 2) Roman numeral Classe IV & Classe III & avalanche layer 37 -> risk_tier >= high
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 10,
+                            "layerName": "Fattibilita",
+                            "attributes": {"CLASSE_FATTIBILITA": "Classe I"},
+                        },
+                        {
+                            "layerId": 37,
+                            "layerName": "Valanghe",
+                            "attributes": {"TIPO": "SI"},
+                        },
+                    ]
+                },
+            )
+        )
+        res_av = await svc.assess_hydro(46.2000, 9.9000)
+        assert "Pericolo valanghe" in res_av.vincoli
+        assert res_av.risk_tier == "high"
+
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 10,
+                            "layerName": "Fattibilita",
+                            "attributes": {"CLASSE_FATTIBILITA": "Classe IV"},
+                        }
+                    ]
+                },
+            )
+        )
+        res_iv = await svc.assess_hydro(46.2100, 9.9100)
+        assert res_iv.risk_tier == "very_high"
+
+    # 3) ISPRA WMS fallback: ignore unanchored 'aa' in non-hazard properties, match \b(P[1-4]|AA)\b on hazard keys, elevate valanghe
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(503))
+        respx.get(IDROGEO_WMS_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "id": "pericolosita_frane.1",
+                            "properties": {
+                                "comune": "Baaard",
+                                "codice_id": "AA1234",
+                                "nome_bacino": "Saan",
+                                "classe_pericolosita": "Nessuna (saal)",
+                            },
+                        }
+                    ],
+                },
+            )
+        )
+        res_wms = await svc.assess_hydro(46.2200, 9.9200)
+        assert res_wms.landslide_hazard_levels == []
+        assert res_wms.risk_tier == "low"
+
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(503))
+        respx.get(IDROGEO_WMS_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "id": "idrogeo_valanghe_pericolosita.1",
+                            "properties": {"pericolosita": "Elevata"},
+                        }
+                    ],
+                },
+            )
+        )
+        res_wms_av = await svc.assess_hydro(46.2300, 9.9300)
+        assert "Pericolo valanghe" in res_wms_av.vincoli
+        assert res_wms_av.risk_tier == "high"
+
+
+def test_catasto_11char_and_12char_sezione_refs_and_first_feature_wins() -> None:
+    """TM-4 & TM-17: Support official 11-char sezioni (Bergamo/Brescia) + 12-char refs, keep FIRST feature on FEATURE_COUNT=5."""
+    bg_html = """<html><body><table>
+        <tr><th>NationalCadastralReference</th><td>A794A001200.45</td></tr>
+        <tr><th>InspireId localId</th><td>IT.AGE.PLA.A794A001200.45</td></tr>
+    </table></body></html>"""
+    parsed_bg = parse_ade_getfeatureinfo_html(bg_html)
+    assert parsed_bg["has_parcel"] is True
+    assert parsed_bg["codice_belfiore"] == "A794"
+    assert parsed_bg["sezione"] == "A"
+    assert parsed_bg["foglio"] == 12
+    assert parsed_bg["particella"] == "45"
+
+    bs_html = """<html><body>
+        <p>IT.AGE.PLA.B157B004200.12 and IT.AGE.MAP.B157B004200</p>
+    </body></html>"""
+    parsed_bs = parse_ade_getfeatureinfo_html(bs_html)
+    assert parsed_bs["has_parcel"] is True
+    assert parsed_bs["has_zoning"] is True
+    assert parsed_bs["codice_belfiore"] == "B157"
+    assert parsed_bs["sezione"] == "B"
+    assert parsed_bs["foglio"] == 42
+    assert parsed_bs["particella"] == "12"
+
+    # Multi-feature HTML (FEATURE_COUNT=5): FIRST feature must win, NOT be overwritten by second!
+    multi_html = """<html><body>
+    <table>
+        <tr><th>InspireId localId</th><td>IT.AGE.PLA.F205_038900.97</td></tr>
+        <tr><th>NationalCadastralReference</th><td>F205_038900.97</td></tr>
+    </table>
+    <table>
+        <tr><th>InspireId localId</th><td>IT.AGE.PLA.F205_038900.98</td></tr>
+        <tr><th>NationalCadastralReference</th><td>F205_038900.98</td></tr>
+    </table>
+    </body></html>"""
+    parsed_multi = parse_ade_getfeatureinfo_html(multi_html)
+    assert parsed_multi["particella"] == "97"
+    assert parsed_multi["national_cadastral_ref"] == "F205_038900.97"
+    assert parsed_multi["inspire_local_id"] == "IT.AGE.PLA.F205_038900.97"
+
+
+@pytest.mark.asyncio
+async def test_catasto_road_offset_outage_marks_unavailable_and_skips_cache(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-17: Road-offset HTTP/WMS outage must mark ade_wms_unavailable and skip 30-day caching instead of caching zoning_only=True."""
+    svc = CatastoService(http_client, db)
+    calls = {"n": 0}
+
+    def _center_then_503(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, text=ADE_ZONING_ONLY_HTML, headers={"content-type": "text/html"})
+        return httpx.Response(503, text="AdE WMS down")
+
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(side_effect=_center_then_503)
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(return_value=httpx.Response(200, json={"features": []}))
+        respx.get(f"{RL_CATASTO_BASE_URL}/17/query").mock(return_value=httpx.Response(200, json={"features": []}))
+
+        info = await svc.lookup_parcel(45.46900, 9.19100)
+        assert info.zoning_only is False
+        assert "ade_wms_unavailable" in info.degraded_features
+
+    # Next call must NOT hit cache -> invokes AdE WMS again!
+    with respx.mock:
+        retry_route = respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_SCALA_HTML, headers={"content-type": "text/html"})
+        )
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(return_value=httpx.Response(200, json={"features": []}))
+        respx.get(f"{RL_CATASTO_BASE_URL}/17/query").mock(return_value=httpx.Response(200, json={"features": []}))
+
+        info2 = await svc.lookup_parcel(45.46900, 9.19100)
+        assert retry_route.called
+        assert info2.particella == "97"
+
+
+@pytest.mark.asyncio
+async def test_catasto_arcgis_multipolygon_and_rl_attribution_only_when_matched(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-17: Clockwise ArcGIS exterior rings build MultiPolygon; geometry_updated_at & rl_catasto attribution only set on RL match."""
+    from case_lombardia_mcp.lombardia import ATTRIBUTIONS
+    from case_lombardia_mcp.territorial.catasto import _arcgis_rings_to_geojson
+
+    # Two clockwise exterior rings + one CCW hole inside exterior 1
+    ext1_cw = [[9.0, 45.0], [9.0, 45.1], [9.1, 45.1], [9.1, 45.0], [9.0, 45.0]]
+    hole1_ccw = [[9.02, 45.02], [9.08, 45.02], [9.08, 45.08], [9.02, 45.08], [9.02, 45.02]]
+    ext2_cw = [[9.2, 45.0], [9.2, 45.1], [9.3, 45.1], [9.3, 45.0], [9.2, 45.0]]
+
+    multi = _arcgis_rings_to_geojson({"rings": [ext1_cw, hole1_ccw, ext2_cw]})
+    assert multi is not None
+    assert multi["type"] == "MultiPolygon"
+    assert len(multi["coordinates"]) == 2
+    assert multi["coordinates"][0] == [ext1_cw, hole1_ccw]
+    assert multi["coordinates"][1] == [ext2_cw]
+
+    poly_with_hole = _arcgis_rings_to_geojson({"rings": [ext1_cw, hole1_ccw]})
+    assert poly_with_hole is not None
+    assert poly_with_hole["type"] == "Polygon"
+    assert poly_with_hole["coordinates"] == [ext1_cw, hole1_ccw]
+
+    # When zoning_only=True, RL was never used -> geometry_updated_at is None and rl_catasto not in attributions
+    svc = CatastoService(http_client, db)
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_ZONING_ONLY_HTML, headers={"content-type": "text/html"})
+        )
+        info_z = await svc.lookup_parcel(45.47100, 9.19200)
+        assert info_z.zoning_only is True
+        assert info_z.geometry_updated_at is None
+        assert ATTRIBUTIONS["rl_catasto"] not in info_z.attributions
+
+
+@pytest.mark.asyncio
+async def test_omi_local_db_before_geopoi_and_never_stores_belfiore_as_comune(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-5 & DRIFT-12: Check local DB quotations for cod_cat before live geopoi_omi; never store Belfiore code as comune."""
+    catasto = CatastoService(http_client, db)
+    svc = OmiService(http_client, db, catasto=catasto)
+
+    # Pre-load quotations into local DB
+    await db.replace_omi_quotations(
+        "20261",
+        [
+            {
+                "semestre": "20261",
+                "codice_catastale": "F704",
+                "codice_istat": "108033",
+                "comune": "MONZA",
+                "provincia": "MB",
+                "zona": "B1",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+                "stato_prevalente": True,
+                "compr_min": 3600.0,
+                "compr_max": 4800.0,
+                "loc_min": 12.5,
+                "loc_max": 16.5,
+            }
+        ],
+    )
+
+    with respx.mock:
+        for prov in ("MI", "BG", "LC", "CO", "LO", "PV", "VA"):
+            respx.get(f"{OMI_PORTALE_BASE}/perimetri/{prov}.geojson.gz").mock(
+                return_value=httpx.Response(503)
+            )
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_MONZA_ZONING_HTML, headers={"content-type": "text/html"})
+        )
+        geopoi_route = respx.get(f"{ADE_GEOPOI_BASE}/zoneomi.php").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+
+        val = await svc.get_valuation(lat=45.5840, lon=9.2730, asking_price_eur=420_000, sqm=100)
+        assert not geopoi_route.called
+        assert val.codice_catastale == "F704"
+        assert val.comune == "MONZA"
+        assert val.omi_mid_eur_sqm == pytest.approx(4200.0)
+
+    # Live geopoi_omi upsert must NEVER store Belfiore code 'E507' in comune column
+    with respx.mock:
+        respx.get(f"{ADE_GEOPOI_BASE}/zoneomi.php").mock(
+            side_effect=lambda req: (
+                httpx.Response(200, json=[{"SEMESTRE": "20261"}])
+                if req.url.params.get("richiesta") == "5"
+                else httpx.Response(
+                    200,
+                    json=[{"LINK_ZONA": "LC00001001", "FASCIA": "B", "ZONA": "B1", "DIZIONE": "CENTRO"}],
+                )
+            )
+        )
+        respx.get(f"{ADE_GEOPOI_BASE}/stampaomi.php").mock(
+            return_value=httpx.Response(200, text=SAMPLE_STAMPAOMI_HTML, headers={"content-type": "text/html"})
+        )
+        await svc._fetch_ade_geopoi_omi("E507", zona="B1", semestre="20261")
+        rows = await db.query_omi_quotations(codice_catastale="E507")
+        assert len(rows) >= 1
+        assert all(r["comune"] != "E507" for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_omi_historical_semestre_does_not_pin_default_and_never_mixes_semesters(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-6: Requesting historical semestre='20251' must not pin omi_quotations meta; semestre=None never mixes semesters."""
+    svc = OmiService(http_client, db)
+    csv_20251 = SAMPLE_OMI_CSV.replace("20261", "20251").replace("8700,11400", "7000,9000")
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20251.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(csv_20251))
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(SAMPLE_OMI_CSV))
+        )
+
+        # Request historical 20251 first
+        val_old = await svc.get_valuation(
+            comune="Milano", zona="B12", semestre="20251", asking_price_eur=800_000, sqm=100
+        )
+        assert val_old.semestre == "20251"
+        assert val_old.omi_mid_eur_sqm == pytest.approx(8000.0)
+        assert await db.get_dataset_meta("omi_quotations") is None
+        assert await db.get_dataset_meta("omi_quotations:20251") is not None
+
+        # Default call (semestre=None) must still load latest 20261 (NOT pinned to 20251!)
+        val_new = await svc.get_valuation(
+            comune="Milano", zona="B12", asking_price_eur=1_005_000, sqm=100
+        )
+        assert val_new.semestre == "20261"
+        assert val_new.omi_mid_eur_sqm == pytest.approx(10050.0)
+        meta = await db.get_dataset_meta("omi_quotations")
+        assert meta is not None
+        assert meta["value"] == "20261"
+
+    # Now DB has BOTH 20251 and 20261 rows; simulate stale meta + mirror down so fallback queries semestre=None
+    await db._run_write(lambda conn: conn.execute("DELETE FROM dataset_meta WHERE key = 'omi_quotations'"))
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(return_value=httpx.Response(503))
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(return_value=httpx.Response(503))
+        val_fallback = await svc.get_valuation(
+            comune="Milano", zona="B12", asking_price_eur=1_005_000, sqm=100
+        )
+        assert val_fallback.semestre == "20261"
+        assert val_fallback.omi_mid_eur_sqm == pytest.approx(10050.0)
+        assert len(val_fallback.bands) == 2  # only 20261 rows, NOT 4 mixed rows!
+
+
+@pytest.mark.asyncio
+async def test_omi_milano_ckan_freshness_bbox_guard_and_mi_meta_isolation(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-7: CKAN F205 rows must not poison ensure_province_zones_loaded('MI'); second Milano call still flags CKAN; Monza skips CKAN."""
+    from case_lombardia_mcp.lombardia import ATTRIBUTIONS
+
+    svc = OmiService(http_client, db)
+    ckan_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"CODZONA": "B12", "FASCIA": "B", "DESCRIZIONE": "DUOMO"},
+                "geometry": _square_polygon(9.18, 45.46, 9.20, 45.47),
+            }
+        ],
+    }
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(SAMPLE_OMI_CSV))
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/MI.geojson.gz").mock(return_value=httpx.Response(503))
+        for other in ("BG", "LC", "CO", "LO", "PV", "VA"):
+            respx.get(f"{OMI_PORTALE_BASE}/perimetri/{other}.geojson.gz").mock(
+                return_value=httpx.Response(503)
+            )
+        ckan_route = respx.get(MILANO_CKAN_GEOJSON_URL).mock(
+            return_value=httpx.Response(200, json=ckan_geojson)
+        )
+
+        # Call 1: Milano Duomo loads CKAN once
+        val1 = await svc.get_valuation(lat=45.4641, lon=9.1919)
+        assert val1.match_method == "milano_ckan_polygon"
+        assert "omi_milano_ckan_fallback" in val1.degraded_features
+        assert ATTRIBUTIONS["milano_ckan"] in val1.attributions
+        assert ckan_route.call_count == 1
+
+        # ensure_province_zones_loaded("MI") must STILL return False while MI mirror is 503!
+        assert await svc.ensure_province_zones_loaded("MI", "20261") is False
+
+        # Call 2: Milano Duomo must STILL report CKAN fallback + attribution and NOT re-download CKAN!
+        val2 = await svc.get_valuation(lat=45.4641, lon=9.1919)
+        assert val2.match_method == "milano_ckan_polygon"
+        assert "omi_milano_ckan_fallback" in val2.degraded_features
+        assert ATTRIBUTIONS["milano_ckan"] in val2.attributions
+        assert ckan_route.call_count == 1
+
+    # Point outside Milano bbox (Monza 45.584, 9.273) must NEVER call CKAN
+    await db._run_write(lambda conn: conn.execute("DELETE FROM dataset_meta WHERE key = 'omi_zones:F205_ckan'"))
+    with respx.mock:
+        for prov in ("MI", "BG", "LC", "CO", "LO", "PV", "VA"):
+            respx.get(f"{OMI_PORTALE_BASE}/perimetri/{prov}.geojson.gz").mock(
+                return_value=httpx.Response(503)
+            )
+        ckan_monza = respx.get(MILANO_CKAN_GEOJSON_URL).mock(return_value=httpx.Response(200, json=ckan_geojson))
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_MONZA_ZONING_HTML, headers={"content-type": "text/html"})
+        )
+        await svc.get_valuation(lat=45.5840, lon=9.2730)
+        assert not ckan_monza.called
+
+
+def test_omi_parse_it_float_thousands_and_nested_stampaomi_tables() -> None:
+    """TM-8: '8.700' parses to 8700.0 (not 8.7); nested layout tables in stampaomi HTML never duplicate bands."""
+    from case_lombardia_mcp.territorial.omi import _parse_it_float, parse_stampaomi_html
+
+    assert _parse_it_float("8.700") == pytest.approx(8700.0)
+    assert _parse_it_float("1.250.000") == pytest.approx(1_250_000.0)
+    assert _parse_it_float("26.0") == pytest.approx(26.0)
+    assert _parse_it_float("12,5") == pytest.approx(12.5)
+    assert _parse_it_float("1.234,56") == pytest.approx(1234.56)
+
+    nested_html = """<html><body>
+    <table><tr><td>
+        <table>
+            <tr>
+                <td>Abitazioni civili</td><td>NORMALE</td>
+                <td>8.700</td><td>11.400</td><td>L</td>
+                <td>26,0</td><td>35,0</td><td>L</td>
+            </tr>
+        </table>
+    </td></tr></table>
+    </body></html>"""
+    bands = parse_stampaomi_html(nested_html)
+    assert len(bands) == 1
+    assert bands[0].compr_min == pytest.approx(8700.0)
+    assert bands[0].compr_max == pytest.approx(11400.0)
+    assert bands[0].loc_min == pytest.approx(26.0)
+    assert bands[0].loc_max == pytest.approx(35.0)
+
+
+@pytest.mark.asyncio
+async def test_omi_contract_type_rent_fairness_and_strict_destinazione_tipologia(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-9 & CORE-2: Rent fairness uses loc_min/loc_max; explicit missing destinazione/tipologia returns None instead of substituting."""
+    facade = TerritorialService(http_client, db)
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(SAMPLE_OMI_CSV))
+        )
+
+        # Rent valuation for Monza B1: loc_min=12.5, loc_max=16.5 -> mid=14.5 €/m²/month
+        rent_val = await facade.get_valuation(
+            comune="Monza",
+            zona="B1",
+            contract_type="rent",
+            asking_price_eur=1450.0,
+            sqm=100.0,
+        )
+        assert rent_val.contract_type == "rent"
+        assert rent_val.asking_price_per_sqm == pytest.approx(14.5)
+        assert rent_val.omi_mid_eur_sqm == pytest.approx(14.5)
+        assert rent_val.fair_price_ratio == pytest.approx(1.0)
+        assert rent_val.fairness_verdict == "fair"
+
+        # Explicit missing destinazione -> must NOT silently fall back to Residenziale!
+        miss_dest = await facade.get_valuation(
+            comune="Monza",
+            zona="B1",
+            destinazione="Commerciale",
+            asking_price_eur=420_000,
+            sqm=100,
+        )
+        assert miss_dest.asking_price_per_sqm == pytest.approx(4200.0)
+        assert miss_dest.omi_mid_eur_sqm is None
+        assert miss_dest.fair_price_ratio is None
+        assert miss_dest.fairness_verdict is None
+
+        # Explicit missing tipologia -> must NOT silently fall back to Abitazioni civili!
+        miss_tip = await facade.get_valuation(
+            comune="Monza",
+            zona="B1",
+            tipologia="Box",
+            asking_price_eur=420_000,
+            sqm=100,
+        )
+        assert miss_tip.asking_price_per_sqm == pytest.approx(4200.0)
+        assert miss_tip.omi_mid_eur_sqm is None
+        assert miss_tip.fair_price_ratio is None
+        assert miss_tip.fairness_verdict is None
+
+
+@pytest.mark.asyncio
+async def test_omi_candidate_province_loop_breaks_on_first_match(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-19: Stop loading candidate provinces immediately once _match_zone_in_db matches."""
+    svc = OmiService(http_client, db)
+    # Point (45.55, 9.52) falls in overlapping MI + BG bboxes; MI is checked first and matches -> BG must NOT be called!
+    mi_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"codice_catastale": "F704", "zona": "B1", "comune": "MONZA"},
+                "geometry": _square_polygon(9.50, 45.53, 9.55, 45.57),
+            }
+        ],
+    }
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(SAMPLE_OMI_CSV))
+        )
+        mi_route = respx.get(f"{OMI_PORTALE_BASE}/perimetri/MI.geojson.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(json.dumps(mi_geojson)))
+        )
+        bg_route = respx.get(f"{OMI_PORTALE_BASE}/perimetri/BG.geojson.gz").mock(
+            return_value=httpx.Response(
+                200,
+                content=_gz_bytes(json.dumps({"type": "FeatureCollection", "features": []})),
+            )
+        )
+
+        val = await svc.get_valuation(lat=45.55, lon=9.52)
+        assert val.codice_catastale == "F704"
+        assert mi_route.called
+        assert not bg_route.called
+
+
+@pytest.mark.asyncio
+async def test_arcgis_http200_error_body_never_cached(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-2: HTTP 200 ArcGIS {'error': ...} responses are never cached in api_cache or service cache."""
+    # Verify validator directly via HttpClient.get_json cache_validator hook
+    from case_lombardia_mcp.territorial.catasto import _valid_arcgis_json as catasto_valid
+    from case_lombardia_mcp.territorial.hydro import _valid_arcgis_json as hydro_valid
+    from case_lombardia_mcp.territorial.seismic import _valid_arcgis_json as seismic_valid
+
+    err_payload = {"error": {"code": 500, "message": "Service failed"}}
+    ok_payload = {"results": []}
+    for validator in (catasto_valid, hydro_valid, seismic_valid):
+        assert validator(err_payload) is False
+        assert validator(ok_payload) is True
+
+    # Verify seismic HTTP 200 ArcGIS error is not cached and retries on next call
+    svc = SeismicService(http_client, db)
+    with respx.mock:
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(return_value=httpx.Response(200, json=err_payload))
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(200, json=err_payload))
+        r1 = await svc.assess_seismic(lat=45.4800, lon=9.1900)
+        assert "rl_peric_sismica_unavailable" in r1.degraded_features
+        assert "rl_attestato_seismic_unavailable" in r1.degraded_features
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"layerId": 0, "attributes": {"Classify.Pixel Value": "0.055"}}]},
+            )
+        )
+        mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"layerId": 64, "attributes": {"zona_sism": "Zona 3", "COD_ISTAT": "015146"}}]},
+            )
+        )
+        r2 = await svc.assess_seismic(lat=45.4800, lon=9.1900)
+        assert r2.ag_point == pytest.approx(0.055)
+        assert r2.zona_sismica == "3"
+
+
+@pytest.mark.asyncio
+async def test_seismic_istat_normalization_ag_bounds_zona_normalization_and_token_matching(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """TM-13 & TM-14: Normalize ISTAT/zona_sism, bound ag_point to [0, 2.0], whole-token comune matching with ambiguity rejection."""
+    from case_lombardia_mcp.territorial.seismic import _match_bundled_comune
+
+    # TM-14: raw character substring 'Com' must NOT match 'Como', ambiguous 'San Giorgio' without provincia -> None
+    assert _match_bundled_comune("Com") is None
+    assert _match_bundled_comune("San Giorgio") is None
+    sg_mi = _match_bundled_comune("San Giorgio", provincia="MI")
+    assert sg_mi is not None
+    assert "San Giorgio" in sg_mi["comune"]
+
+    svc = SeismicService(http_client, db)
+    with respx.mock:
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"layerId": 0, "attributes": {"Classify.Pixel Value": "-3.4e38"}}]},
+            )
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 64,
+                            "attributes": {
+                                "zona_sism": "Zona 3",
+                                "COMUNE": "Comune Inesistente",
+                                "COD_ISTAT": "03015146",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        # Empty/whitespace cod_istat must NOT become '000000'; 8-digit RL ISTAT '03015146' -> '015146'
+        res = await svc.assess_seismic(lat=45.4641, lon=9.1919, cod_istat="   ")
+        assert res.ag_point is None  # -3.4e38 NoData sentinel rejected!
+        assert res.cod_istat == "015146"
+        assert res.zona_sismica == "3"
+
+    # Also test float zona_sism (3.0 -> '3') and negative NoData (-9999) when DPC row is absent
+    with respx.mock:
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"layerId": 0, "attributes": {"Classify.Pixel Value": "-9999"}}]},
+            )
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 64,
+                            "attributes": {"zona_sism": 3.0, "COD_ISTAT": "   "},
+                        }
+                    ]
+                },
+            )
+        )
+        res2 = await svc.assess_seismic(lat=45.4741, lon=9.1819, cod_istat="   ")
+        assert res2.ag_point is None
+        assert res2.cod_istat is None
+        assert res2.zona_sismica == "3"
+        assert res2.zona_descrizione is not None
+
+
+@pytest.mark.asyncio
+async def test_catasto_rl_sr_fallback_4326_and_32632_conversion(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """CatastoService retries inSR=4326/outSR=4326 then inSR=32632/outSR=32632 when 32632->4326 errors."""
+    svc = CatastoService(http_client, db)
+    ade_html = """<html><body><table>
+        <tr><th>NationalCadastralReference</th><td>F205_038900.97</td></tr>
+    </table></body></html>"""
+
+    # Case 1: inSR=32632/outSR=4326 returns ArcGIS error -> inSR=4326/outSR=4326 fallback succeeds
+    seen_sr: list[tuple[str, str]] = []
+
+    def _rl_handler_4326(request: httpx.Request) -> httpx.Response:
+        in_sr = request.url.params.get("inSR", "")
+        out_sr = request.url.params.get("outSR", "")
+        seen_sr.append((in_sr, out_sr))
+        if (in_sr, out_sr) == ("32632", "4326"):
+            return httpx.Response(200, json={"error": {"code": 400, "message": "Failed to execute query."}})
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    {
+                        "attributes": {
+                            "CODICE_BELFIORE": "F205",
+                            "PROVINCIA": "MILANO",
+                            "NOME_COMUNE": "MILANO",
+                            "SEZIONE": "_",
+                            "FOGLIO": 389,
+                            "NUMERO": "97",
+                            "DESC_QUALITA": "ENTE URBANO",
+                            "Shape_Area": 6327.5,
+                            "Shape_Length": 357.8,
+                        },
+                        "geometry": {
+                            "rings": [[[9.188, 45.467], [9.190, 45.467], [9.190, 45.468], [9.188, 45.467]]]
+                        },
+                    }
+                ]
+            },
+        )
+
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ade_html, headers={"content-type": "text/html"})
+        )
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(side_effect=_rl_handler_4326)
+
+        info = await svc.lookup_parcel(45.46745, 9.18955, provincia="MI")
+        assert seen_sr == [("32632", "4326"), ("4326", "4326")]
+        assert info.rl_layer_used == 16
+        assert info.provincia == "MI"
+        assert info.parcel_area_sqm == 6327.5
+        assert info.geometry_updated_at == "2021-06-30"
+        assert "rl_catasto_unavailable" not in info.degraded_features
+
+    # Case 2: Both 32632->4326 and 4326->4326 error -> 32632->32632 fallback converts UTM rings to WGS84
+    seen_sr_2: list[tuple[str, str]] = []
+
+    def _rl_handler_32632(request: httpx.Request) -> httpx.Response:
+        in_sr = request.url.params.get("inSR", "")
+        out_sr = request.url.params.get("outSR", "")
+        seen_sr_2.append((in_sr, out_sr))
+        if (in_sr, out_sr) != ("32632", "32632"):
+            return httpx.Response(200, json={"error": {"code": 400, "message": "Failed to execute query."}})
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    {
+                        "attributes": {
+                            "CODICE_BELFIORE": "F205",
+                            "PROVINCIA": "MILANO",
+                            "NOME_COMUNE": "MILANO",
+                            "FOGLIO": 389,
+                            "NUMERO": "97",
+                            "Shape_Area": 6327.5,
+                        },
+                        "geometry": {
+                            "rings": [
+                                [
+                                    [514800.0, 5034880.0],
+                                    [514850.0, 5034880.0],
+                                    [514850.0, 5034920.0],
+                                    [514800.0, 5034880.0],
+                                ]
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ade_html, headers={"content-type": "text/html"})
+        )
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(side_effect=_rl_handler_32632)
+
+        info2 = await svc.lookup_parcel(45.46750, 9.18960, provincia="MI")
+        assert seen_sr_2 == [("32632", "4326"), ("4326", "4326"), ("32632", "32632")]
+        assert info2.rl_layer_used == 16
+        assert info2.parcel_geometry_geojson is not None
+        first_ring = info2.parcel_geometry_geojson["coordinates"][0]
+        lon0, lat0 = first_ring[0]
+        assert 9.15 <= lon0 <= 9.25
+        assert 45.40 <= lat0 <= 45.55
+
+
+@pytest.mark.asyncio
+async def test_r2_1_territorial_cancelled_error_propagates(
+    http_client: HttpClient,
+    db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-1: asyncio.CancelledError propagates cleanly from TerritorialService, HydroService, and SeismicService."""
+
+    async def _cancel(*args: Any, **kwargs: Any) -> Any:
+        raise asyncio.CancelledError
+
+    # 1. TerritorialService.assess_hazards(scope="all") — hydro cancelled
+    terr = TerritorialService(http_client, db)
+
+    async def _ok_seismic(*args: Any, **kwargs: Any) -> Any:
+        from case_lombardia_mcp.models import SeismicHazard
+
+        return SeismicHazard(lat=45.4642, lon=9.1900, zona_sismica="3")
+
+    monkeypatch.setattr(terr.hydro, "assess_hydro", _cancel)
+    monkeypatch.setattr(terr.seismic, "assess_seismic", _ok_seismic)
+    with pytest.raises(asyncio.CancelledError):
+        await terr.assess_hazards(45.4642, 9.1900, scope="all")
+
+    # 1b. TerritorialService.assess_hazards(scope="all") — seismic cancelled
+    terr2 = TerritorialService(http_client, db)
+
+    async def _ok_hydro(*args: Any, **kwargs: Any) -> Any:
+        from case_lombardia_mcp.models import HydroHazard
+
+        return HydroHazard(lat=45.4642, lon=9.1900, risk_tier="low")
+
+    monkeypatch.setattr(terr2.hydro, "assess_hydro", _ok_hydro)
+    monkeypatch.setattr(terr2.seismic, "assess_seismic", _cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await terr2.assess_hazards(45.4642, 9.1900, scope="all")
+
+    # 2. HydroService.assess_hydro — IdroGEO or RL attestato cancelled (must NOT trigger WMS fallback!)
+    hydro = HydroService(http_client, db)
+    wms_called = False
+
+    async def _track_wms(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal wms_called
+        wms_called = True
+        return []
+
+    async def _ok_rl(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def _ok_idrogeo(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(hydro, "_fetch_ispra_wms_fallback", _track_wms)
+    monkeypatch.setattr(hydro, "_fetch_idrogeo_point", _cancel)
+    monkeypatch.setattr(hydro, "_fetch_rl_attestato_hydro", _ok_rl)
+    with pytest.raises(asyncio.CancelledError):
+        await hydro.assess_hydro(45.4642, 9.1900)
+    assert wms_called is False
+
+    monkeypatch.setattr(hydro, "_fetch_idrogeo_point", _ok_idrogeo)
+    monkeypatch.setattr(hydro, "_fetch_rl_attestato_hydro", _cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await hydro.assess_hydro(45.4642, 9.1900)
+    assert wms_called is False
+
+    # 3. SeismicService._fetch_point_seismic / assess_seismic — either ArcGIS call cancelled
+    seismic = SeismicService(http_client, db)
+
+    async def _cancel_pga(url: str, *args: Any, **kwargs: Any) -> Any:
+        if url == RL_PERIC_SISMICA_IDENTIFY_URL:
+            raise asyncio.CancelledError
+        return {"results": []}
+
+    monkeypatch.setattr(seismic.http, "get_json", _cancel_pga)
+    with pytest.raises(asyncio.CancelledError):
+        await seismic.assess_seismic(lat=45.4642, lon=9.1900)
+
+    async def _cancel_att(url: str, *args: Any, **kwargs: Any) -> Any:
+        if url == RL_ATTESTATO_IDENTIFY_URL:
+            raise asyncio.CancelledError
+        return {"results": []}
+
+    monkeypatch.setattr(seismic.http, "get_json", _cancel_att)
+    with pytest.raises(asyncio.CancelledError):
+        await seismic.assess_seismic(lat=45.4642, lon=9.1900)
+
+
 

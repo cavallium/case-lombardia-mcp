@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal, TypeVar
@@ -17,9 +18,8 @@ except ImportError:  # pragma: no cover - fallback for mcp 1.x
 
 from case_lombardia_mcp import __version__
 from case_lombardia_mcp.geo_math import CoordinateValidationError
-from case_lombardia_mcp.http_client import RedactedHttpError
+from case_lombardia_mcp.http_client import RedactedHttpError, redact_secrets
 from case_lombardia_mcp.intelligence import (
-    analyze_listing_risks,
     build_default_profile,
     calculate_tco_mortgage,
 )
@@ -27,10 +27,14 @@ from case_lombardia_mcp.models import (
     BuyerProfile,
     ContractType,
     PortalName,
+    SearchPropertyType,
     SearchQuery,
     ShortlistStatus,
 )
-from case_lombardia_mcp.orchestrator import CaseLombardiaOrchestrator
+from case_lombardia_mcp.orchestrator import (
+    CaseLombardiaOrchestrator,
+    validate_commute_destinations,
+)
 from case_lombardia_mcp.portals import ImportParseError, ImportSecurityError
 
 logger = logging.getLogger(__name__)
@@ -40,6 +44,8 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _ANTICIPATED_TOOL_ERRORS = (
     ValueError,
     KeyError,
+    TypeError,
+    sqlite3.IntegrityError,
     CoordinateValidationError,
     ImportSecurityError,
     ImportParseError,
@@ -54,8 +60,12 @@ def _handle_tool_errors(fn: _F) -> _F:
     async def _wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return await fn(*args, **kwargs)
+        except sqlite3.IntegrityError:
+            raise _ToolError(
+                "Database integrity error: referenced record does not exist or violates a constraint."
+            ) from None
         except _ANTICIPATED_TOOL_ERRORS as exc:
-            raise _ToolError(str(exc)) from None
+            raise _ToolError(redact_secrets(str(exc))) from None
 
     return _wrapper  # type: ignore[return-value]
 
@@ -112,16 +122,7 @@ def create_server(
     @_handle_tool_errors
     async def search_listings(
         contract_type: ContractType = "sale",
-        property_type: Literal[
-            "apartment",
-            "villa",
-            "loft",
-            "room",
-            "garage",
-            "commercial",
-            "land",
-            "all",
-        ] = "apartment",
+        property_type: SearchPropertyType = "apartment",
         provincia: str | None = None,
         comune: str | None = None,
         istat_code: str | None = None,
@@ -267,7 +268,7 @@ def create_server(
         comune: str | None = None,
         zone: str | None = None,
         contract_type: ContractType = "sale",
-        property_type: str = "apartment",
+        property_type: SearchPropertyType = "apartment",
     ) -> dict[str, Any]:
         """Resolve Lombardia province/comune/zone IDs across Subito & Immobiliare plus canonical search URLs."""
         await orch.initialize()
@@ -316,6 +317,7 @@ def create_server(
         codice_catastale: str | None = None,
         provincia: str | None = None,
         zona: str | None = None,
+        contract_type: ContractType = "sale",
         destinazione: str = "Residenziale",
         tipologia: str | None = None,
         asking_price_eur: float | None = None,
@@ -332,6 +334,7 @@ def create_server(
             codice_catastale=codice_catastale,
             provincia=provincia,
             zona=zona,
+            contract_type=contract_type,
             destinazione=destinazione,
             tipologia=tipologia,
             asking_price_eur=asking_price_eur,
@@ -384,10 +387,12 @@ def create_server(
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
         """Forward or reverse geocode an address or coordinate in Lombardia (Google Maps -> Nominatim fallback)."""
+        if isinstance(limit, bool) or limit < 1:
+            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
         await orch.initialize()
-        if query is not None or structured is not None:
+        if (query and query.strip()) or structured:
             points = await orch.maps.geocode(
-                query or "",
+                (query or "").strip(),
                 structured=structured,
                 limit=limit,
                 allow_border_override=allow_border_override,
@@ -451,6 +456,7 @@ def create_server(
         Each destination dict must include 'name', 'lat', and 'lon'. Uses Google Routes v2 when
         configured, falling back automatically to Valhalla FOSSGIS and FOSSGIS OSRM.
         """
+        validate_commute_destinations(destinations)
         await orch.initialize()
         res = await orch.maps.commute_matrix(
             origin_lat,
@@ -500,25 +506,10 @@ def create_server(
         heating_type: str | None = None,
     ) -> dict[str, Any]:
         """Run deterministic clause-bounded Italian red-flag NLP and APE / EU EPBD 2024/1275 Zone E/F audit."""
-        await orch.initialize()
-        if cluster_id:
-            cl = await orch.db.get_cluster(cluster_id, include_listings=True)
-            if cl is None:
-                raise ValueError(f"Cluster {cluster_id!r} not found.")
-            active = [x for x in cl.listings if x.status == "active"] or list(cl.listings)
-            best = max(active, key=lambda x: len(x.description or "") + len(x.title or "")) if active else None
-            title = title or (best.title if best else cl.canonical_title)
-            description = description or (best.description if best else "")
-            ape_class = ape_class if ape_class is not None else cl.ape_class
-            provincia = provincia if provincia is not None else cl.provincia
-            sqm = sqm if sqm is not None else cl.sqm
-            floor_num = floor_num if floor_num is not None else cl.floor_num
-            has_elevator = has_elevator if has_elevator is not None else cl.has_elevator
-            heating_type = heating_type if heating_type is not None else cl.heating_type
-
-        res = analyze_listing_risks(
+        res = await orch.analyze_listing_risks(
             title=title,
             description=description,
+            cluster_id=cluster_id,
             ape_class=ape_class,
             provincia=provincia,
             sqm=sqm,
@@ -602,6 +593,7 @@ def create_server(
     ) -> dict[str, Any]:
         """Create, update, inspect, list, or delete named picky-buyer profiles stored in SQLite."""
         await orch.initialize()
+        pid = profile_id.strip() if profile_id is not None else None
 
         if action == "list":
             profiles = await orch.buyer_intel.list_profiles()
@@ -612,8 +604,12 @@ def create_server(
             }
 
         if action == "get":
-            if profile_id:
-                found = await orch.buyer_intel.get_profile(profile_id)
+            if profile_id is not None:
+                if not pid:
+                    raise ValueError(
+                        "Provide a non-empty 'profile_id' or omit it to fetch the default profile."
+                    )
+                found = await orch.buyer_intel.get_profile(pid)
                 return {
                     "action": "get",
                     "found": found is not None,
@@ -622,17 +618,31 @@ def create_server(
             default_prof = await orch.buyer_intel.get_default_profile(
                 contract_type=contract_type or "sale"
             )
-            return {"action": "get", "found": True, "profile": default_prof.model_dump()}
+            if default_prof.created_at is None:
+                return {
+                    "action": "get",
+                    "found": False,
+                    "ephemeral_default": True,
+                    "profile": default_prof.model_dump(mode="json"),
+                }
+            return {
+                "action": "get",
+                "found": True,
+                "ephemeral_default": False,
+                "profile": default_prof.model_dump(mode="json"),
+            }
 
         if action == "delete":
-            if not profile_id:
-                raise ValueError("Provide 'profile_id' when action='delete'.")
-            deleted = await orch.buyer_intel.delete_profile(profile_id)
-            return {"action": "delete", "profile_id": profile_id, "deleted": deleted}
+            if not pid:
+                raise ValueError("Provide a non-empty 'profile_id' when action='delete'.")
+            deleted = await orch.buyer_intel.delete_profile(pid)
+            return {"action": "delete", "profile_id": pid, "deleted": deleted}
 
         if action == "create_default":
+            if profile_id is not None and not pid:
+                raise ValueError("Provide a non-empty 'profile_id' when specified.")
             base = build_default_profile(
-                profile_id=profile_id,
+                profile_id=pid,
                 name=name,
                 contract_type=contract_type or "sale",
                 is_default=True,
@@ -641,9 +651,9 @@ def create_server(
             return {"action": "create_default", "profile": saved.model_dump()}
 
         # action == "save"
-        if not profile_id:
-            raise ValueError("Provide 'profile_id' when action='save'.")
-        existing = await orch.buyer_intel.get_profile(profile_id)
+        if not pid:
+            raise ValueError("Provide a non-empty 'profile_id' when action='save'.")
+        existing = await orch.buyer_intel.get_profile(pid)
         eff_contract_type: ContractType = (
             contract_type
             if contract_type is not None
@@ -655,8 +665,8 @@ def create_server(
             else (existing.is_default if existing is not None else False)
         )
         base = existing or build_default_profile(
-            profile_id=profile_id,
-            name=name or profile_id,
+            profile_id=pid,
+            name=name or pid,
             contract_type=eff_contract_type,
             is_default=eff_is_default,
         )
@@ -671,7 +681,7 @@ def create_server(
             merged_fin.update(financial_ctx)
 
         prof = BuyerProfile(
-            profile_id=profile_id,
+            profile_id=pid,
             name=name or base.name,
             contract_type=eff_contract_type,
             is_default=eff_is_default,
@@ -738,11 +748,12 @@ def create_server(
                 "items": [it.model_dump() for it in items],
             }
 
-        if not cluster_id:
-            raise ValueError(f"Provide 'cluster_id' when action={action!r}.")
+        cid = cluster_id.strip() if cluster_id is not None else None
+        if not cid:
+            raise ValueError(f"Provide a non-empty 'cluster_id' when action={action!r}.")
 
         if action == "get":
-            item = await orch.buyer_intel.get_shortlist_item(cluster_id)
+            item = await orch.buyer_intel.get_shortlist_item(cid)
             return {
                 "action": "get",
                 "found": item is not None,
@@ -750,12 +761,12 @@ def create_server(
             }
 
         if action == "remove":
-            removed = await orch.buyer_intel.remove_from_shortlist(cluster_id)
-            return {"action": "remove", "cluster_id": cluster_id, "removed": removed}
+            removed = await orch.buyer_intel.remove_from_shortlist(cid)
+            return {"action": "remove", "cluster_id": cid, "removed": removed}
 
         # action == "save"
         saved = await orch.buyer_intel.save_to_shortlist(
-            cluster_id,
+            cid,
             status=status,
             user_rating=user_rating,
             rejection_reason=rejection_reason,
@@ -792,12 +803,12 @@ def create_server(
         radius_m: int = 700,
         hydro_radius_m: int = 50,
         include_radon: bool = True,
-        prima_casa: bool = True,
-        seller_type: Literal["private", "builder"] = "private",
+        prima_casa: bool | None = None,
+        seller_type: Literal["private", "builder"] | None = None,
         rendita_catastale: float | None = None,
-        down_payment_pct: float = 20.0,
-        base_tan_pct: float = 3.0,
-        term_years: int = 25,
+        down_payment_pct: float | None = None,
+        base_tan_pct: float | None = None,
+        term_years: int | None = None,
         net_monthly_income: float | None = None,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
@@ -861,13 +872,11 @@ def create_server(
     return mcp, orch
 
 
-mcp, _default_orchestrator = create_server()
-
-
 def main() -> None:
     """CLI entrypoint running the unified case-lombardia-mcp server over stdio transport."""
     logging.basicConfig(level=logging.WARNING)
     logger.info("Starting case-lombardia-mcp v%s over stdio", __version__)
+    mcp, _ = create_server()
     mcp.run(transport="stdio")
 
 

@@ -17,13 +17,12 @@ from case_lombardia_mcp.geo_math import haversine_m
 from case_lombardia_mcp.intelligence.normalizer import (
     normalize_address,
     normalize_agency_name,
-    normalize_ape_class,
-    normalize_floor,
     normalize_text,
     tokenize_italian,
 )
 from case_lombardia_mcp.intelligence.red_flags import detect_red_flags
 from case_lombardia_mcp.models import Listing, PropertyCluster, RedFlag
+from case_lombardia_mcp.shared_utils import normalize_ape_class, normalize_floor
 
 # Stage 2 signal weights (sum = 1.00)
 WEIGHT_GEO = 0.22
@@ -65,9 +64,7 @@ class PairScore(BaseModel):
 def _compatible_property_types(type_a: str, type_b: str) -> bool:
     if type_a == type_b:
         return True
-    if type_a in _RESIDENTIAL_COMPAT_GROUP and type_b in _RESIDENTIAL_COMPAT_GROUP:
-        return True
-    return False
+    return type_a in _RESIDENTIAL_COMPAT_GROUP and type_b in _RESIDENTIAL_COMPAT_GROUP
 
 
 def _listing_street_civic(listing: Listing) -> tuple[str | None, str | None]:
@@ -125,6 +122,12 @@ class DeduplicationEngine:
         if not _compatible_property_types(a.property_type, b.property_type):
             return False
 
+        prov_a = a.provincia.strip().upper() if a.provincia and a.provincia.strip() else None
+        prov_b = b.provincia.strip().upper() if b.provincia and b.provincia.strip() else None
+        if prov_a and prov_b and prov_a != prov_b:
+            return False
+        same_provincia = bool(prov_a and prov_b and prov_a == prov_b)
+
         # Geographic blocking
         street_a, _ = _listing_street_civic(a)
         street_b, _ = _listing_street_civic(b)
@@ -151,7 +154,10 @@ class DeduplicationEngine:
         else:
             if comune_a and comune_b and not same_comune:
                 return False
-            if not (same_street or (same_comune and same_quartiere)):
+            if same_comune:
+                if not (same_street or same_quartiere):
+                    return False
+            elif not (same_street and same_provincia):
                 return False
 
         # Surface area blocking: <= 20% or <= 12 m²
@@ -225,18 +231,12 @@ class DeduplicationEngine:
         if street_a and street_b:
             if street_a == street_b:
                 same_street_flag = True
-                if civic_a and civic_b:
-                    addr_s = 1.0 if civic_a == civic_b else 0.10
-                else:
-                    addr_s = 0.78
+                addr_s = (1.0 if civic_a == civic_b else 0.10) if civic_a and civic_b else 0.78
             else:
                 ratio = fuzz.token_sort_ratio(street_a, street_b)
                 if ratio >= 88.0:
                     same_street_flag = True
-                    if civic_a and civic_b:
-                        addr_s = 0.90 if civic_a == civic_b else 0.10
-                    else:
-                        addr_s = 0.70
+                    addr_s = (0.90 if civic_a == civic_b else 0.10) if civic_a and civic_b else 0.70
                 else:
                     addr_s = 0.0
             signals["address"] = addr_s
@@ -547,9 +547,10 @@ class DeduplicationEngine:
         street_norm, civic_norm = normalize_address(listing.address_raw)
         floor_num = listing.floor_num
         is_top = listing.is_top_floor
-        if floor_num is None and listing.floor_raw:
+        if listing.floor_raw:
             parsed_floor, parsed_top = normalize_floor(listing.floor_raw)
-            floor_num = parsed_floor
+            if floor_num is None:
+                floor_num = parsed_floor
             is_top = is_top or parsed_top
         ape_norm = normalize_ape_class(listing.ape_class)
         updated = listing.model_copy(
@@ -560,6 +561,34 @@ class DeduplicationEngine:
             }
         )
         return updated, street_norm, civic_norm
+
+    async def _load_all_listings(
+        self,
+        *,
+        status: str | None = None,
+        statuses: Sequence[str] | None = None,
+        contract_type: str | None = None,
+        page_size: int = 1000,
+    ) -> list[Listing]:
+        """Paginate through db.list_listings without silently truncating at 500."""
+        assert self.db is not None
+        rows: list[Listing] = []
+        offset = 0
+        while True:
+            batch = await self.db.list_listings(
+                status=status,
+                statuses=statuses,
+                contract_type=contract_type,
+                limit=page_size,
+                offset=offset,
+            )
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return rows
 
     async def ingest_listings(
         self,
@@ -647,8 +676,8 @@ class DeduplicationEngine:
         now_utc = datetime.now(UTC)
 
         for ctype in sorted(contract_types_seen):
-            removed_listings = await db.list_listings(
-                statuses=("removed", "expired"), contract_type=ctype, limit=500
+            removed_listings = await self._load_all_listings(
+                statuses=("removed", "expired"), contract_type=ctype
             )
             if not removed_listings:
                 continue
@@ -678,9 +707,9 @@ class DeduplicationEngine:
                         ps.score >= RELISTING_THRESHOLD
                         and ps.available_weight >= MIN_AVAILABLE_WEIGHT_AUTO_MERGE
                         and not ps.vetoes_applied
+                        and (best_match is None or ps.score > best_match[0])
                     ):
-                        if best_match is None or ps.score > best_match[0]:
-                            best_match = (ps.score, old_l, ps, gap_days)
+                        best_match = (ps.score, old_l, ps, gap_days)
 
                 if best_match is not None:
                     score_val, old_l, ps, gap_days = best_match
@@ -705,9 +734,15 @@ class DeduplicationEngine:
         all_user_overrides = await db.list_user_match_overrides()
 
         for ctype in sorted(contract_types_seen):
-            active_listings = await db.list_listings(status="active", contract_type=ctype, limit=500)
+            active_listings = await self._load_all_listings(status="active", contract_type=ctype)
             if not active_listings:
                 continue
+
+            # Snapshot prior cluster membership so untouched clusters can be skipped cleanly
+            prev_members_by_cid: dict[str, set[int]] = {}
+            for item in active_listings:
+                if item.cluster_id and item.listing_id is not None:
+                    prev_members_by_cid.setdefault(item.cluster_id, set()).add(item.listing_id)
 
             # Collect user overrides for candidate pairs via single O(1) DB read
             user_splits: set[tuple[int, int]] = set()
@@ -729,18 +764,19 @@ class DeduplicationEngine:
                 user_confirmed=user_confirmed,
             )
 
-            # Map each listing_id to its new cluster_id
-            # Reuse existing cluster_ids cleanly without collapsing split clusters onto the same ID
+            # Pass 1: Assign surviving cluster_id for EVERY group before computing absorptions
             used_cluster_ids: set[str] = set()
             group_cluster_ids: list[str] = []
-            absorbed_cluster_ids: dict[str, set[str]] = {}
+            group_candidate_cids: list[list[str]] = []
 
             for grp in grouped:
                 # Prefer relisting target_cid if any member matched a removed listing
                 candidate_cids: list[str] = []
                 for item in grp:
                     if item.listing_id in relisting_links:
-                        candidate_cids.append(relisting_links[item.listing_id][0])
+                        tcid = relisting_links[item.listing_id][0]
+                        if tcid not in candidate_cids:
+                            candidate_cids.append(tcid)
                 for item in grp:
                     if item.cluster_id and item.cluster_id not in candidate_cids:
                         candidate_cids.append(item.cluster_id)
@@ -755,15 +791,30 @@ class DeduplicationEngine:
 
                 used_cluster_ids.add(chosen_cid)
                 group_cluster_ids.append(chosen_cid)
-                absorbed_cluster_ids[chosen_cid] = {
-                    c for c in candidate_cids if c != chosen_cid and c not in used_cluster_ids
+                group_candidate_cids.append(candidate_cids)
+
+            # Pass 2: Only non-surviving candidate cluster_ids can be absorbed (prevents split+merge theft!)
+            all_surviving_cids = set(group_cluster_ids)
+            claimed_absorbed: set[str] = set()
+            absorbed_cluster_ids: dict[str, set[str]] = {}
+            for chosen_cid, cand_cids in zip(group_cluster_ids, group_candidate_cids, strict=True):
+                abs_set = {
+                    c
+                    for c in cand_cids
+                    if c not in all_surviving_cids and c not in claimed_absorbed
                 }
+                absorbed_cluster_ids[chosen_cid] = abs_set
+                claimed_absorbed.update(abs_set)
 
             listing_to_cid: dict[int, str] = {}
+            new_members_by_cid: dict[str, set[int]] = {}
             for cid, grp in zip(group_cluster_ids, grouped, strict=True):
+                members: set[int] = set()
                 for item in grp:
                     if item.listing_id is not None:
                         listing_to_cid[item.listing_id] = cid
+                        members.add(item.listing_id)
+                new_members_by_cid[cid] = members
 
             # Build possible_duplicates map per cluster_id
             possible_dups_by_cid: dict[str, list[dict[str, Any]]] = {cid: [] for cid in group_cluster_ids}
@@ -787,16 +838,47 @@ class DeduplicationEngine:
                         entry_b["other_cluster_id"] = cid_a
                         possible_dups_by_cid[cid_b].append(entry_b)
 
-            # Upsert clusters, update listing cluster_ids, and persist cluster_matches
+            # Determine which clusters actually changed (skip rewriting completely untouched clusters)
+            changed_cids: set[str] = set()
             for cid, grp in zip(group_cluster_ids, grouped, strict=True):
-                # Merge existing cluster metadata (earliest_seen_at, relisting_history)
+                if (
+                    any(item.listing_id in ingested_listing_ids for item in grp)
+                    or any(item.listing_id in relisting_links for item in grp)
+                    or bool(absorbed_cluster_ids.get(cid))
+                    or prev_members_by_cid.get(cid) != new_members_by_cid.get(cid)
+                    or any(item.cluster_id != cid for item in grp)
+                ):
+                    changed_cids.add(cid)
+            for cid in group_cluster_ids:
+                if cid in changed_cids:
+                    continue
+                for dup in possible_dups_by_cid.get(cid, []):
+                    if (
+                        dup.get("listing_id_a") in ingested_listing_ids
+                        or dup.get("listing_id_b") in ingested_listing_ids
+                        or dup.get("other_cluster_id") in changed_cids
+                    ):
+                        changed_cids.add(cid)
+                        break
+
+            # Upsert changed clusters, update listing cluster_ids, and persist cluster_matches
+            for cid, grp in zip(group_cluster_ids, grouped, strict=True):
+                if cid not in changed_cids:
+                    continue
+                # Merge existing cluster metadata (earliest_seen_at, initial_min_price, relisting_history)
                 existing_cluster = await db.get_cluster(cid, include_listings=False)
                 relist_hist: list[dict[str, Any]] = (
                     list(existing_cluster.relisting_history) if existing_cluster else []
                 )
                 earliest_candidates: list[str] = []
-                if existing_cluster and existing_cluster.earliest_seen_at:
-                    earliest_candidates.append(existing_cluster.earliest_seen_at)
+                initial_price_candidates: list[tuple[str, float]] = []
+                if existing_cluster:
+                    if existing_cluster.earliest_seen_at:
+                        earliest_candidates.append(existing_cluster.earliest_seen_at)
+                    if existing_cluster.initial_min_price is not None:
+                        initial_price_candidates.append(
+                            (existing_cluster.earliest_seen_at or "9999", existing_cluster.initial_min_price)
+                        )
 
                 # Also absorb metadata & removed listings from merged-away clusters
                 for old_cid in absorbed_cluster_ids.get(cid, set()):
@@ -804,10 +886,19 @@ class DeduplicationEngine:
                     if old_cl is not None:
                         if old_cl.earliest_seen_at:
                             earliest_candidates.append(old_cl.earliest_seen_at)
+                        if old_cl.initial_min_price is not None:
+                            initial_price_candidates.append(
+                                (old_cl.earliest_seen_at or "9999", old_cl.initial_min_price)
+                            )
                         relist_hist.extend(old_cl.relisting_history)
                         for old_member in old_cl.listings:
                             if old_member.listing_id is not None and old_member.status != "active":
                                 await db.update_listing_cluster(old_member.listing_id, cid)
+
+                initial_price_candidates.sort(key=lambda pair: (pair[0], pair[1]))
+                baseline_initial_min = (
+                    initial_price_candidates[0][1] if initial_price_candidates else None
+                )
 
                 # Add any new relisting events deduplicated by (old_listing_id, new_listing_id)
                 seen_relist_keys = {
@@ -839,6 +930,7 @@ class DeduplicationEngine:
                     earliest_seen_at=min(earliest_candidates) if earliest_candidates else None,
                     last_seen_at=max(last_candidates) if last_candidates else None,
                     listing_red_flags=listing_red_flags,
+                    initial_min_price=baseline_initial_min,
                 )
 
                 # Persist cluster BEFORE matches & listing FK updates
@@ -889,7 +981,7 @@ class DeduplicationEngine:
                     continue
                 cid_a = listing_to_cid.get(la.listing_id)
                 cid_b = listing_to_cid.get(lb.listing_id)
-                if not cid_a:
+                if not cid_a or (cid_a not in changed_cids and cid_b not in changed_cids):
                     continue
                 if cid_a == cid_b:
                     mtype = "auto_merged" if ps.can_auto_merge else "possible_duplicate"
@@ -979,6 +1071,7 @@ class DeduplicationEngine:
                         earliest_seen_at=cl.earliest_seen_at,
                         last_seen_at=cl.last_seen_at,
                         listing_red_flags={},
+                        initial_min_price=cl.initial_min_price,
                     )
                     await db.upsert_cluster(rebuilt)
                 else:
@@ -1026,6 +1119,7 @@ class DeduplicationEngine:
         earliest_seen_at: str | None,
         last_seen_at: str | None,
         listing_red_flags: dict[int, list[RedFlag]],
+        initial_min_price: float | None = None,
     ) -> PropertyCluster:
         # Pick best geo/address representative
         geo_rep = max(
@@ -1100,8 +1194,8 @@ class DeduplicationEngine:
             lon=geo_rep.lon,
             coord_precision=geo_rep.coord_precision,
             sqm=round(statistics.median(sqms), 1) if sqms else None,
-            rooms=int(round(statistics.median(rooms_list))) if rooms_list else None,
-            bathrooms=int(round(statistics.median(baths_list))) if baths_list else None,
+            rooms=round(statistics.median(rooms_list)) if rooms_list else None,
+            bathrooms=round(statistics.median(baths_list)) if baths_list else None,
             floor_num=floors[0] if floors else None,
             is_top_floor=any(x.is_top_floor for x in active_listings),
             has_elevator=has_elevator,
@@ -1110,7 +1204,7 @@ class DeduplicationEngine:
             condo_fees_monthly=round(statistics.median(condos), 2) if condos else None,
             min_price_eur=min_price,
             max_price_eur=max_price,
-            initial_min_price=min_price,
+            initial_min_price=initial_min_price if initial_min_price is not None else min_price,
             price_spread_eur=round(spread_eur, 2),
             price_spread_pct=round(spread_pct, 2),
             active_listing_cnt=len(active_listings),

@@ -5,19 +5,28 @@ import csv
 import gzip
 import io
 import logging
+import math
 import sqlite3
+import threading
+import time
 from importlib.resources import files
 from pathlib import Path
 
 import httpx
 import pytest
 import respx
+from pydantic import ValidationError
 
 from case_lombardia_mcp import __version__
+from case_lombardia_mcp import config as config_mod
 from case_lombardia_mcp.config import (
+    DEFAULT_HTTP_TIMEOUT_S,
     EXCLUDED_FTTH_MCP,
     EXCLUDED_TPL_MCP,
+    IDROGEO_INNER_TIMEOUT_S,
     MAX_IMPORT_BYTES,
+    OVERPASS_TOTAL_BUDGET_S,
+    USER_AGENT,
     Settings,
 )
 from case_lombardia_mcp.db import EXPECTED_TABLES, Database
@@ -27,11 +36,14 @@ from case_lombardia_mcp.geo_math import (
     haversine_m,
     initial_bearing_deg,
     point_in_geojson,
+    point_to_polyline_distance_m,
+    point_to_segment_distance_m,
     utm32n_to_wgs84,
     validate_lombardia_coords,
     wgs84_to_utm32n,
 )
 from case_lombardia_mcp.http_client import (
+    HostRateLimiter,
     HttpClient,
     RedactedHttpError,
     make_cache_key,
@@ -47,6 +59,7 @@ from case_lombardia_mcp.lombardia import (
     PROVINCES,
     candidate_omi_provinces,
     get_climatic_zone,
+    lookup_lombardia_comune,
     resolve_province,
     to_omi_province,
 )
@@ -72,10 +85,23 @@ from case_lombardia_mcp.models import (
     PropertyDossier,
     RedFlag,
     RiskAnalysisResult,
+    SearchPropertyType,
     SearchQuery,
     SeismicHazard,
     ShortlistItem,
     TcoMortgageResult,
+)
+from case_lombardia_mcp.shared_utils import (
+    ENERGY_CLASS_ORDER,
+    TIER_RANK,
+    combine_risk_tiers,
+    dedupe_preserve,
+    fold_italian,
+    normalize_ape_class,
+    normalize_floor,
+    normalize_istat_code,
+    seismic_to_tier,
+    strip_accents,
 )
 
 
@@ -331,7 +357,8 @@ def test_models_roundtrip_all_25_dtos() -> None:
     assert ctx.omi_valuation is not None
     assert profile.contract_type == "sale"
     assert shortlist.status == "shortlisted"
-    assert dossier.cadastre is not None and dossier.cadastre.foglio == 389
+    assert dossier.cadastre is not None
+    assert dossier.cadastre.foglio == 389
 
 
 async def test_db_11_tables_and_wal_mode(db: Database, tmp_db_path: Path) -> None:
@@ -552,9 +579,11 @@ async def test_db_domain_crud_profiles_shortlist_seismic_and_omi(db: Database) -
     )
     assert p1.profile_id == "p1"
     default_p = await db.get_default_buyer_profile("sale")
-    assert default_p is not None and default_p.profile_id == p2.profile_id
+    assert default_p is not None
+    assert default_p.profile_id == p2.profile_id
     p1_reloaded = await db.get_buyer_profile("p1")
-    assert p1_reloaded is not None and p1_reloaded.is_default is False
+    assert p1_reloaded is not None
+    assert p1_reloaded.is_default is False
 
     # Shortlist & snapshots
     await db.upsert_cluster(PropertyCluster(cluster_id="c-sl", comune="Milano", min_price_eur=300000, max_price_eur=320000))
@@ -563,9 +592,11 @@ async def test_db_domain_crud_profiles_shortlist_seismic_and_omi(db: Database) -
     )
     await db.add_listing_snapshot(listing_id=lid, price_eur=300000, prev_price_eur=320000, condo_fees_monthly=150, status="active")
     drops = await db.list_price_drops()
-    assert len(drops) == 1 and drops[0]["price_delta_eur"] == -20000.0
+    assert len(drops) == 1
+    assert drops[0]["price_delta_eur"] == -20000.0
     sl = await db.upsert_shortlist_item(ShortlistItem(cluster_id="c-sl", status="visited", user_rating=4, notes="Luminoso"))
-    assert sl.status == "visited" and sl.user_rating == 4
+    assert sl.status == "visited"
+    assert sl.user_rating == 4
 
     # Seismic & OMI tables
     n_seis = await db.replace_seismic_comuni(
@@ -596,7 +627,8 @@ async def test_db_domain_crud_profiles_shortlist_seismic_and_omi(db: Database) -
     assert n_zones == 1
     assert await db.has_omi_zones_for_province("MI") is True
     bbox_hits = await db.query_omi_zones_by_bbox(45.4642, 9.1900, prov_omi="MI")
-    assert len(bbox_hits) == 1 and bbox_hits[0]["zona"] == "B12"
+    assert len(bbox_hits) == 1
+    assert bbox_hits[0]["zona"] == "B12"
 
     n_q = await db.replace_omi_quotations(
         "20261",
@@ -617,7 +649,8 @@ async def test_db_domain_crud_profiles_shortlist_seismic_and_omi(db: Database) -
     )
     assert n_q == 1
     q_hits = await db.query_omi_quotations(codice_catastale="F205", zona="B12")
-    assert len(q_hits) == 1 and q_hits[0]["compr_min"] == 8700.0
+    assert len(q_hits) == 1
+    assert q_hits[0]["compr_min"] == 8700.0
 
 
 def test_lombardia_full_province_names_climatic_and_omi() -> None:
@@ -629,7 +662,7 @@ def test_lombardia_full_province_names_climatic_and_omi() -> None:
     assert to_omi_province("Milano") == "MI"
     assert to_omi_province("Monza e della Brianza") == "MI"
     assert to_omi_province("SONDRIO") == "SO"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unknown Lombardia province"):
         to_omi_province("Roma")
 
 
@@ -704,5 +737,596 @@ async def test_db_upsert_preserves_coord_precision_when_coords_null(db: Database
     assert stored_l.lat == pytest.approx(45.4642)
     assert stored_l.lon == pytest.approx(9.1900)
     assert stored_l.coord_precision == "exact"
+
+
+# ----------------------------------------------------------------------
+# Wave 1 Deep Fix Pass Regression & Coverage Tests
+# ----------------------------------------------------------------------
+
+
+def test_config_validation_user_agent_and_dead_exports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CORE-14 & DRIFT-14: finite-positive validation, USER_AGENT alignment, real timeout fields."""
+    expected_ua = f"case-lombardia-mcp/{__version__}"
+    assert expected_ua == USER_AGENT
+    assert not hasattr(config_mod, "EXCLUDED_SCOPE_REPOS")
+    assert not hasattr(config_mod, "get_settings")
+
+    s = Settings()
+    assert s.http_timeout_s == DEFAULT_HTTP_TIMEOUT_S
+    assert s.idrogeo_inner_timeout_s == IDROGEO_INNER_TIMEOUT_S
+    assert s.overpass_total_budget_s == OVERPASS_TOTAL_BUDGET_S
+
+    for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -2.5):
+        with pytest.raises(ValidationError):
+            Settings(apify_max_charge_usd=bad)
+        with pytest.raises(ValidationError):
+            Settings(http_timeout_s=bad)
+        with pytest.raises(ValidationError):
+            Settings(idrogeo_inner_timeout_s=bad)
+        with pytest.raises(ValidationError):
+            Settings(overpass_total_budget_s=bad)
+
+    for raw_bad in ("nan", "inf", "-inf", "0", "-1"):
+        monkeypatch.setenv("APIFY_MAX_CHARGE_USD", raw_bad)
+        with pytest.raises(ValidationError):
+            Settings.from_env()
+
+
+def test_resolve_province_rejects_non_lombardia_and_handles_prefixes() -> None:
+    """CORE-1 & TM-20: non-Lombardia 2-letter codes return None; prefixes & MB aliases work."""
+    for non_lom in ("TO", "NO", "MO", "RE", "LE", "VI", "NA", "RI", "RM", "GE", "FI", "BO"):
+        assert resolve_province(non_lom) is None, f"Unexpected match for {non_lom!r}"
+        assert resolve_province(non_lom.lower()) is None
+
+    with pytest.raises(ValueError, match="Unknown Lombardia province"):
+        to_omi_province("TO")
+    assert get_climatic_zone("RI") == "E"  # Must NOT match Sondrio (Zone F)!
+
+    assert resolve_province("Provincia di Milano") == PROVINCES["MI"]
+    assert resolve_province("Città Metropolitana di Milano") == PROVINCES["MI"]
+    assert resolve_province("Citta metropolitana di Milano") == PROVINCES["MI"]
+    assert resolve_province("Provincia di Monza e della Brianza") == PROVINCES["MB"]
+    assert resolve_province("Monza") == PROVINCES["MB"]
+    assert resolve_province("Brianza") == PROVINCES["MB"]
+    assert resolve_province("Monza Brianza") == PROVINCES["MB"]
+    assert resolve_province("Monza e Brianza") == PROVINCES["MB"]
+    assert resolve_province("Provincia di Sondrio") == PROVINCES["SO"]
+    assert resolve_province("Berg") == PROVINCES["BG"]
+    assert resolve_province("Mil") is None  # < 4 chars prefix must NOT match
+
+    # Offline Lombardia municipality seed lookup (accent- & case-insensitive)
+    assert lookup_lombardia_comune("Salò") == ("BS", "017170")
+    assert lookup_lombardia_comune("SALÒ") == ("BS", "017170")
+    assert lookup_lombardia_comune("salo") == ("BS", "017170")
+    assert lookup_lombardia_comune("Salò", provincia="BS") == ("BS", "017170")
+    assert lookup_lombardia_comune("Salò", provincia="MI") is None
+    assert lookup_lombardia_comune("Milano") == ("MI", "015146")
+    assert lookup_lombardia_comune("Roma") is None
+
+
+def test_shared_utils_istat_floor_ape_and_risk_tiers() -> None:
+    """DRIFT-4, PI-3, PI-6, PI-7, TM-13, TM-21: canonical shared utilities."""
+    assert strip_accents("Salò Cantù Bascapè") == "Salo Cantu Bascape"
+    assert fold_italian("  SALÒ  ") == fold_italian("Salò") == fold_italian("salo") == "salo"
+
+    # normalize_istat_code
+    assert normalize_istat_code("") is None
+    assert normalize_istat_code("   ") is None
+    assert normalize_istat_code("000000") is None
+    assert normalize_istat_code("03000000") is None
+    assert normalize_istat_code("abc123") is None
+    assert normalize_istat_code(True) is None
+    assert normalize_istat_code(float("nan")) is None
+    assert normalize_istat_code("15146") == "015146"
+    assert normalize_istat_code(15146) == "015146"
+    assert normalize_istat_code("03015146") == "015146"
+    assert normalize_istat_code("017170") == "017170"
+
+    # normalize_floor
+    assert normalize_floor("-1") == (-1.0, False)
+    assert normalize_floor("Piano -1") == (-1.0, False)
+    assert normalize_floor("-2") == (-2.0, False)
+    assert normalize_floor("S-1") == (-1.0, False)
+    assert normalize_floor("S2") == (-2.0, False)
+    assert normalize_floor(True) == (None, False)
+    assert normalize_floor(False) == (None, False)
+    assert normalize_floor(float("nan")) == (None, False)
+    assert normalize_floor(float("inf")) == (None, False)
+    assert normalize_floor("Attico con terrazzo") == (None, True)
+    assert normalize_floor("5 su 5") == (5.0, True)
+    assert normalize_floor("Piano 3 di 6") == (3.0, False)
+    assert normalize_floor("Piano terra") == (0.0, False)
+    assert normalize_floor("Rialzato") == (0.5, False)
+    assert normalize_floor("Ammezzato") == (0.7, False)
+    assert normalize_floor("Mezzanino") == (0.7, False)
+    assert normalize_floor("Quarto piano") == (4.0, False)
+    assert normalize_floor("-6") == (None, False)
+    assert normalize_floor(41) == (None, False)
+
+    # normalize_ape_class & ENERGY_CLASS_ORDER
+    assert ENERGY_CLASS_ORDER["A4"] == 0
+    assert ENERGY_CLASS_ORDER["A2"] == 2
+    assert ENERGY_CLASS_ORDER["A1"] == 3
+    assert ENERGY_CLASS_ORDER["G"] == 9
+    assert normalize_ape_class("A+") == "A2"
+    assert normalize_ape_class("Classe energetica A+") == "A2"
+    assert normalize_ape_class("A") == "A1"
+    assert normalize_ape_class("Classe A") == "A1"
+    assert normalize_ape_class("Classe A4") == "A4"
+    assert normalize_ape_class("g (290 kWh/m2a)") == "G"
+    assert normalize_ape_class("APE: C") == "C"
+    assert normalize_ape_class("Da redigere a cura del venditore") is None
+    assert normalize_ape_class("A cura del proprietario") is None
+    for rejected in (
+        "ESENTE",
+        "Non soggetto",
+        "Escluso",
+        "In corso",
+        "Da definire",
+        "Da certificare",
+        "In attesa di certificazione",
+        "NC",
+        "N/D",
+    ):
+        assert normalize_ape_class(rejected) is None, f"Should reject {rejected!r}"
+
+    # dedupe_preserve & risk tiers
+    assert dedupe_preserve(["a", "", "b", "a", "c"]) == ["a", "b", "c"]
+    assert TIER_RANK["very_high"] > TIER_RANK["high"] > TIER_RANK["moderate"] > TIER_RANK["low"]
+    assert seismic_to_tier("1") == "very_high"
+    assert seismic_to_tier("2") == "high"
+    assert seismic_to_tier("3") == "moderate"
+    assert seismic_to_tier("4") == "low"
+    assert seismic_to_tier(None) == "unknown"
+    assert combine_risk_tiers("low", "high") == "high"
+    assert combine_risk_tiers("unknown", "moderate") == "moderate"
+
+
+def test_geo_math_null_feature_geometry_and_polyline_distance() -> None:
+    """CORE-16 & TM-15: null GeoJSON Feature geometry & polyline distance math."""
+    null_feat: dict[str, object] = {"type": "Feature", "geometry": None, "properties": {}}
+    assert point_in_geojson(45.4642, 9.1900, null_feat) is False
+    with pytest.raises(ValueError, match="null or invalid"):
+        geojson_bbox(null_feat)
+
+    # E-W segment along lat 45.4642 from lon 9.18 to lon 9.20; query point at midpoint lat +0.001 (~111m N)
+    d_mid = point_to_segment_distance_m(45.4652, 9.1900, 45.4642, 9.1800, 45.4642, 9.2000)
+    assert 105.0 < d_mid < 118.0
+
+    # Query point right on segment -> 0m
+    assert point_to_segment_distance_m(45.4642, 9.1900, 45.4642, 9.1800, 45.4642, 9.2000) < 0.01
+
+    # Degenerate zero-length segment -> equals Haversine within 0.5%
+    d_deg = point_to_segment_distance_m(45.46410, 9.19192, 45.46745, 9.18955, 45.46745, 9.18955)
+    d_hav = haversine_m(45.46410, 9.19192, 45.46745, 9.18955)
+    assert abs(d_deg - d_hav) / d_hav < 0.005
+
+    # Polyline with Overpass-style dicts and (lat, lon) tuples
+    poly_dicts = [
+        {"lat": 45.4642, "lon": 9.1800},
+        {"lat": 45.4642, "lon": 9.2000},
+        {"lat": 45.4700, "lon": 9.2000},
+    ]
+    poly_tuples = [(p["lat"], p["lon"]) for p in poly_dicts]
+    assert math.isclose(
+        point_to_polyline_distance_m(45.4652, 9.1900, poly_dicts),
+        point_to_polyline_distance_m(45.4652, 9.1900, poly_tuples),
+        rel_tol=1e-9,
+    )
+    assert point_to_polyline_distance_m(45.4652, 9.1900, poly_dicts) == pytest.approx(d_mid)
+    assert point_to_polyline_distance_m(45.46410, 9.19192, [(45.46745, 9.18955)]) == pytest.approx(d_hav)
+    with pytest.raises(ValueError, match="empty"):
+        point_to_polyline_distance_m(45.4642, 9.1900, [])
+
+
+def test_models_new_fields_and_search_query_bounds() -> None:
+    """DRIFT-1, DRIFT-9, DRIFT-13, CORE-12, TM-9: model contracts."""
+    pt: SearchPropertyType = "all"
+    q = SearchQuery(property_type=pt, limit=50, offset=10)
+    assert q.property_type == "all"
+    with pytest.raises(ValidationError):
+        SearchQuery(limit=0)
+    with pytest.raises(ValidationError):
+        SearchQuery(limit=501)
+    with pytest.raises(ValidationError):
+        SearchQuery(offset=-1)
+
+    audit = NeighborhoodAudit(lat=45.4642, lon=9.1900, rated_places=[{"name": "Bar", "rating": 4.6}])
+    assert audit.rated_places[0]["rating"] == 4.6
+    omi = OmiValuation(semestre="20261", contract_type="rent")
+    assert omi.contract_type == "rent"
+
+
+async def test_db_unicode_folding_active_only_pagination_and_empty_replace(db: Database) -> None:
+    """CORE-3, CORE-9, CORE-12, CORE-13, CORE-18, CORE-19, DRIFT-9, TM-5."""
+    # CORE-3: Unicode py_fold across seismic, OMI, clusters, and listings
+    await db.replace_seismic_comuni(
+        [{"cod_istat": "017170", "comune": "Salò", "provincia": "BS", "zona_sismica": "2", "ag_max": 0.1617}],
+        source_version="dpc-2025",
+    )
+    for variant in ("Salò", "SALÒ", "salo", "SALO"):
+        hit = await db.find_seismic_by_comune(variant, "BS")
+        assert hit is not None
+        assert hit["cod_istat"] == "017170"
+
+    await db.replace_omi_quotations(
+        "20261",
+        [
+            {
+                "codice_catastale": "H717",
+                "codice_istat": "017170",
+                "comune": "Salò",
+                "provincia": "BS",
+                "zona": "B1",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+                "compr_min": 2500.0,
+                "compr_max": 3500.0,
+            }
+        ],
+    )
+    for variant in ("Salò", "SALÒ", "salo"):
+        rows = await db.query_omi_quotations(comune=variant)
+        assert len(rows) == 1
+        assert rows[0]["codice_catastale"] == "H717"
+
+    # TM-5: upsert_omi_quotations preserves existing comune/provincia/istat against Belfiore-shaped overwrites
+    await db.upsert_omi_quotations(
+        [
+            {
+                "semestre": "20261",
+                "codice_catastale": "H717",
+                "codice_istat": "",
+                "comune": "H717",
+                "provincia": "",
+                "zona": "B1",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+                "compr_min": 2600.0,
+                "compr_max": 3600.0,
+            }
+        ]
+    )
+    updated_q = await db.query_omi_quotations(codice_catastale="H717", zona="B1")
+    assert len(updated_q) == 1
+    assert updated_q[0]["comune"] == "Salò"
+    assert updated_q[0]["provincia"] == "BS"
+    assert updated_q[0]["codice_istat"] == "017170"
+    assert updated_q[0]["compr_min"] == 2600.0
+
+    # CORE-13: empty replace_* batches raise ValueError and preserve existing rows & metadata
+    with pytest.raises(ValueError, match="empty row batch"):
+        await db.replace_seismic_comuni([], source_version="bad")
+    assert await db.count_seismic_comuni() == 1
+    assert (await db.get_dataset_meta("seismic_comuni"))["value"] == "dpc-2025"
+
+    await db.replace_omi_zones_for_province(
+        "MI",
+        "20261",
+        [
+            {
+                "codice_catastale": "F205",
+                "zona": "B12",
+                "comune": "Milano",
+                "min_lat": 45.45,
+                "max_lat": 45.48,
+                "min_lon": 9.17,
+                "max_lon": 9.21,
+                "geometry_json": {"type": "Polygon", "coordinates": [[[9.17, 45.45], [9.21, 45.45], [9.21, 45.48], [9.17, 45.48], [9.17, 45.45]]]},
+            }
+        ],
+    )
+    with pytest.raises(ValueError, match="empty row batch"):
+        await db.replace_omi_zones_for_province("MI", "20262", [])
+    with pytest.raises(ValueError, match="empty row batch"):
+        await db.replace_omi_zones_for_comune("F205", "MI", "20262", [])
+    with pytest.raises(ValueError, match="empty row batch"):
+        await db.replace_omi_quotations("20261", [])
+    assert await db.has_omi_zones_for_province("MI") is True
+    assert await db.count_omi_quotations() == 1
+
+    # CORE-19: get_omi_zone strips whitespace before upper()
+    zone_hit = await db.get_omi_zone(" f205 ", " b12 ", " 20261 ")
+    assert zone_hit is not None
+    assert zone_hit["zona"] == "B12"
+
+    # CORE-9: active_only on list_clusters & Unicode comune match
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-act", comune="Salò", provincia="BS", active_listing_cnt=2))
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-rem", comune="Salò", provincia="BS", active_listing_cnt=0))
+    all_salo = await db.list_clusters(comune="SALÒ", include_listings=False)
+    active_salo = await db.list_clusters(comune="salo", active_only=True, include_listings=False)
+    assert {c.cluster_id for c in all_salo} == {"c-act", "c-rem"}
+    assert [c.cluster_id for c in active_salo] == ["c-act"]
+
+    # CORE-18 & DRIFT-9: upsert_listing clears removed_at on re-ingestion and reads back initial_price_eur & red_flags
+    rf = RedFlag(code="ASTA_GIUDIZIARIA", category="legal", severity="CRITICAL", matched_phrase="asta")
+    lid = await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="salo-1",
+            url="https://subito.it/salo-1",
+            cluster_id="c-act",
+            comune="Salò",
+            price_eur=250000.0,
+        ),
+        red_flags=[rf],
+    )
+    assert await db.mark_listing_removed(listing_id=lid) is True
+    raw_removed = await db.get_listing_by_portal_id("subito", "salo-1")
+    assert raw_removed is not None
+    assert raw_removed["removed_at"] is not None
+
+    # Re-ingest as active with lower price -> removed_at cleared, initial_price_eur preserved, red_flags readable!
+    await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="salo-1",
+            url="https://subito.it/salo-1",
+            cluster_id="c-act",
+            status="active",
+            comune="Salò",
+            price_eur=230000.0,
+        )
+    )
+    raw_relisted = await db.get_listing_by_portal_id("subito", "salo-1")
+    assert raw_relisted is not None
+    assert raw_relisted["removed_at"] is None
+    reloaded = await db.get_listing(lid)
+    assert reloaded is not None
+    assert reloaded.price_eur == 230000.0
+    assert reloaded.initial_price_eur == 250000.0
+    assert len(reloaded.red_flags) == 1
+    assert reloaded.red_flags[0].code == "ASTA_GIUDIZIARIA"
+    assert len(await db.list_listings(comune="SALÒ")) == 1
+
+    # CORE-12: pagination bounds validation
+    for bad_limit in (0, -1, -100):
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_clusters(limit=bad_limit)
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_listings(limit=bad_limit)
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_price_drops(limit=bad_limit)
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_shortlist_items(limit=bad_limit)
+    with pytest.raises(ValueError, match="offset"):
+        await db.list_clusters(offset=-1)
+    with pytest.raises(ValueError, match="offset"):
+        await db.list_listings(offset=-1)
+    with pytest.raises(ValueError, match="offset"):
+        await db.list_price_drops(offset=-1)
+    with pytest.raises(ValueError, match="offset"):
+        await db.list_shortlist_items(offset=-1)
+
+
+async def test_db_cancelled_write_serialization_and_safe_rollback(db: Database) -> None:
+    """CORE-5: threading.Lock protects concurrent writes after CancelledError & rollback checks in_transaction."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_write(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "INSERT INTO dataset_meta (key, value, updated_at) VALUES ('k1', 'v1', '2026-01-01')"
+        )
+        started.set()
+        release.wait(timeout=2.0)
+
+    task1 = asyncio.create_task(db._run_write(slow_write))
+    await asyncio.to_thread(started.wait, 2.0)
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+
+    # Immediately launch a second write while thread 1 is still finishing its transaction
+    task2 = asyncio.create_task(db.set_dataset_meta("k2", "v2"))
+    await asyncio.sleep(0.05)
+    release.set()
+    await task2
+
+    assert (await db.get_dataset_meta("k1")) is not None
+    assert (await db.get_dataset_meta("k2"))["value"] == "v2"
+
+    # Safe rollback: if callback already ended transaction before raising, original error is preserved
+    def already_rolled_back(conn: sqlite3.Connection) -> None:
+        conn.execute("ROLLBACK;")
+        raise RuntimeError("boom-after-rollback")
+
+    with pytest.raises(RuntimeError, match="boom-after-rollback"):
+        await db._run_write(already_rolled_back)
+
+
+def test_http_redaction_userinfo_encoded_secrets_and_error_url() -> None:
+    """CORE-10: redact userinfo, extra_secrets in URLs/errors, and URL-encoded secret variants."""
+    secret = "my+sec/ret=123&4"
+    url_with_creds = (
+        f"https://alice:superpass@api.example.com:8443/v1/{secret}/items"
+        f"?q=milano&custom=my%2Bsec%2Fret%3D123%264&key=K999"
+    )
+    cleaned = redact_url(url_with_creds, extra_secrets=(secret,))
+    assert "alice" not in cleaned
+    assert "superpass" not in cleaned
+    assert secret not in cleaned
+    assert "my%2Bsec%2Fret%3D123%264" not in cleaned
+    assert "K999" not in cleaned
+    assert "api.example.com:8443" in cleaned
+    assert "q=milano" in cleaned
+
+    err = RedactedHttpError(
+        f"Failed calling {url_with_creds}",
+        status_code=500,
+        url=url_with_creds,
+        extra_secrets=(secret,),
+    )
+    assert "superpass" not in err.url
+    assert secret not in err.url
+    assert "my%2Bsec%2Fret%3D123%264" not in err.url
+    assert secret not in str(err)
+    assert "my%2Bsec%2Fret%3D123%264" not in str(err)
+
+
+@respx.mock
+async def test_http_client_cache_validator_status_guard_methods_and_rate_limiter(
+    db: Database, tmp_db_path: Path
+) -> None:
+    """CORE-11, CORE-19, CORE-20, TM-2, DRIFT-14: cache_validator, >=400 guard, post/text/bytes, rate limiter."""
+    settings = Settings(
+        db_path=tmp_db_path,
+        http_timeout_s=7.5,
+        google_maps_api_key="GKEY+ENCODE/TEST=99",
+    )
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as client:
+        assert client._default_timeout == 7.5
+
+        # 1. HTTP >= 400 with raise_for_status=False must NEVER be cached
+        route_400 = respx.get("https://api.example.com/err").mock(
+            return_value=httpx.Response(429, json={"error": "rate_limited"})
+        )
+        res_429 = await client.get_json(
+            "https://api.example.com/err",
+            cache_provider="test",
+            cache_operation="err",
+            cache_ttl_seconds=3600,
+            raise_for_status=False,
+        )
+        assert res_429 == {"error": "rate_limited"}
+        await client.get_json(
+            "https://api.example.com/err",
+            cache_provider="test",
+            cache_operation="err",
+            cache_ttl_seconds=3600,
+            raise_for_status=False,
+        )
+        assert route_400.call_count == 2  # Not cached!
+
+        # 2. HTTP 200 error payload rejected by cache_validator must NEVER be cached
+        route_val = respx.get("https://api.example.com/gmaps").mock(
+            return_value=httpx.Response(200, json={"status": "OVER_QUERY_LIMIT"})
+        )
+        res_denied = await client.get_json(
+            "https://api.example.com/gmaps",
+            cache_provider="gmaps",
+            cache_operation="geo",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda d: isinstance(d, dict) and d.get("status") == "OK",
+        )
+        assert res_denied["status"] == "OVER_QUERY_LIMIT"
+        await client.get_json(
+            "https://api.example.com/gmaps",
+            cache_provider="gmaps",
+            cache_operation="geo",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda d: isinstance(d, dict) and d.get("status") == "OK",
+        )
+        assert route_val.call_count == 2
+
+        # 3. post_json with cache_validator caches valid payloads and skips invalid ones
+        route_post = respx.post("https://api.example.com/overpass").mock(
+            return_value=httpx.Response(200, json={"elements": [{"id": 1}]})
+        )
+        p1 = await client.post_json(
+            "https://api.example.com/overpass",
+            json_body={"q": "test"},
+            cache_provider="osm",
+            cache_operation="post",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda d: isinstance(d, dict) and "elements" in d,
+        )
+        p2 = await client.post_json(
+            "https://api.example.com/overpass",
+            json_body={"q": "test"},
+            cache_provider="osm",
+            cache_operation="post",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda d: isinstance(d, dict) and "elements" in d,
+        )
+        assert p1 == p2 == {"elements": [{"id": 1}]}
+        assert route_post.call_count == 1
+
+        # 4. get_text caches valid text and skips HTTP >= 400 or failed validator
+        route_txt = respx.get("https://api.example.com/wms").mock(
+            return_value=httpx.Response(200, text="<html>OK</html>")
+        )
+        t1 = await client.get_text(
+            "https://api.example.com/wms",
+            cache_provider="wms",
+            cache_operation="gfi",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda s: "OK" in s,
+        )
+        t2 = await client.get_text(
+            "https://api.example.com/wms",
+            cache_provider="wms",
+            cache_operation="gfi",
+            cache_ttl_seconds=3600,
+            cache_validator=lambda s: "OK" in s,
+        )
+        assert t1 == t2 == "<html>OK</html>"
+        assert route_txt.call_count == 1
+
+        # 5. get_bytes returns raw bytes and redacts errors
+        respx.get("https://api.example.com/file.gz").mock(
+            return_value=httpx.Response(200, content=b"\x1f\x8brawbytes")
+        )
+        assert await client.get_bytes("https://api.example.com/file.gz") == b"\x1f\x8brawbytes"
+
+        # 6. Transport error redacts raw + URL-encoded secrets & userinfo
+        respx.get("https://api.example.com/down").mock(
+            side_effect=httpx.ConnectError(
+                "Connection failed to https://u:p@api.example.com/down?x=GKEY%2BENCODE%2FTEST%3D99"
+            )
+        )
+        with pytest.raises(RedactedHttpError) as exc_info:
+            await client.get_json("https://u:p@api.example.com/down")
+        assert "GKEY+ENCODE/TEST=99" not in str(exc_info.value)
+        assert "GKEY%2BENCODE%2FTEST%3D99" not in str(exc_info.value)
+        assert "u:p@" not in str(exc_info.value)
+        assert "u:p@" not in exc_info.value.url
+
+        # 7. CORE-19: _parse_json_response handles unbound httpx.Response without RuntimeError
+        unbound_resp = httpx.Response(
+            200, json={"unbound": True}, headers={"Content-Type": "application/json"}
+        )
+        assert (
+            client._parse_json_response(
+                unbound_resp,
+                url="https://api.example.com/unbound",
+                allow_text_plain_json=False,
+                raise_for_status=True,
+            )
+            == {"unbound": True}
+        )
+
+    # 8. HostRateLimiter enforces minimum spacing between requests to same host
+    limiter = HostRateLimiter({"slow.example.com": 0.08})
+    t_start = time.monotonic()
+    await limiter.acquire("slow.example.com")
+    await limiter.acquire("SLOW.EXAMPLE.COM")
+    elapsed = time.monotonic() - t_start
+    assert elapsed >= 0.065
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Piano 2 - 3", (2.0, False)),
+        ("1 - 2", (1.0, False)),
+        ("-1", (-1.0, False)),
+        ("Piano -1", (-1.0, False)),
+        ("(-1)", (-1.0, False)),
+        ("Piano: -1", (-1.0, False)),
+        ("Piano:-1", (-1.0, False)),
+        ("Piano 2 - 3 ultimo", (2.0, True)),
+    ],
+)
+def test_r2_3_normalize_floor_range_vs_negative_floors(
+    raw: str, expected: tuple[float | None, bool]
+) -> None:
+    """R2-3: Floor ranges ('Piano 2 - 3', '1 - 2') parse as positive floors while negative floors remain negative."""
+    assert normalize_floor(raw) == expected
+
 
 

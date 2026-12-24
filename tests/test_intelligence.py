@@ -358,7 +358,8 @@ class TestDeduplication:
         # Idempotent cluster_matches preserving user_split / user_confirmed
         stored = await db.list_listings()
         id_a, id_b = stored[0].listing_id, stored[1].listing_id
-        assert id_a is not None and id_b is not None
+        assert id_a is not None
+        assert id_b is not None
         await engine.set_user_match_override(id_a, id_b, "user_split")
         match_before = await db.get_match_between(id_a, id_b)
         assert match_before is not None
@@ -465,7 +466,8 @@ class TestDeduplication:
 
         stored = await db.list_listings()
         id_a, id_b = stored[0].listing_id, stored[1].listing_id
-        assert id_a is not None and id_b is not None
+        assert id_a is not None
+        assert id_b is not None
         await engine.set_user_match_override(id_a, id_b, "user_confirmed")
 
         merged = await engine.ingest_listings([a, b])
@@ -591,21 +593,21 @@ class TestFinancials:
         pmt = french_monthly_payment(200_000.0, 3.0, 25)
         assert 945.0 < pmt < 952.0
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="term_years"):
             french_monthly_payment(100_000.0, 3.0, 0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="principal"):
             french_monthly_payment(-10_000.0, 3.0, 20)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="tan_pct"):
             french_monthly_payment(100_000.0, -1.0, 20)
 
     def test_calculate_tco_invalid_inputs_rejected(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="price_eur"):
             calculate_tco_mortgage(price_eur=0.0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="price_eur"):
             calculate_tco_mortgage(price_eur=-100_000.0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="term_years"):
             calculate_tco_mortgage(price_eur=300_000.0, term_years=0)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="base_tan_pct"):
             calculate_tco_mortgage(price_eur=300_000.0, base_tan_pct=-0.5)
 
     def test_private_seller_registro_prima_vs_seconda_casa(self) -> None:
@@ -859,7 +861,7 @@ class TestScoringAndShortlist:
         assert updated.visit_checklist["verbali_assemblea_2_anni"]["note"] == "Nessun lavoro deliberato"
         assert updated.visit_checklist["certificazioni_impianti"]["checked"] is False
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="user_rating"):
             await svc.save_to_shortlist("clu-short-1", user_rating=6)
 
         listed = await svc.list_shortlist(status="visited")
@@ -1060,4 +1062,439 @@ class TestPhase5IntelligenceRegressions:
         ):
             codes = {f.code for f in detect_red_flags(description=safe_text)}
             assert "NON_RESIDENTIAL_CAT" not in codes, f"CR-R1 false positive for: {safe_text}"
+
+
+# =====================================================================
+# 7. Deep Audit Wave 2 regression tests (PI-1..PI-21, DRIFT-2/4/6)
+# =====================================================================
+
+
+class TestDeepAuditWave2Intelligence:
+    def test_pi1_a10_non_residential_guarded_against_distance_prose(self) -> None:
+        for safe in (
+            "Trilocale luminoso a 10 minuti dalla metro",
+            "Bilocale ristrutturato a 10 passi dal parco Sempione",
+            "Quadrilocale a 10 km da Bergamo",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe)}
+            assert "NON_RESIDENTIAL_CAT" not in codes, f"PI-1 false positive: {safe}"
+
+        for risky in (
+            "Loft A/10 in zona Tortona",
+            "Ufficio A10 con ingresso indipendente",
+            "Spazio accatastato come a 10 al piano terra",
+            "Immobile cat. A10 trasformabile",
+            "Categoria A/10 uso ufficio",
+        ):
+            codes = {f.code for f in detect_red_flags(description=risky)}
+            assert "NON_RESIDENTIAL_CAT" in codes, f"PI-1 missed true positive: {risky}"
+
+    def test_pi2_tribunale_location_vs_auction_context(self) -> None:
+        for safe in (
+            "Trilocale luminoso in zona Tribunale",
+            "Appartamento in vendita vicino al Tribunale di Milano",
+            "Bilocale signorile a due passi dal Tribunale",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe)}
+            assert "ASTA_GIUDIZIARIA" not in codes, f"PI-2 false positive: {safe}"
+
+        for risky in (
+            "Vendita senza incanto presso il Tribunale di Milano",
+            "Tribunale di Bergamo - procedura esecutiva R.G.E. 123/2025",
+            "Lotto unico Tribunale di Brescia",
+            "Immobile in asta giudiziaria",
+        ):
+            codes = {f.code for f in detect_red_flags(description=risky)}
+            assert "ASTA_GIUDIZIARIA" in codes, f"PI-2 missed true positive: {risky}"
+
+    def test_pi11_clause_split_excl_qmark_and_occupato_negations(self) -> None:
+        for risky in (
+            "Immobile non arredato! Attualmente locato con rendita.",
+            "Non arredato? Attualmente locato fino al 2028.",
+            "Ottimo bilocale a reddito con inquilino referenziato.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=risky)}
+            assert "OCCUPATO_A_REDDITO" in codes, f"PI-11 missed: {risky}"
+
+        for safe in (
+            "Ottimo appartamento da mettere a reddito in zona università",
+            "Ideale per la messa a reddito",
+            "Perfetto per essere messo a reddito",
+            "Immobile attualmente occupato dal proprietario, libero al rogito",
+            "Casa occupata dai proprietari",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe)}
+            assert "OCCUPATO_A_REDDITO" not in codes, f"PI-11 false positive: {safe}"
+
+    def test_pi3_pi6_pi7_drift4_canonical_shared_utils_delegation(self) -> None:
+        from case_lombardia_mcp.portals.base import (
+            ENERGY_CLASS_ORDER as PORTAL_APE_ORDER,
+        )
+        from case_lombardia_mcp.portals.base import (
+            normalize_energy_class,
+            parse_floor_info,
+        )
+        from case_lombardia_mcp.shared_utils import (
+            ENERGY_CLASS_ORDER as CANON_APE_ORDER,
+        )
+
+        assert PORTAL_APE_ORDER is CANON_APE_ORDER
+        assert normalize_floor("-1") == (-1.0, False)
+        assert parse_floor_info("-1") == (-1.0, False)
+        assert normalize_floor(True) == (None, False)
+        assert parse_floor_info(True) == (None, False)
+        assert normalize_floor("Attico con terrazzo") == (None, True)
+        assert parse_floor_info("Attico con terrazzo") == (None, True)
+        assert normalize_floor("Ammezzato") == (0.7, False)
+        assert parse_floor_info("Ammezzato") == (0.7, False)
+        assert normalize_floor("5 su 5") == (5.0, True)
+        assert parse_floor_info("5 su 5") == (5.0, True)
+
+        assert normalize_ape_class("A+") == "A2"
+        assert normalize_energy_class("A+") == "A2"
+        assert normalize_ape_class("Da redigere a cura del venditore") is None
+        assert normalize_energy_class("Da redigere a cura del venditore") is None
+
+        engine = DeduplicationEngine()
+        raw_l = _make_listing(floor_raw="5 su 5", floor_num=5.0, is_top_floor=False, ape_class="A+")
+        norm_l, _, _ = engine._normalize_listing_in_place(raw_l)
+        assert norm_l.floor_num == 5.0
+        assert norm_l.is_top_floor is True
+        assert norm_l.ape_class == "A2"
+
+    async def test_pi8_dedup_pagination_split_merge_and_initial_min_price(
+        self, db: Database, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+
+        # 1. Simultaneous split + merge MUST NOT steal surviving cluster data:
+        # Initially C1=[A] and C2=[C, D] (with shortlist on C2).
+        # Then split(C, D) + confirm(A, C) -> Group 0=[A, C] has candidate_cids=[C1, C2] and picks C1,
+        # while Group 1=[D] picks C2. C2 survives and MUST NOT be absorbed/deleted by C1!
+        la = _make_listing(
+            portal="immobiliare", portal_listing_id="sm-a", address_raw="Via Torino 21", price_eur=400_000.0
+        )
+        lc = _make_listing(
+            portal="casa",
+            portal_listing_id="sm-c",
+            address_raw="Via Roma 10",
+            lat=45.4750,
+            lon=9.2100,
+            price_eur=500_000.0,
+        )
+        ld = _make_listing(
+            portal="subito",
+            portal_listing_id="sm-d",
+            address_raw="Via Roma 10",
+            lat=45.4750,
+            lon=9.2100,
+            price_eur=505_000.0,
+        )
+        c_init = await engine.ingest_listings([la, lc, ld])
+        assert len(c_init) == 2
+
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        cid_a = by_pid["sm-a"].cluster_id
+        cid_cd = by_pid["sm-c"].cluster_id
+        assert cid_a is not None
+        assert cid_cd is not None
+        assert cid_a != cid_cd
+
+        svc = BuyerIntelligenceService(db)
+        await svc.save_to_shortlist(cid_cd, notes="Keep on D cluster")
+
+        await engine.set_user_match_override(by_pid["sm-c"].listing_id, by_pid["sm-d"].listing_id, "user_split")  # type: ignore[arg-type]
+        await engine.set_user_match_override(by_pid["sm-a"].listing_id, by_pid["sm-c"].listing_id, "user_confirmed")  # type: ignore[arg-type]
+
+        await engine.ingest_listings([la, lc, ld])
+        after = {x.portal_listing_id: x for x in await db.list_listings()}
+        assert after["sm-a"].cluster_id == cid_a
+        assert after["sm-c"].cluster_id == cid_a
+        assert after["sm-d"].cluster_id == cid_cd
+        assert await db.get_cluster(cid_cd, include_listings=False) is not None
+        sl_cd = await svc.get_shortlist_item(cid_cd)
+        assert sl_cd is not None
+        assert sl_cd.notes == "Keep on D cluster"
+
+        # 2. Pagination loads beyond a small page_size without silently dropping listings
+        orig_load = engine._load_all_listings
+
+        async def _small_page_load(**kwargs: object) -> list[Listing]:
+            kwargs["page_size"] = 2
+            return await orig_load(**kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(engine, "_load_all_listings", _small_page_load)
+        le = _make_listing(
+            portal="manual",
+            portal_listing_id="sm-e",
+            address_raw="Via Brera 5",
+            lat=45.4720,
+            lon=9.1880,
+            price_eur=620_000.0,
+        )
+        res_e = await engine.ingest_listings([le])
+        assert len(res_e) == 1
+        assert len(await db.list_listings(status="active", contract_type="sale")) == 4
+
+        # 3. Absorbed cluster initial_min_price preserved on merge when survivor had None
+        p_none = _make_listing(
+            portal="subito",
+            portal_listing_id="imp-1",
+            address_raw=None,
+            coord_precision="centroid",
+            lat=45.5100,
+            lon=9.1500,
+            price_eur=None,
+        )
+        p_init = _make_listing(
+            portal="casa",
+            portal_listing_id="imp-2",
+            address_raw=None,
+            coord_precision="centroid",
+            lat=45.5100,
+            lon=9.1500,
+            price_eur=480_000.0,
+        )
+        await engine.ingest_listings([p_none, p_init])
+        # Price drops on imp-2 from 480k to 440k (its cluster still has initial_min_price=480k)
+        p_drop = p_init.model_copy(update={"price_eur": 440_000.0})
+        await engine.ingest_listings([p_drop])
+        stored2 = {x.portal_listing_id: x for x in await db.list_listings()}
+        await engine.set_user_match_override(
+            stored2["imp-1"].listing_id,  # type: ignore[arg-type]
+            stored2["imp-2"].listing_id,  # type: ignore[arg-type]
+            "user_confirmed",
+        )
+        merged = await engine.ingest_listings([p_none, p_drop])
+        assert len(merged) == 1
+        assert merged[0].min_price_eur == 440_000.0
+        assert merged[0].initial_min_price == 480_000.0
+
+    def test_pi9_blocking_rejects_provincia_mismatch_and_unanchored_street(self) -> None:
+        engine = DeduplicationEngine()
+        a_mi = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="p9-1",
+            provincia="MI",
+            comune="Milano",
+            address_raw="Via Roma 10",
+            lat=None,
+            lon=None,
+            coord_precision="none",
+        )
+        b_bg = _make_listing(
+            portal="idealista",
+            portal_listing_id="p9-2",
+            provincia="BG",
+            comune=None,
+            address_raw="Via Roma 10",
+            lat=None,
+            lon=None,
+            coord_precision="none",
+        )
+        assert engine.passes_blocking(a_mi, b_bg) is False
+
+        # Even with close coordinates, distinct provinces must be rejected
+        a_mi_geo = a_mi.model_copy(update={"lat": 45.55, "lon": 9.50, "coord_precision": "exact"})
+        b_bg_geo = b_bg.model_copy(update={"lat": 45.55, "lon": 9.50, "coord_precision": "exact"})
+        assert engine.passes_blocking(a_mi_geo, b_bg_geo) is False
+
+        # Missing coords + missing comune + missing provincia -> street-only MUST NOT block-pass
+        no_geo_1 = a_mi.model_copy(update={"comune": None, "provincia": None})
+        no_geo_2 = b_bg.model_copy(update={"comune": None, "provincia": None})
+        assert engine.passes_blocking(no_geo_1, no_geo_2) is False
+
+        # Missing coords + one missing comune + SAME provincia + same street -> allowed
+        same_prov = b_bg.model_copy(update={"provincia": "MI", "comune": None})
+        assert engine.passes_blocking(a_mi, same_prov) is True
+
+    def test_pi12_pi13_financials_finite_overflow_safe_and_exact_irpef(self) -> None:
+        import math
+
+        # Overflow-safe French mortgage for huge term_years / tan_pct
+        pmt_huge = french_monthly_payment(200_000.0, 50.0, 1000)
+        assert math.isfinite(pmt_huge)
+        assert pmt_huge > 0
+
+        # NaN/inf rejected across all numeric inputs
+        for bad_kw in (
+            {"condo_fees_monthly": float("nan")},
+            {"renovation_capex_eur": float("inf")},
+            {"down_payment_pct": float("nan")},
+            {"down_payment_eur": float("nan")},
+            {"rendita_catastale": float("nan")},
+            {"sqm": float("nan")},
+            {"annual_energy_cost_eur": float("nan")},
+            {"agency_fee_pct": float("nan")},
+            {"net_monthly_income": float("nan")},
+            {"istruttoria_eur": float("nan")},
+            {"perizia_eur": float("nan")},
+            {"scoppio_incendio_eur": float("nan")},
+            {"maintenance_rate_pct": float("nan")},
+            {"tari_annual_eur": float("nan")},
+            {"imu_rate_pct": float("nan")},
+            {"comparable_monthly_rent_eur": float("nan")},
+        ):
+            with pytest.raises(ValueError, match="finite"):
+                calculate_tco_mortgage(price_eur=300_000.0, **bad_kw)  # type: ignore[arg-type]
+
+        # Exact per-year IRPEF schedule: 5-year mortgage has ZERO mortgage & ZERO IRPEF rebate in yrs 6..10
+        res_5yr = calculate_tco_mortgage(
+            price_eur=250_000.0,
+            prima_casa=True,
+            down_payment_pct=20.0,
+            base_tan_pct=4.0,
+            term_years=5,
+            condo_fees_monthly=0.0,
+            annual_energy_cost_eur=0.0,
+            maintenance_rate_pct=0.0,
+            tari_annual_eur=0.0,
+            comparable_monthly_rent_eur=1_200.0,
+        )
+        # Years 6..10 have zero ongoing non-mortgage costs, zero mortgage, and MUST have zero IRPEF rebate!
+        assert res_5yr.tco_10yr_eur == pytest.approx(res_5yr.tco_5yr_eur, abs=0.01)
+        assert res_5yr.buy_vs_rent is not None
+        assert res_5yr.buy_vs_rent["buy_unrecoverable_10yr_eur"] == pytest.approx(
+            res_5yr.buy_vs_rent["buy_unrecoverable_5yr_eur"], abs=0.01
+        )
+
+    async def test_pi21_drift2_drift6_scoring_and_shortlist(self, db: Database) -> None:
+        svc = BuyerIntelligenceService(db)
+
+        # DRIFT-6: saving nonexistent cluster raises ValueError instead of sqlite3.IntegrityError
+        with pytest.raises(ValueError, match="not found"):
+            await svc.save_to_shortlist("clu-does-not-exist")
+
+        await db.upsert_cluster(PropertyCluster(cluster_id="clu-pi21", comune="Milano"))
+
+        # PI-21: bool rejected as user_rating
+        with pytest.raises(ValueError, match="user_rating"):
+            await svc.save_to_shortlist("clu-pi21", user_rating=True)  # type: ignore[arg-type]
+
+        # PI-21: string note preserves existing checklist label
+        sl = await svc.save_to_shortlist(
+            "clu-pi21",
+            checklist_updates={"ape_valido": "Verificato CENED #9988"},
+        )
+        assert sl.visit_checklist["ape_valido"]["label"] == DEFAULT_ITALIAN_VISIT_CHECKLIST["ape_valido"]["label"]
+        assert sl.visit_checklist["ape_valido"]["note"] == "Verificato CENED #9988"
+
+        # DRIFT-2 / PI-21: financial_ctx.max_dti_pct fallback works on default profile
+        prof = build_default_profile(contract_type="sale")
+        assert prof.hard_rules["max_dti_pct"] is None
+        assert prof.financial_ctx["max_dti_pct"] == 33.0
+        tco = calculate_tco_mortgage(
+            price_eur=400_000.0,
+            down_payment_pct=20.0,
+            base_tan_pct=3.5,
+            term_years=25,
+            net_monthly_income=3_000.0,  # DTI > 50%
+        )
+        cl = PropertyCluster(cluster_id="clu-pi21", comune="Milano", min_price_eur=400_000.0)
+        sc_dti = svc.evaluate_cluster(cl, prof, EvaluationContext(tco_summary=tco))
+        assert sc_dti.passed_hard_rules is False
+        assert any("max_dti_pct" in r for r in sc_dti.failed_rules)
+
+        # PI-21: case-insensitive max_hydro_risk
+        prof.hard_rules["max_hydro_risk"] = "MODERATE"
+        sc_hydro = svc.evaluate_cluster(
+            cl,
+            prof,
+            EvaluationContext(hydro_hazard=HydroHazard(lat=45.46, lon=9.18, risk_tier="high")),
+        )
+        assert sc_hydro.passed_hard_rules is False
+        assert any("max_hydro_risk" in r for r in sc_hydro.failed_rules)
+
+        # PI-21: custom non-empty soft_weights does NOT inject omitted default weights
+        custom_prof = build_default_profile(contract_type="sale")
+        custom_prof.soft_weights = {"price_vs_omi": 100.0}
+        omi_ctx = EvaluationContext(omi_valuation=OmiValuation(semestre="2026/1", fair_price_ratio=0.80))
+        # price_vs_omi score for 0.80 is 100.0, while red_flags with penalty would lower score if injected
+        cl_with_flag = PropertyCluster(
+            cluster_id="clu-pi21-w",
+            comune="Milano",
+            red_flags=detect_red_flags(description="Riscaldamento centralizzato"),
+        )
+        sc_custom = svc.evaluate_cluster(cl_with_flag, custom_prof, omi_ctx)
+        assert sc_custom.passed_hard_rules is True
+        assert sc_custom.composite_score == 100.0
+
+    async def test_r2_2_newer_survivor_cluster_absorbs_older_initial_min_price(
+        self, db: Database
+    ) -> None:
+        """R2-2: Newer priced survivor absorbing an older priced cluster adopts its older initial_min_price."""
+        import sqlite3
+
+        engine = DeduplicationEngine(db=db)
+
+        # 1. Ingest newer priced listing FIRST so it gets smaller listing_id and becomes survivor on merge
+        newer_l = _make_listing(
+            portal="idealista",
+            portal_listing_id="r2-2-newer",
+            url="https://www.idealista.it/immobile/r2-2-newer/",
+            address_raw=None,
+            coord_precision="centroid",
+            price_eur=400_000.0,
+        )
+        new_clusters = await engine.ingest_listings([newer_l])
+        assert len(new_clusters) == 1
+        newer_cid = new_clusters[0].cluster_id
+        assert new_clusters[0].initial_min_price == pytest.approx(400_000.0)
+
+        # 2. Ingest older priced listing SECOND (e.g. historical import) and backdate its timestamps
+        older_l = _make_listing(
+            portal="subito",
+            portal_listing_id="r2-2-older",
+            url="https://www.subito.it/appartamenti/r2-2-older.htm",
+            address_raw=None,
+            coord_precision="centroid",
+            price_eur=480_000.0,
+        )
+        old_clusters = await engine.ingest_listings([older_l])
+        assert len(old_clusters) == 1
+        older_cid = old_clusters[0].cluster_id
+        assert newer_cid != older_cid
+        assert old_clusters[0].initial_min_price == pytest.approx(480_000.0)
+
+        old_ts = "2026-01-01T00:00:00+00:00"
+        conn = sqlite3.connect(db.db_path)
+        try:
+            conn.execute(
+                "UPDATE property_clusters SET earliest_seen_at = ? WHERE cluster_id = ?",
+                (old_ts, older_cid),
+            )
+            conn.execute(
+                "UPDATE listings SET first_seen_at = ? WHERE portal_listing_id = ?",
+                (old_ts, "r2-2-older"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 3. Confirm match so newer survivor cluster absorbs the older cluster
+        stored = await db.list_listings()
+        by_pid = {item.portal_listing_id: item.listing_id for item in stored}
+        older_lid = by_pid["r2-2-older"]
+        newer_lid = by_pid["r2-2-newer"]
+        assert older_lid is not None
+        assert newer_lid is not None
+        await engine.set_user_match_override(newer_lid, older_lid, "user_confirmed")
+
+        merged = await engine.ingest_listings([newer_l])
+        assert len(merged) == 1
+        assert merged[0].cluster_id == newer_cid
+
+        reloaded = await db.get_cluster(newer_cid, include_listings=False)
+        assert reloaded is not None
+        assert reloaded.earliest_seen_at == old_ts
+        assert reloaded.initial_min_price == pytest.approx(480_000.0)
+
+        # 4. Subsequent price drop on the surviving cluster must preserve 480_000 initial_min_price
+        dropped_newer = newer_l.model_copy(update={"price_eur": 385_000.0})
+        await engine.ingest_listings([dropped_newer])
+        after_drop = await db.get_cluster(newer_cid, include_listings=False)
+        assert after_drop is not None
+        assert after_drop.min_price_eur == pytest.approx(385_000.0)
+        assert after_drop.initial_min_price == pytest.approx(480_000.0)
+
 

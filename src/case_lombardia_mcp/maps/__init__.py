@@ -22,16 +22,16 @@ from case_lombardia_mcp.maps.osm import (
 from case_lombardia_mcp.maps.service import MapsService
 
 __all__ = [
-    "GoogleMapsClient",
-    "GoogleMapsUnavailableError",
-    "MapsService",
     "OVERPASS_MIRRORS",
-    "OpenMeteoClient",
-    "OsmClient",
     "PLACES_NEARBY_FIELD_MASK",
     "PLACES_NEARBY_RATINGS_FIELD_MASK",
     "PO_VALLEY_INVERSION_CAVEAT",
     "ROUTE_MATRIX_FIELD_MASK",
+    "GoogleMapsClient",
+    "GoogleMapsUnavailableError",
+    "MapsService",
+    "OpenMeteoClient",
+    "OsmClient",
     "build_overpass_query",
     "compute_quietness_score",
     "compute_walkability_score",
