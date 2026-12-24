@@ -100,6 +100,7 @@ from case_lombardia_mcp.shared_utils import (
     normalize_ape_class,
     normalize_floor,
     normalize_istat_code,
+    pick_arcgis_attr,
     seismic_to_tier,
     strip_accents,
 )
@@ -1327,6 +1328,639 @@ def test_r2_3_normalize_floor_range_vs_negative_floors(
 ) -> None:
     """R2-3: Floor ranges ('Piano 2 - 3', '1 - 2') parse as positive floors while negative floors remain negative."""
     assert normalize_floor(raw) == expected
+
+
+# ----------------------------------------------------------------------
+# Round 3 Core Deep Fix Tests (RED -> GREEN)
+# ----------------------------------------------------------------------
+
+
+def test_r3c16_lombardia_comuni_index_decodes_utf8_bom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3C-16: _lombardia_comuni_index decodes bundled CSV with utf-8-sig so BOM does not break headers."""
+    from case_lombardia_mcp import lombardia as lombardia_mod
+
+    bom_csv = (
+        "\ufeffcod_istat,comune,provincia,zona_sismica,ag_max,source_version\n"
+        "015146,Milano,MI,3,0.054655,test\n"
+        "017170,Salò,BS,2,0.161725,test\n"
+    ).encode("utf-8")
+    gz_bytes = gzip.compress(bom_csv)
+
+    class _FakeResource:
+        def joinpath(self, _name: str) -> _FakeResource:
+            return self
+
+        def read_bytes(self) -> bytes:
+            return gz_bytes
+
+    lombardia_mod._lombardia_comuni_index.cache_clear()
+    monkeypatch.setattr(lombardia_mod, "files", lambda _pkg: _FakeResource())
+    try:
+        assert lookup_lombardia_comune("Milano") == ("MI", "015146")
+        assert lookup_lombardia_comune("salo") == ("BS", "017170")
+    finally:
+        lombardia_mod._lombardia_comuni_index.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Piano 2° - 3°", (2.0, False)),
+        ("1° - 2°", (1.0, False)),
+        ("3° piano - 2 livelli", (3.0, False)),
+        ("Attico - 2 livelli", (None, True)),
+        ("Piano 2°-3°", (2.0, False)),
+        ("Piano 2° -3°", (2.0, False)),
+        ("-1", (-1.0, False)),
+        ("Piano -1", (-1.0, False)),
+        ("(-1)", (-1.0, False)),
+        ("Piano: -1", (-1.0, False)),
+        ("Piano:-1", (-1.0, False)),
+    ],
+)
+def test_r3c4_normalize_floor_duplex_and_attic_ranges(
+    raw: str, expected: tuple[float | None, bool]
+) -> None:
+    """R3C-4: Ordinal/multi-level floor ranges must not parse as negative basements."""
+    assert normalize_floor(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("G >= 175 kWh/m² anno", "G"),
+        ("G ≥ 175 kWh/m2a", "G"),
+        ("F - ≥ 160 kWh/m² anno", "F"),
+        ("A4 <= 15 kWh/m² anno", "A4"),
+        ("B < 45 kWh/m2a", "B"),
+        ("Da redigere a cura del venditore", None),
+    ],
+)
+def test_r3c5_normalize_ape_class_comparison_operators(
+    raw: str, expected: str | None
+) -> None:
+    """R3C-5: APE strings with >=, <=, ≥, ≤, <, > before kWh metric parse cleanly."""
+    assert normalize_ape_class(raw) == expected
+
+
+def test_r3c14_pick_arcgis_attr_null_shadowing_and_target_normalization() -> None:
+    """R3C-14: Null/None DB columns never shadow non-null aliases and targets are normalized."""
+    attrs = {
+        "CLASSE_FATTIBILITA": "Null",
+        "Classe fattibilità": "Classe 3",
+        "EFFETTI_SCENARIO": None,
+        "Effetti scenario": "  ",
+        "EFFETTI_LOC": "Amplificazione litologica",
+        "COD_ISTAT": 15146,
+    }
+    assert pick_arcgis_attr(attrs, "CLASSE_FATTIBILITA") == "Classe 3"
+    assert pick_arcgis_attr(attrs, "Classe fattibilità") == "Classe 3"
+    assert pick_arcgis_attr(attrs, "classe fattibilita") == "Classe 3"
+    assert pick_arcgis_attr(attrs, "EFFETTI_SCENARIO", "EFFETTI_LOC") == "Amplificazione litologica"
+    assert pick_arcgis_attr(attrs, "COD_ISTAT") == 15146
+    assert pick_arcgis_attr({"a": "<Null>", "A": "N/A"}, "a") is None
+
+
+def test_r3d2_r3d8_search_query_validation_and_cap_extraction() -> None:
+    """R3D-2 & R3D-8: SearchQuery validates coords/radius and Listing/PropertyCluster extract CAP."""
+    # Valid coordinates & radius
+    q_ok = SearchQuery(lat=45.4642, lon=9.1900, radius_m=1500)
+    assert q_ok.lat == pytest.approx(45.4642)
+    assert q_ok.lon == pytest.approx(9.1900)
+    assert q_ok.radius_m == 1500
+
+    # One-sided lat/lon
+    with pytest.raises(ValidationError, match="Both lat and lon"):
+        SearchQuery(lat=45.4642)
+    with pytest.raises(ValidationError, match="Both lat and lon"):
+        SearchQuery(lon=9.1900)
+
+    # Swapped / out-of-Lombardia / NaN / Inf coords
+    with pytest.raises(ValidationError, match="swapped"):
+        SearchQuery(lat=9.1900, lon=45.4642)
+    with pytest.raises(ValidationError, match="outside Lombardia"):
+        SearchQuery(lat=41.9028, lon=12.4964)
+    with pytest.raises(ValidationError):
+        SearchQuery(lat=float("nan"), lon=9.1900)
+    with pytest.raises(ValidationError):
+        SearchQuery(lat=45.4642, lon=float("inf"))
+
+    # Invalid radius_m (<= 0, bool, non-finite)
+    for bad_r in (0, -100, True, False):
+        with pytest.raises(ValidationError):
+            SearchQuery(radius_m=bad_r)  # type: ignore[arg-type]
+
+    # R3D-8: CAP extraction on Listing and PropertyCluster
+    l_with_cap = Listing(
+        portal="subito",
+        portal_listing_id="cap-1",
+        url="https://subito.it/cap-1",
+        address_raw="Via Torino 12, 20123 Milano",
+    )
+    assert l_with_cap.cap == "20123"
+
+    l_no_cap = Listing(
+        portal="subito",
+        portal_listing_id="cap-2",
+        url="https://subito.it/cap-2",
+        address_raw="Via Brera 10, Milano",
+    )
+    assert l_no_cap.cap is None
+
+    l_explicit_cap = Listing(
+        portal="subito",
+        portal_listing_id="cap-3",
+        url="https://subito.it/cap-3",
+        cap=" 20121 ",
+        address_raw="Via Brera 10",
+    )
+    assert l_explicit_cap.cap == "20121"
+
+    cl_from_addr = PropertyCluster(
+        cluster_id="c-cap-1",
+        canonical_address="Corso Garibaldi 45 - 24122 Bergamo",
+    )
+    assert cl_from_addr.cap == "24122"
+
+    cl_from_listings = PropertyCluster(
+        cluster_id="c-cap-2",
+        listings=[
+            Listing(
+                portal="immobiliare",
+                portal_listing_id="cap-mn",
+                url="https://immobiliare.it/cap-mn",
+                address_raw="Via Roma 1, 46100 Mantova MN",
+            )
+        ],
+    )
+    assert cl_from_listings.cap == "46100"
+
+
+@respx.mock
+async def test_r3c2_r3c3_r3c16_http_cache_key_redaction_and_timeout_validation(
+    db: Database, tmp_db_path: Path
+) -> None:
+    """R3C-2, R3C-3, R3C-16: cache key separation, quoted header & email redaction, timeout validation."""
+    # R3C-2: make_cache_key differentiates method, response_format, and non-sensitive headers
+    k_get_json = make_cache_key(
+        "p", "op", "https://api.example.com/x", method="GET", response_format="json"
+    )
+    k_post_json = make_cache_key(
+        "p", "op", "https://api.example.com/x", method="POST", response_format="json"
+    )
+    k_get_text = make_cache_key(
+        "p", "op", "https://api.example.com/x", method="GET", response_format="text"
+    )
+    assert len({k_get_json, k_post_json, k_get_text}) == 3
+
+    k_hdr_1 = make_cache_key(
+        "g",
+        "places",
+        "https://places.googleapis.com/v1/places:searchNearby",
+        method="POST",
+        response_format="json",
+        headers={"X-Goog-FieldMask": "places.displayName", "X-Goog-Api-Key": "SECRET_1"},
+    )
+    k_hdr_1_same = make_cache_key(
+        "g",
+        "places",
+        "https://places.googleapis.com/v1/places:searchNearby",
+        method="POST",
+        response_format="json",
+        headers={"x-goog-api-key": "SECRET_2", "x-goog-fieldmask": "places.displayName"},
+    )
+    k_hdr_2 = make_cache_key(
+        "g",
+        "places",
+        "https://places.googleapis.com/v1/places:searchNearby",
+        method="POST",
+        response_format="json",
+        headers={"X-Goog-FieldMask": "places.rating", "X-Goog-Api-Key": "SECRET_1"},
+    )
+    assert k_hdr_1 == k_hdr_1_same
+    assert k_hdr_1 != k_hdr_2
+
+    # End-to-end HttpClient cache isolation for method, format, and non-sensitive headers
+    settings = Settings(db_path=tmp_db_path)
+    route_get_json = respx.get(
+        "https://api.example.com/shared", headers={"Accept": "application/json", "X-Goog-FieldMask": "a"}
+    ).mock(return_value=httpx.Response(200, json={"kind": "get_a"}))
+    route_get_json_b = respx.get(
+        "https://api.example.com/shared", headers={"Accept": "application/json", "X-Goog-FieldMask": "b"}
+    ).mock(return_value=httpx.Response(200, json={"kind": "get_b"}))
+    route_post_json = respx.post("https://api.example.com/shared").mock(
+        return_value=httpx.Response(200, json={"kind": "post"})
+    )
+    route_get_text = respx.get(
+        "https://api.example.com/shared", headers={"Accept": "text/plain"}
+    ).mock(return_value=httpx.Response(200, text="plain-body"))
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as client:
+        assert not hasattr(client, "_timeout_s")
+        assert (
+            await client.get_json(
+                "https://api.example.com/shared",
+                headers={"X-Goog-FieldMask": "a", "X-Goog-Api-Key": "KEY_1"},
+                cache_provider="shared",
+                cache_operation="fetch",
+                cache_ttl_seconds=300,
+            )
+            == {"kind": "get_a"}
+        )
+        # Same field mask with different secret key hits cache
+        assert (
+            await client.get_json(
+                "https://api.example.com/shared",
+                headers={"X-Goog-FieldMask": "a", "X-Goog-Api-Key": "KEY_2"},
+                cache_provider="shared",
+                cache_operation="fetch",
+                cache_ttl_seconds=300,
+            )
+            == {"kind": "get_a"}
+        )
+        assert route_get_json.call_count == 1
+
+        # Different field mask misses cache
+        assert (
+            await client.get_json(
+                "https://api.example.com/shared",
+                headers={"X-Goog-FieldMask": "b"},
+                cache_provider="shared",
+                cache_operation="fetch",
+                cache_ttl_seconds=300,
+            )
+            == {"kind": "get_b"}
+        )
+        assert route_get_json_b.call_count == 1
+
+        # POST JSON on same URL/provider/op does not collide with GET JSON
+        assert (
+            await client.post_json(
+                "https://api.example.com/shared",
+                headers={"X-Goog-FieldMask": "a"},
+                cache_provider="shared",
+                cache_operation="fetch",
+                cache_ttl_seconds=300,
+            )
+            == {"kind": "post"}
+        )
+        assert route_post_json.call_count == 1
+
+        # GET text on same URL/provider/op does not collide with GET JSON
+        assert (
+            await client.get_text(
+                "https://api.example.com/shared",
+                headers={"Accept": "text/plain"},
+                cache_provider="shared",
+                cache_operation="fetch",
+                cache_ttl_seconds=300,
+            )
+            == "plain-body"
+        )
+        assert route_get_text.call_count == 1
+
+    # R3C-3: Quoted JSON/dict header redaction & URL query/fragment email preservation
+    dict_repr = "{'Authorization': 'Bearer SECRET_TOK_1', 'X-Goog-Api-Key': 'GKEY_999'}"
+    redacted_dict = redact_secrets(dict_repr)
+    assert "SECRET_TOK_1" not in redacted_dict
+    assert "GKEY_999" not in redacted_dict
+
+    json_repr = '{"x-api-key": "APIKEY_777", "proxy-authorization": "Basic dXNlcjpwYXNz"}'
+    redacted_json = redact_secrets(json_repr)
+    assert "APIKEY_777" not in redacted_json
+    assert "dXNlcjpwYXNz" not in redacted_json
+
+    assert redact_secrets("GET https://example.com?email=a@b.com") == "GET https://example.com?email=a@b.com"
+    assert redact_secrets("GET https://example.com#user@host") == "GET https://example.com#user@host"
+    assert (
+        redact_secrets("GET https://alice:pw@example.com?email=a@b.com")
+        == "GET https://example.com?email=a@b.com"
+    )
+
+    # R3C-16: timeout_s validation in HttpClient.__init__
+    for bad_timeout in (0, -1.5, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="timeout_s"):
+            HttpClient(settings=settings, timeout_s=bad_timeout)  # type: ignore[arg-type]
+
+
+async def test_r3_db_fixes_removed_at_top_floor_price_drops_istat_ckan_red_flags_and_stats(
+    db: Database,
+) -> None:
+    """R3C-10, R3C-11, R3C-15, R3D-7, R3D-9, R3P-1, R3T-4: comprehensive DB round-3 fixes."""
+    # R3C-10: upsert_listing sets removed_at on INSERT and UPDATE for removed/expired, preserves existing
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-r3", comune="Salò", provincia="BS", is_top_floor=True))
+    lid_rem = await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="r3-ins-rem",
+            url="https://subito.it/r3-ins-rem",
+            cluster_id="c-r3",
+            status="removed",
+            comune="Salò",
+            provincia="BS",
+        )
+    )
+    raw_ins_rem = await db.get_listing_by_portal_id("subito", "r3-ins-rem")
+    assert raw_ins_rem is not None
+    assert raw_ins_rem["removed_at"] is not None
+    first_removed_at = raw_ins_rem["removed_at"]
+
+    # Re-upserting as removed preserves original removed_at
+    await asyncio.sleep(0.01)
+    await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="r3-ins-rem",
+            url="https://subito.it/r3-ins-rem",
+            cluster_id="c-r3",
+            status="removed",
+            comune="Salò",
+            provincia="BS",
+        )
+    )
+    raw_ins_rem2 = await db.get_listing_by_portal_id("subito", "r3-ins-rem")
+    assert raw_ins_rem2 is not None
+    assert raw_ins_rem2["removed_at"] == first_removed_at
+
+    # mark_listing_removed preserves existing removed_at & normalizes portal
+    await asyncio.sleep(0.01)
+    assert await db.mark_listing_removed(portal="  SUBITO ", portal_listing_id="r3-ins-rem", status="expired") is True
+    raw_ins_rem3 = await db.get_listing_by_portal_id("subito", "r3-ins-rem")
+    assert raw_ins_rem3 is not None
+    assert raw_ins_rem3["status"] == "expired"
+    assert raw_ins_rem3["removed_at"] == first_removed_at
+
+    # Updating active -> expired via upsert_listing sets removed_at
+    lid_act = await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="r3-act-exp",
+            url="https://immobiliare.it/r3-act-exp",
+            cluster_id="c-r3",
+            status="active",
+            comune="Salò",
+            provincia="BS",
+            floor_raw="Attico",
+            is_top_floor=True,
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="r3-act-exp",
+            url="https://immobiliare.it/r3-act-exp",
+            cluster_id="c-r3",
+            status="expired",
+            comune="Salò",
+            provincia="BS",
+        )
+    )
+    raw_exp = await db.get_listing_by_portal_id("immobiliare", "r3-act-exp")
+    assert raw_exp is not None
+    assert raw_exp["removed_at"] is not None
+
+    # R3C-11: is_top_floor preserved on partial update lacking floor info, updated on explicit floor info
+    l_partial = await db.get_listing(lid_act)
+    assert l_partial is not None
+    assert l_partial.is_top_floor is True
+
+    await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="r3-act-exp",
+            url="https://immobiliare.it/r3-act-exp",
+            cluster_id="c-r3",
+            status="active",
+            comune="Salò",
+            provincia="BS",
+            floor_raw="2° piano",
+            floor_num=2.0,
+            is_top_floor=False,
+        )
+    )
+    l_corrected = await db.get_listing(lid_act)
+    assert l_corrected is not None
+    assert l_corrected.is_top_floor is False
+
+    # Same R3C-11 guard for upsert_cluster
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-r3", comune="Salò", provincia="BS", is_top_floor=False))
+    cl_preserved = await db.get_cluster("c-r3", include_listings=False)
+    assert cl_preserved is not None
+    assert cl_preserved.is_top_floor is True
+
+    await db.upsert_cluster(
+        PropertyCluster(cluster_id="c-r3", comune="Salò", provincia="BS", floor_num=2.0, is_top_floor=False)
+    )
+    cl_corrected = await db.get_cluster("c-r3", include_listings=False)
+    assert cl_corrected is not None
+    assert cl_corrected.is_top_floor is False
+
+    # R3P-1: _row_to_cluster hydrates PropertyCluster.red_flags from active listings in severity order
+    rf_med = RedFlag(code="CENTRAL_HEATING", category="costs", severity="MEDIUM", matched_phrase="centralizzato")
+    rf_crit = RedFlag(code="ASTA_GIUDIZIARIA", category="legal", severity="CRITICAL", matched_phrase="asta")
+    rf_high = RedFlag(code="NUDA_PROPRIETA", category="legal", severity="HIGH", matched_phrase="nuda proprieta")
+    rf_info = RedFlag(code="REMOVED_ONLY", category="misc", severity="INFO", matched_phrase="removed")
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-rf", comune="Milano", provincia="MI"))
+    await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="rf-1",
+            url="https://subito.it/rf-1",
+            cluster_id="c-rf",
+            status="active",
+            comune="Milano",
+            provincia="MI",
+            red_flags=[rf_med, rf_crit],
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="rf-2",
+            url="https://immobiliare.it/rf-2",
+            cluster_id="c-rf",
+            status="active",
+            comune="Milano",
+            provincia="MI",
+            red_flags=[rf_crit, rf_high],
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            portal="casa",
+            portal_listing_id="rf-3",
+            url="https://casa.it/rf-3",
+            cluster_id="c-rf",
+            status="removed",
+            comune="Milano",
+            provincia="MI",
+            red_flags=[rf_info],
+        )
+    )
+    loaded_rf_cluster = await db.get_cluster("c-rf", include_listings=True)
+    assert loaded_rf_cluster is not None
+    assert [rf.code for rf in loaded_rf_cluster.red_flags] == [
+        "ASTA_GIUDIZIARIA",
+        "NUDA_PROPRIETA",
+        "CENTRAL_HEATING",
+    ]
+    listed_rf_clusters = await db.list_clusters(comune="Milano", include_listings=True)
+    c_rf_from_list = next(c for c in listed_rf_clusters if c.cluster_id == "c-rf")
+    assert [rf.code for rf in c_rf_from_list.red_flags] == [
+        "ASTA_GIUDIZIARIA",
+        "NUDA_PROPRIETA",
+        "CENTRAL_HEATING",
+    ]
+
+    # R3C-15: list_price_drops deterministic snapshot_id DESC tie-breaker + SQL filters
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-mi-rent", contract_type="rent", comune="Milano", provincia="MI"))
+    lid_mi_rent = await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="mi-rent-1",
+            url="https://subito.it/mi-rent-1",
+            cluster_id="c-mi-rent",
+            contract_type="rent",
+            comune="Milano",
+            provincia="MI",
+            price_eur=1200.0,
+        )
+    )
+    same_ts = "2026-06-01T12:00:00+00:00"
+    def _insert_tied_snapshots(conn: sqlite3.Connection) -> tuple[int, int, int]:
+        c1 = conn.execute(
+            """
+            INSERT INTO listing_snapshots (
+                listing_id, observed_at, price_eur, prev_price_eur,
+                price_delta_eur, price_delta_pct, condo_fees_monthly, status, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (lid_act, same_ts, 280000.0, 300000.0, -20000.0, -6.67, None, "active", None),
+        )
+        c2 = conn.execute(
+            """
+            INSERT INTO listing_snapshots (
+                listing_id, observed_at, price_eur, prev_price_eur,
+                price_delta_eur, price_delta_pct, condo_fees_monthly, status, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (lid_act, same_ts, 260000.0, 280000.0, -20000.0, -7.14, None, "active", None),
+        )
+        c3 = conn.execute(
+            """
+            INSERT INTO listing_snapshots (
+                listing_id, observed_at, price_eur, prev_price_eur,
+                price_delta_eur, price_delta_pct, condo_fees_monthly, status, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (lid_mi_rent, "2026-06-02T12:00:00+00:00", 1200.0, 1400.0, -200.0, -14.29, None, "active", None),
+        )
+        return int(c1.lastrowid), int(c2.lastrowid), int(c3.lastrowid)
+
+    sid1, sid2, sid3 = await db._run_write(_insert_tied_snapshots)
+    salo_drops = await db.list_price_drops(comune="SALÒ", provincia="Brescia", contract_type="sale")
+    assert [d["snapshot_id"] for d in salo_drops] == [sid2, sid1]
+    price_filtered = await db.list_price_drops(comune="salo", min_price=270000.0, max_price=290000.0)
+    assert [d["snapshot_id"] for d in price_filtered] == [sid1]
+    rent_drops = await db.list_price_drops(provincia="MI", contract_type="rent", max_price=1500.0)
+    assert [d["snapshot_id"] for d in rent_drops] == [sid3]
+    assert lid_rem > 0
+
+    # R3C-15 & R3D-7: replace_omi_quotations normalizes codice_istat
+    await db.replace_omi_quotations(
+        "20261",
+        [
+            {
+                "codice_catastale": "F205",
+                "codice_istat": "15146",
+                "comune": "Milano",
+                "provincia": "MI",
+                "zona": "B12",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+            },
+            {
+                "codice_catastale": "H717",
+                "codice_istat": "03017170",
+                "comune": "Salò",
+                "provincia": "BS",
+                "zona": "B1",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+            },
+            {
+                "codice_catastale": "A794",
+                "codice_istat": "000000",
+                "comune": "Bergamo",
+                "provincia": "BG",
+                "zona": "B1",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+            },
+        ],
+    )
+    q_mi = await db.query_omi_quotations(codice_catastale="F205")
+    q_bs = await db.query_omi_quotations(comune="SALÒ")
+    q_bg = await db.query_omi_quotations(codice_catastale="A794")
+    assert q_mi[0]["codice_istat"] == "015146"
+    assert q_bs[0]["codice_istat"] == "017170"
+    assert q_bg[0]["codice_istat"] is None
+
+    # R3T-4: replace_omi_zones_for_province("MI") atomically clears stale omi_zones:F205_ckan
+    poly = {"type": "Polygon", "coordinates": [[[9.17, 45.45], [9.21, 45.45], [9.21, 45.48], [9.17, 45.48], [9.17, 45.45]]]}
+    await db.replace_omi_zones_for_comune(
+        "F205",
+        "MI",
+        "20261",
+        [{"codice_catastale": "F205", "zona": "B12", "min_lat": 45.45, "max_lat": 45.48, "min_lon": 9.17, "max_lon": 9.21, "geometry_json": poly}],
+        meta_key="omi_zones:F205_ckan",
+    )
+    assert await db.get_dataset_meta("omi_zones:F205_ckan") is not None
+
+    # Loading another province (BG) must NOT clear omi_zones:F205_ckan
+    await db.replace_omi_zones_for_province(
+        "BG",
+        "20261",
+        [{"codice_catastale": "A794", "zona": "B1", "min_lat": 45.68, "max_lat": 45.71, "min_lon": 9.65, "max_lon": 9.69, "geometry_json": poly}],
+    )
+    assert await db.get_dataset_meta("omi_zones:F205_ckan") is not None
+
+    # Loading full MI atomically deletes omi_zones:F205_ckan
+    await db.replace_omi_zones_for_province(
+        "MI",
+        "20261",
+        [{"codice_catastale": "F205", "zona": "B12", "min_lat": 45.45, "max_lat": 45.48, "min_lon": 9.17, "max_lon": 9.21, "geometry_json": poly}],
+    )
+    assert await db.get_dataset_meta("omi_zones:F205_ckan") is None
+    assert (await db.get_dataset_meta("omi_zones:MI"))["value"] == "20261"
+
+    # R3D-9: list_loaded_omi_provinces matches get_db_stats & clear_expired_cache works
+    provs = await db.list_loaded_omi_provinces()
+    assert provs == ["BG", "MI"]
+    stats = await db.get_db_stats()
+    assert stats["loaded_omi_provinces"] == provs
+
+    await db.set_cache("r3-live", "p", "op", {"v": 1}, ttl_seconds=3600)
+    await db.set_cache("r3-exp", "p", "op", {"v": 2}, ttl_seconds=-5)
+    # Re-insert expired without triggering set_cache cleanup of other expired rows
+    await db._run_write(
+        lambda conn: conn.execute(
+            """
+            INSERT OR REPLACE INTO api_cache (cache_key, provider, operation, response_json, created_at, expires_at)
+            VALUES ('r3-exp-2', 'p', 'op', '{}', '2020-01-01T00:00:00+00:00', '2020-01-01T00:01:00+00:00')
+            """
+        )
+    )
+    deleted = await db.clear_expired_cache()
+    assert deleted >= 1
+    assert await db.get_cache("r3-exp-2") is None
+    assert await db.get_cache("r3-live") == {"v": 1}
+
 
 
 

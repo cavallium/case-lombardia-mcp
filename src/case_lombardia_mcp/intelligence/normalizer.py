@@ -246,9 +246,6 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     return (street_part or None), civic_norm
 
 
-normalize_street = normalize_address
-
-
 def normalize_agency_name(raw: str | None) -> str | None:
     """Normalize an Italian real-estate agency name for dedup & same-agency checks."""
     if not raw:
@@ -268,7 +265,6 @@ __all__ = [
     "normalize_agency_name",
     "normalize_ape_class",
     "normalize_floor",
-    "normalize_street",
     "normalize_text",
     "strip_accents",
     "tokenize_italian",

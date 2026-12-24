@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from case_lombardia_mcp.geo_math import validate_lombardia_coords
+
+_ITALIAN_CAP_RE = re.compile(r"(?<![0-9A-Za-z._/-])([0-9]{5})(?![0-9A-Za-z._/-])")
+
+
+def _extract_italian_cap(text: str | None) -> str | None:
+    if not text:
+        return None
+    match = _ITALIAN_CAP_RE.search(text)
+    if not match:
+        return None
+    cap = match.group(1)
+    return None if cap == "00000" else cap
 
 PortalName = Literal["subito", "immobiliare", "idealista", "casa", "manual"]
 ContractType = Literal["sale", "rent"]
@@ -91,6 +107,7 @@ class Listing(BaseModel):
     comune: str | None = None
     istat_code: str | None = None
     quartiere: str | None = None
+    cap: str | None = None
     address_raw: str | None = None
     lat: float | None = None
     lon: float | None = None
@@ -101,6 +118,15 @@ class Listing(BaseModel):
     photos: list[str] = Field(default_factory=list)
     red_flags: list[RedFlag] = Field(default_factory=list)
     raw_payload: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _populate_cap(self) -> Listing:
+        if self.cap is not None:
+            cleaned = self.cap.strip()
+            self.cap = cleaned or None
+        if self.cap is None and self.address_raw:
+            self.cap = _extract_italian_cap(self.address_raw)
+        return self
 
     @property
     def price_per_sqm(self) -> float | None:
@@ -152,6 +178,29 @@ class SearchQuery(BaseModel):
     limit: int = Field(default=30, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
+    @field_validator("lat", "lon", "radius_m", mode="before")
+    @classmethod
+    def _reject_bool_numeric(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError(f"Expected numeric value, got boolean {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_geo_and_radius(self) -> SearchQuery:
+        if (self.lat is None) != (self.lon is None):
+            raise ValueError("Both lat and lon must be provided together.")
+        if self.lat is not None and self.lon is not None:
+            validate_lombardia_coords(self.lat, self.lon)
+        if self.radius_m is not None and (
+            isinstance(self.radius_m, bool)
+            or not math.isfinite(self.radius_m)
+            or self.radius_m <= 0
+        ):
+            raise ValueError(
+                f"radius_m must be a finite positive integer, got {self.radius_m!r}"
+            )
+        return self
+
 
 class PropertyCluster(BaseModel):
     """Deduplicated canonical property aggregating cross-portal and multi-agency listings."""
@@ -195,6 +244,21 @@ class PropertyCluster(BaseModel):
     relisting_history: list[dict[str, Any]] = Field(default_factory=list)
     possible_duplicates: list[dict[str, Any]] = Field(default_factory=list)
     red_flags: list[RedFlag] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _populate_cap(self) -> PropertyCluster:
+        if self.cap is not None:
+            cleaned = self.cap.strip()
+            self.cap = cleaned or None
+        if self.cap is None and self.canonical_address:
+            self.cap = _extract_italian_cap(self.canonical_address)
+        if self.cap is None and self.listings:
+            for item in self.listings:
+                candidate = item.cap or _extract_italian_cap(item.address_raw)
+                if candidate:
+                    self.cap = candidate
+                    break
+        return self
 
 
 class PortalSearchResult(BaseModel):

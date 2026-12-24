@@ -34,6 +34,7 @@ from case_lombardia_mcp.portals.base import (
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_positive_number,
     slugify_location,
 )
 from case_lombardia_mcp.shared_utils import fold_italian
@@ -185,6 +186,23 @@ def _feature_bool(feature: dict[str, Any]) -> bool | None:
     return None
 
 
+def _feature_number(
+    key: str | None, val: str | None, *, positive_only: bool = False
+) -> float | None:
+    parser = parse_positive_number if positive_only else parse_italian_number
+    parsed = parser(key)
+    if parsed is not None:
+        return parsed
+    return parser(val)
+
+
+def _feature_int(key: str | None, val: str | None) -> int | None:
+    parsed = parse_italian_int(key)
+    if parsed is not None:
+        return parsed
+    return parse_italian_int(val)
+
+
 def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     """Parse a single Subito Hades ad JSON object (including all 19 observed features[]) into Listing."""
     urn = str(ad.get("urn") or ad.get("id") or "").strip()
@@ -280,15 +298,15 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
             uri = str(feat.get("uri") or "").strip().lower()
             key, val = _feature_first(feat)
             if uri == "/price":
-                price_eur = parse_italian_number(key if key is not None else val)
+                price_eur = _feature_number(key, val, positive_only=True)
             elif uri == "/condo_fees":
-                condo_fees_monthly = parse_italian_number(key if key is not None else val)
+                condo_fees_monthly = _feature_number(key, val, positive_only=False)
             elif uri == "/size":
-                sqm = parse_italian_number(key if key is not None else val)
+                sqm = _feature_number(key, val, positive_only=True)
             elif uri == "/room":
-                rooms = parse_italian_int(key if key is not None else val)
+                rooms = _feature_int(key, val)
             elif uri == "/bathrooms":
-                bathrooms = parse_italian_int(key if key is not None else val)
+                bathrooms = _feature_int(key, val)
             elif uri == "/floor":
                 floor_raw = val or key
                 floor_num, floor_top = parse_floor_info(val or key)

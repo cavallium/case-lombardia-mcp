@@ -72,7 +72,9 @@ class OpenMeteoClient:
             cache_provider="open_meteo",
             cache_operation="air_quality",
             cache_ttl_seconds=AQI_CACHE_TTL_S,
-            cache_validator=lambda d: isinstance(d, dict) and "current" in d and not d.get("error"),
+            cache_validator=lambda d: (
+                isinstance(d, dict) and isinstance(d.get("current"), dict) and not d.get("error")
+            ),
         )
         current = data.get("current") if isinstance(data, Mapping) else None
         if not isinstance(current, Mapping):
@@ -120,7 +122,9 @@ class OpenMeteoClient:
             cache_provider="open_meteo",
             cache_operation="solar",
             cache_ttl_seconds=SOLAR_CACHE_TTL_S,
-            cache_validator=lambda d: isinstance(d, dict) and "daily" in d and not d.get("error"),
+            cache_validator=lambda d: (
+                isinstance(d, dict) and isinstance(d.get("daily"), dict) and not d.get("error")
+            ),
         )
         daily = data.get("daily") if isinstance(data, Mapping) else None
         if not isinstance(daily, Mapping):
@@ -164,7 +168,11 @@ class OpenMeteoClient:
             cache_operation="elevation",
             cache_ttl_seconds=ELEVATION_CACHE_TTL_S,
             cache_validator=lambda d: (
-                isinstance(d, dict) and isinstance(d.get("elevation"), list) and not d.get("error")
+                isinstance(d, dict)
+                and isinstance(d.get("elevation"), list)
+                and len(d["elevation"]) > 0
+                and d["elevation"][0] is not None
+                and not d.get("error")
             ),
         )
         elevations = data.get("elevation") if isinstance(data, Mapping) else None
@@ -203,7 +211,7 @@ class OpenMeteoClient:
                 cache_operation="radon_l12",
                 cache_ttl_seconds=RADON_CACHE_TTL_S,
                 cache_validator=lambda d: (
-                    isinstance(d, dict) and "error" not in d and "results" in d
+                    isinstance(d, dict) and "error" not in d and isinstance(d.get("results"), list)
                 ),
                 allow_text_plain_json=True,
             )

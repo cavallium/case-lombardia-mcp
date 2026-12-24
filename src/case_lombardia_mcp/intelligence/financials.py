@@ -23,8 +23,8 @@ def french_monthly_payment(principal: float, tan_pct: float, term_years: int) ->
         raise ValueError(f"principal must be finite and >= 0, got {principal}")
     if isinstance(tan_pct, bool) or not math.isfinite(tan_pct) or tan_pct < 0:
         raise ValueError(f"tan_pct must be finite and >= 0, got {tan_pct}")
-    if isinstance(term_years, bool) or term_years <= 0:
-        raise ValueError(f"term_years must be > 0, got {term_years}")
+    if isinstance(term_years, bool) or not isinstance(term_years, int) or term_years <= 0:
+        raise ValueError(f"term_years must be a positive int, got {term_years!r}")
 
     if principal == 0.0:
         return 0.0
@@ -217,10 +217,14 @@ def calculate_tco_mortgage(
     _validate_finite_non_neg("tari_annual_eur", tari_annual_eur)
     _validate_finite_non_neg("imu_rate_pct", imu_rate_pct)
     _validate_finite_non_neg("comparable_monthly_rent_eur", comparable_monthly_rent_eur)
-    if isinstance(term_years, bool):
+    if isinstance(term_years, bool) or not isinstance(term_years, int):
         raise ValueError(f"term_years must be an int, got {term_years!r}")
-    if isinstance(deposit_months, bool) or deposit_months < 0:
-        raise ValueError(f"deposit_months must be >= 0, got {deposit_months!r}")
+    if (
+        isinstance(deposit_months, bool)
+        or not isinstance(deposit_months, int)
+        or not (0 <= deposit_months <= 24)
+    ):
+        raise ValueError(f"deposit_months must be an int between 0 and 24, got {deposit_months!r}")
 
     energy_yr = _estimate_annual_energy(
         annual_energy_cost_eur=annual_energy_cost_eur,
@@ -293,8 +297,10 @@ def calculate_tco_mortgage(
         down_pmt = round(price_eur * (down_payment_pct / 100.0), 2)
 
     loan_amount = round(max(0.0, price_eur - down_pmt), 2)
-    if loan_amount > 0 and term_years <= 0:
-        raise ValueError(f"term_years must be > 0 when loan_amount > 0, got {term_years}")
+    if loan_amount > 0 and not (1 <= term_years <= 100):
+        raise ValueError(
+            f"term_years must be an int between 1 and 100 when loan_amount > 0, got {term_years!r}"
+        )
 
     eff_prima = prima_casa and not is_luxury
     if prima_casa and is_luxury:
@@ -341,9 +347,12 @@ def calculate_tco_mortgage(
     if agency_total > 0:
         upfront["agency_fee_incl_iva"] = agency_total
         if eff_prima:
+            max_agency_credit = round(IRPEF_AGENCY_CAP_EUR * IRPEF_DEDUCTION_RATE)
+            cap_fmt = f"{int(IRPEF_AGENCY_CAP_EUR):,}".replace(",", ".")
+            pct_fmt = round(IRPEF_DEDUCTION_RATE * 100)
             warnings.append(
-                "Nota IRPEF prima casa: detrazione 19% sulle provvigioni agenzia fino a €1.000 "
-                "(credito massimo €190)."
+                f"Nota IRPEF prima casa: detrazione {pct_fmt}% sulle provvigioni agenzia "
+                f"fino a €{cap_fmt} (credito massimo €{max_agency_credit})."
             )
 
     # Notary
@@ -442,7 +451,19 @@ def calculate_tco_mortgage(
             eff_rendita = valore_catastale / 126.0
         else:
             eff_rendita = (price_eur * 0.45) / 126.0
-        imu_yr = round(eff_rendita * 1.05 * 160.0 * (imu_rate_pct / 100.0), 2)
+        if prima_casa and is_luxury:
+            # L. 160/2019 art. 1 commi 748-749: luxury abitazione principale (A/1, A/8, A/9)
+            # caps IMU rate at 0.6% with mandatory €200 annual detrazione.
+            eff_imu_rate = min(imu_rate_pct, 0.6)
+            raw_imu = eff_rendita * 1.05 * 160.0 * (eff_imu_rate / 100.0)
+            imu_yr = round(max(0.0, raw_imu - 200.0), 2)
+            warnings.append(
+                f"IMU abitazione principale di lusso (A/1, A/8, A/9 — L. 160/2019): "
+                f"aliquota calmierata al {eff_imu_rate:.2f}% (tetto 0,60%) con detrazione "
+                "fissa di €200/anno."
+            )
+        else:
+            imu_yr = round(eff_rendita * 1.05 * 160.0 * (imu_rate_pct / 100.0), 2)
 
     monthly_breakdown = {
         "mortgage_monthly": round(base_monthly, 2),
@@ -456,6 +477,7 @@ def calculate_tco_mortgage(
     monthly_all_in = round(sum(monthly_breakdown.values()), 2)
 
     non_mortgage_yr = condo_fees_monthly * 12.0 + energy_yr + maintenance_yr + tari_yr + imu_yr
+    owner_exclusive_ongoing_yr = maintenance_yr + imu_yr
 
     def _tco_for_years(horizon_yr: int) -> float:
         mtg_months = min(horizon_yr, term_years) * 12 if loan_amount > 0 else 0
@@ -472,7 +494,7 @@ def calculate_tco_mortgage(
             upfront_sunk_eur=total_upfront,
             annual_interests=annual_interests,
             eff_prima=eff_prima,
-            ongoing_non_mortgage_yr=non_mortgage_yr,
+            ongoing_non_mortgage_yr=owner_exclusive_ongoing_yr,
             comparable_monthly_rent_eur=comparable_monthly_rent_eur,
         )
 

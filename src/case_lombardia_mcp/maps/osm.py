@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import time
 from collections.abc import Mapping, Sequence
@@ -29,6 +30,8 @@ from case_lombardia_mcp.models import (
     GeoPoint,
     NeighborhoodAudit,
 )
+
+logger = logging.getLogger(__name__)
 
 NOMINATIM_BASE_URL = "https://nominatim.openstreetmap.org"
 VALHALLA_BASE_URL = "https://valhalla1.openstreetmap.de"
@@ -377,22 +380,133 @@ def build_overpass_query(lat: float, lon: float, radius_m: int, timeout_s: int =
         '  node["amenity"~"^(pharmacy|school|kindergarten|hospital|clinic|doctors|charging_station)$"];\n'
         '  node["amenity"~"^(bar|pub|nightclub|biergarten)$"];\n'
         '  node["power"="substation"];\n'
-        '  relation["leisure"~"^(park|garden)$"];\n'
         ");\n"
         "out tags center;\n"
         "(\n"
         '  way["shop"="supermarket"];\n'
         '  way["amenity"~"^(school|hospital)$"];\n'
         '  way["leisure"~"^(park|garden|playground)$"];\n'
+        '  relation["leisure"~"^(park|garden)$"];\n'
         '  way["highway"="cycleway"];\n'
         '  way["highway"~"^(motorway|motorway_link|trunk|trunk_link|primary)$"];\n'
         '  way["railway"~"^(rail|light_rail|tram)$"];\n'
         '  way["landuse"~"^(industrial|railway|landfill|quarry)$"];\n'
+        '  relation["landuse"~"^(industrial|railway|landfill|quarry)$"];\n'
         '  way["power"="line"];\n'
         '  way["power"="substation"];\n'
         ");\n"
         "out tags geom;"
     )
+
+
+def _has_overpass_error_remark(payload: Mapping[str, Any]) -> str | None:
+    """Return stripped Overpass remark string when present (Overpass runtime error/timeout)."""
+    remark = payload.get("remark")
+    if isinstance(remark, str):
+        cleaned = remark.strip()
+        return cleaned if cleaned else None
+    if remark:
+        return str(remark)
+    return None
+
+
+def _is_area_element(tags: Mapping[str, Any] | None) -> bool:
+    """Return True only when OSM tags represent an area/polygon, never linear roads/rails/lines."""
+    if not isinstance(tags, Mapping):
+        return False
+    highway = str(tags.get("highway") or "").strip().lower()
+    railway = str(tags.get("railway") or "").strip().lower()
+    power = str(tags.get("power") or "").strip().lower()
+    if highway or railway or power == "line":
+        return False
+    area_tag = str(tags.get("area") or "").strip().lower()
+    if area_tag == "no":
+        return False
+    return bool(
+        tags.get("landuse")
+        or tags.get("leisure")
+        or tags.get("shop")
+        or tags.get("amenity")
+        or power == "substation"
+        or area_tag == "yes"
+    )
+
+
+def _parse_geom_vertex(pt: Any) -> tuple[float, float] | None:
+    if pt is None:
+        return None
+    try:
+        if isinstance(pt, Mapping):
+            lat_v = float(pt["lat"])
+            lon_v = float(pt["lon"])
+        elif isinstance(pt, Sequence) and not isinstance(pt, (str, bytes)) and len(pt) >= 2:
+            lat_v = float(pt[0])
+            lon_v = float(pt[1])
+        else:
+            return None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat_v) and math.isfinite(lon_v)):
+        return None
+    return lat_v, lon_v
+
+
+def _extract_geom_segments(
+    geom: Sequence[Any],
+) -> tuple[list[list[tuple[float, float]]], bool]:
+    """Split Overpass geometry into contiguous valid vertex runs, tracking dropped/None vertices."""
+    segments: list[list[tuple[float, float]]] = []
+    current: list[tuple[float, float]] = []
+    had_invalid = False
+    for pt in geom:
+        parsed = _parse_geom_vertex(pt)
+        if parsed is None:
+            had_invalid = True
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(parsed)
+    if current:
+        segments.append(current)
+    return segments, had_invalid
+
+
+def _collect_closed_rings(
+    intact_ways: Sequence[list[tuple[float, float]]],
+) -> list[list[tuple[float, float]]]:
+    """Collect already-closed rings and greedily stitch open ways into closed multipolygon rings."""
+    closed: list[list[tuple[float, float]]] = []
+    open_ways: list[list[tuple[float, float]]] = []
+    for way in intact_ways:
+        if len(way) >= 4 and way[0] == way[-1]:
+            closed.append(way)
+        elif len(way) >= 2:
+            open_ways.append(list(way))
+
+    while open_ways:
+        chain = open_ways.pop(0)
+        progressed = True
+        while progressed and chain[0] != chain[-1]:
+            progressed = False
+            for idx, cand in enumerate(open_ways):
+                if cand[0] == chain[-1]:
+                    chain.extend(cand[1:])
+                elif cand[-1] == chain[-1]:
+                    chain.extend(reversed(cand[:-1]))
+                elif cand[-1] == chain[0]:
+                    chain = cand[:-1] + chain
+                elif cand[0] == chain[0]:
+                    chain = list(reversed(cand[1:])) + chain
+                else:
+                    continue
+                open_ways.pop(idx)
+                progressed = True
+                break
+        if len(chain) >= 4 and chain[0] == chain[-1]:
+            closed.append(chain)
+
+    return closed
 
 
 def _extract_element_coords(element: Mapping[str, Any]) -> tuple[float, float] | None:
@@ -411,23 +525,72 @@ def _extract_element_coords(element: Mapping[str, Any]) -> tuple[float, float] |
 
 
 def _element_distance_m(lat: float, lon: float, element: Mapping[str, Any]) -> float | None:
-    """Compute shortest distance from (lat, lon) to an Overpass element using geometry when present."""
+    """Compute shortest distance from (lat, lon) to an Overpass node/way/relation using geometry."""
+    raw_tags = element.get("tags")
+    is_area = _is_area_element(raw_tags if isinstance(raw_tags, Mapping) else None)
+
     geom = element.get("geometry")
     if isinstance(geom, Sequence) and not isinstance(geom, (str, bytes)) and geom:
-        try:
-            pts = [
-                (float(pt["lat"]), float(pt["lon"]))
-                if isinstance(pt, Mapping)
-                else (float(pt[0]), float(pt[1]))
-                for pt in geom
-            ]
-            if len(pts) >= 4 and pts[0] == pts[-1]:
-                ring = [(p_lon, p_lat) for p_lat, p_lon in pts]
-                if point_in_ring(lat, lon, ring):
-                    return 0.0
-            return point_to_polyline_distance_m(lat, lon, pts)
-        except (KeyError, IndexError, TypeError, ValueError):
-            pass
+        segments, had_invalid = _extract_geom_segments(geom)
+        if segments:
+            if is_area and not had_invalid and len(segments) == 1:
+                pts = segments[0]
+                if len(pts) >= 4 and pts[0] == pts[-1]:
+                    ring = [(p_lon, p_lat) for p_lat, p_lon in pts]
+                    if point_in_ring(lat, lon, ring):
+                        return 0.0
+            return min(point_to_polyline_distance_m(lat, lon, seg) for seg in segments)
+
+    members = element.get("members")
+    if isinstance(members, Sequence) and not isinstance(members, (str, bytes)) and members:
+        outer_segments: list[list[tuple[float, float]]] = []
+        outer_intact: list[list[tuple[float, float]]] = []
+        inner_segments: list[list[tuple[float, float]]] = []
+        inner_intact: list[list[tuple[float, float]]] = []
+
+        for member in members:
+            if not isinstance(member, Mapping):
+                continue
+            m_geom = member.get("geometry")
+            if not isinstance(m_geom, Sequence) or isinstance(m_geom, (str, bytes)) or not m_geom:
+                continue
+            role = str(member.get("role") or "").strip().lower()
+            if role not in {"", "outer", "inner"}:
+                continue
+            segments, had_invalid = _extract_geom_segments(m_geom)
+            if not segments:
+                continue
+            if role == "inner":
+                inner_segments.extend(segments)
+                if not had_invalid and len(segments) == 1:
+                    inner_intact.append(segments[0])
+            else:
+                outer_segments.extend(segments)
+                if not had_invalid and len(segments) == 1:
+                    outer_intact.append(segments[0])
+
+        if outer_segments:
+            in_inner = False
+            if is_area:
+                outer_rings = _collect_closed_rings(outer_intact)
+                inner_rings = _collect_closed_rings(inner_intact)
+                in_outer = any(
+                    point_in_ring(lat, lon, [(p_lon, p_lat) for p_lat, p_lon in ring])
+                    for ring in outer_rings
+                )
+                if in_outer:
+                    in_inner = any(
+                        point_in_ring(lat, lon, [(p_lon, p_lat) for p_lat, p_lon in ring])
+                        for ring in inner_rings
+                    )
+                    if not in_inner:
+                        return 0.0
+            candidate_segments = (
+                [*outer_segments, *inner_segments]
+                if in_inner and inner_segments
+                else outer_segments
+            )
+            return min(point_to_polyline_distance_m(lat, lon, seg) for seg in candidate_segments)
 
     coords = _extract_element_coords(element)
     if coords is None:
@@ -712,7 +875,7 @@ class OsmClient:
                 grid_lat,
                 grid_lon,
                 radius_m + OVERPASS_GRID_SNAP_PAD_M,
-                timeout_s=int(max(3, min(15, math.floor(attempt_timeout)))),
+                timeout_s=int(max(5, min(15, math.ceil(attempt_timeout) + 2))),
             )
             try:
                 payload = await asyncio.wait_for(
@@ -727,17 +890,26 @@ class OsmClient:
             except (TimeoutError, RedactedHttpError):
                 continue
 
-            if isinstance(payload, Mapping) and isinstance(payload.get("elements"), list):
-                elements = [el for el in payload["elements"] if isinstance(el, dict)]
-                if self.http.db is not None:
-                    await self.http.db.set_cache(
-                        cache_key,
-                        "overpass",
-                        "neighborhood_audit",
-                        {"elements": elements, "mirror": mirror},
-                        ttl_seconds=OVERPASS_CACHE_TTL_S,
+            if isinstance(payload, Mapping):
+                remark = _has_overpass_error_remark(payload)
+                if remark is not None:
+                    logger.warning(
+                        "Overpass mirror %s returned remark (skipping & failing over): %s",
+                        mirror,
+                        remark,
                     )
-                return elements, []
+                    continue
+                if isinstance(payload.get("elements"), list):
+                    elements = [el for el in payload["elements"] if isinstance(el, dict)]
+                    if self.http.db is not None:
+                        await self.http.db.set_cache(
+                            cache_key,
+                            "overpass",
+                            "neighborhood_audit",
+                            {"elements": elements, "mirror": mirror},
+                            ttl_seconds=OVERPASS_CACHE_TTL_S,
+                        )
+                    return elements, []
 
         degraded.append("overpass_all_mirrors_failed")
         if budget_exhausted or (deadline - time.monotonic()) <= 0.05:
@@ -846,7 +1018,11 @@ class OsmClient:
                 cache_provider="valhalla",
                 cache_operation=f"route_{valid_mode}",
                 cache_ttl_seconds=ROUTING_CACHE_TTL_S,
-                cache_validator=lambda d: isinstance(d, dict) and isinstance(d.get("trip"), dict),
+                cache_validator=lambda d: (
+                    isinstance(d, dict)
+                    and isinstance(d.get("trip"), dict)
+                    and isinstance(d["trip"].get("summary"), dict)
+                ),
             )
             if not isinstance(data, Mapping):
                 raise ValueError("Unexpected non-object Valhalla route response")
@@ -942,7 +1118,10 @@ class OsmClient:
             cache_operation=f"matrix_{mode}",
             cache_ttl_seconds=ROUTING_CACHE_TTL_S,
             cache_validator=lambda d: (
-                isinstance(d, dict) and isinstance(d.get("sources_to_targets"), list)
+                isinstance(d, dict)
+                and isinstance(d.get("sources_to_targets"), list)
+                and len(d["sources_to_targets"]) > 0
+                and isinstance(d["sources_to_targets"][0], list)
             ),
         )
         if not isinstance(data, Mapping):

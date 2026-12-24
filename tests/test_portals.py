@@ -1774,3 +1774,437 @@ def test_pi22_casa_finditer_and_shared_json_ld() -> None:
     assert ld_items[0].photos == ["https://img.casa.it/1.jpg"]
 
 
+# ---------------------------------------------------------------------------
+# Round 3 Audit Wave 2 regression tests (R3P-5..7, R3P-10..11, R3P-13, R3P-16, R3D-9)
+# ---------------------------------------------------------------------------
+
+
+def test_r3p5_normalize_contract_type_word_boundaries() -> None:
+    from case_lombardia_mcp.portals.base import normalize_contract_type
+
+    assert (
+        normalize_contract_type(
+            "https://www.casa.it/immobili/vendita-trilocale-lorenteggio-12345/"
+        )
+        == "sale"
+    )
+    assert (
+        normalize_contract_type("https://www.casa.it/immobili/vendita-via-trento-99999/")
+        == "sale"
+    )
+    assert (
+        normalize_contract_type("https://www.immobiliare.it/annunci/lorenteggio-12345/")
+        == "sale"
+    )
+    assert (
+        normalize_contract_type("https://www.casa.it/affitto/appartamenti/trento/")
+        == "rent"
+    )
+    assert normalize_contract_type("for-rent") == "rent"
+    assert normalize_contract_type("locazione") == "rent"
+    assert normalize_contract_type("vendita-rent-free-123") == "sale"
+
+
+def test_r3p6_parse_italian_number_containers_non_price_negatives_and_portal_positivity() -> None:
+    from case_lombardia_mcp.portals.base import parse_italian_number
+    from case_lombardia_mcp.portals.casa import parse_casa_json
+    from case_lombardia_mcp.portals.idealista import parse_idealista_element
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    assert parse_italian_number({"price": 100}) is None
+    assert parse_italian_number([100]) is None
+    assert parse_italian_number((100,)) is None
+    assert parse_italian_number({100}) is None
+
+    for non_price in (
+        "Trattativa riservata",
+        "Trattativa riservata - Rif. 1234",
+        "Prezzo su richiesta",
+        "Su richiesta",
+        "Rif. 5678",
+    ):
+        assert parse_italian_number(non_price) is None, f"Expected None for {non_price!r}"
+
+    assert parse_italian_number(-1) is None
+    assert parse_italian_number("-1") is None
+    assert parse_italian_number("-250.000 €") is None
+    assert parse_italian_number("-1", allow_negative=True) == -1.0
+    assert parse_italian_number("-250.000 €", allow_negative=True) == -250000.0
+    assert parse_italian_number("Bilocale-250.000€") == 250000.0
+    assert parse_italian_number(0) == 0.0
+
+    # Portal parsers treat price <= 0 and sqm <= 0 as None (preserving condo_fees == 0)
+    ad = _make_subito_ad(price="-1", size="0")
+    sub_l = parse_subito_ad(ad)
+    assert sub_l is not None
+    assert sub_l.price_eur is None
+    assert sub_l.sqm is None
+
+    imm_l = parse_immobiliare_json(
+        {
+            "id": 9101,
+            "title": "Test",
+            "price": {"value": -1},
+            "properties": [{"surface": "0 m²", "costs": {"condominiumExpenses": 0}}],
+        }
+    )[0]
+    assert imm_l.price_eur is None
+    assert imm_l.sqm is None
+    assert imm_l.condo_fees_monthly == 0.0
+
+    casa_l = parse_casa_json({"id": "9102", "price": 0, "mq": -5, "condoFees": 0})[0]
+    assert casa_l.price_eur is None
+    assert casa_l.sqm is None
+    assert casa_l.condo_fees_monthly == 0.0
+
+    id_l = parse_idealista_element({"propertyCode": "9103", "price": -1, "size": 0})
+    assert id_l is not None
+    assert id_l.price_eur is None
+    assert id_l.sqm is None
+
+
+def test_r3p7_parse_bool_flag_negations_anywhere() -> None:
+    from case_lombardia_mcp.portals.base import parse_bool_flag
+
+    for falsy in (
+        "Ascensore non presente",
+        "Box auto: no",
+        "Aria condizionata assente",
+        "Arredato: no",
+        "0 posti auto",
+        "Privo di ascensore",
+        "Terrazzo mancante",
+        "Nessun posto auto",
+        "Giardino: senza",
+    ):
+        assert parse_bool_flag(falsy) is False, f"Expected False for {falsy!r}"
+
+    assert parse_bool_flag("Box privato") is True
+    assert parse_bool_flag("Ascensore presente") is True
+    assert parse_bool_flag("Non indicato") is None
+
+
+def test_r3p11_normalize_property_type_locali_casa_and_accessory_prefixes() -> None:
+    from case_lombardia_mcp.portals.base import normalize_property_type
+
+    assert normalize_property_type("Casa 3 locali con box") == "apartment"
+    assert normalize_property_type("Soluzione 4 locali 2 camere") == "apartment"
+    assert normalize_property_type("Casa con box doppio") == "apartment"
+    assert normalize_property_type("Casa indipendente con box") == "villa"
+    assert normalize_property_type("Ufficio con box auto") == "commercial"
+    assert normalize_property_type("Immobile dotato di posto auto") != "garage"
+    assert normalize_property_type("Immobile incluso garage") != "garage"
+    assert normalize_property_type("Box auto singolo") == "garage"
+    assert normalize_property_type("Stanza singola") == "room"
+
+
+def test_r3p10_r3p16_importer_html_detection_subito_jsonld_and_manual_bools() -> None:
+    # 1. Idealista HTML mentioning "immobiliare.it" in prose, with canonical + JSON-LD
+    ld_idealista = {
+        "@context": "https://schema.org",
+        "@type": "Apartment",
+        "name": "Trilocale Brera",
+        "url": "https://www.idealista.it/immobile/44556677/",
+        "offers": [{"@type": "Offer", "price": 510000}],
+        "floorSize": {"@type": "QuantitativeValue", "value": 98},
+        "address": {"addressLocality": "Milano", "addressRegion": "Lombardia"},
+    }
+    html_misleading = (
+        '<html><head><link rel="canonical" href="https://www.idealista.it/immobile/44556677/">'
+        f'<script type="application/ld+json">{json.dumps(ld_idealista)}</script></head>'
+        "<body><p>Pubblicato anche su immobiliare.it e subito.it</p></body></html>"
+    )
+    items = import_from_html(html_misleading)
+    assert len(items) == 1
+    assert items[0].portal == "idealista"
+    assert items[0].portal_listing_id == "44556677"
+    assert items[0].price_eur == 510000.0
+    assert items[0].sqm == 98.0
+
+    # 2. Fallback across parsers if loose domain substring picks wrong portal
+    html_casa_with_imm_text = (
+        "<html><body><p>Confronta con immobiliare.it</p>"
+        "<script>window.__INITIAL_STATE__ = "
+        + json.dumps({"pdp": {"listing": {"id": "334455", "title": "Bilocale Como", "price": 220000}}})
+        + ";</script></body></html>"
+    )
+    casa_items = import_from_html(html_casa_with_imm_text)
+    assert len(casa_items) == 1
+    assert casa_items[0].portal == "casa"
+    assert casa_items[0].portal_listing_id == "334455"
+
+    # 3. Subito HTML fallback preserves @graph JSON-LD structured fields (sqm, rooms, geo, offers list)
+    subito_graph_ld = {
+        "@context": "https://schema.org",
+        "@graph": [
+            {"@type": "WebSite", "name": "Subito"},
+            {
+                "@type": "Apartment",
+                "name": "Trilocale ristrutturato Bergamo",
+                "description": "Ampio trilocale con box.",
+                "url": "https://www.subito.it/appartamenti/trilocale-bergamo-68123456.htm",
+                "numberOfRooms": 3,
+                "numberOfBathroomsTotal": 2,
+                "floorSize": {"@type": "QuantitativeValue", "value": 95},
+                "address": {
+                    "streetAddress": "Via XX Settembre 12",
+                    "addressLocality": "Bergamo",
+                    "addressRegion": "Lombardia",
+                },
+                "geo": {"latitude": 45.6942, "longitude": 9.6701},
+                "offers": [{"@type": "Offer", "price": 295000}],
+            },
+        ],
+    }
+    subito_ld_html = (
+        '<html><head><link rel="canonical" href="https://www.subito.it/appartamenti/trilocale-bergamo-68123456.htm">'
+        f'<script type="application/ld+json">{json.dumps(subito_graph_ld)}</script></head></html>'
+    )
+    sub_items = import_from_html(subito_ld_html)
+    assert len(sub_items) == 1
+    assert sub_items[0].portal == "subito"
+    assert sub_items[0].portal_listing_id == "68123456"
+    assert sub_items[0].price_eur == 295000.0
+    assert sub_items[0].sqm == 95.0
+    assert sub_items[0].rooms == 3
+    assert sub_items[0].bathrooms == 2
+    assert sub_items[0].provincia == "BG"
+    assert sub_items[0].lat == pytest.approx(45.6942)
+
+    # 4. import_manual_listing coerces string booleans cleanly via parse_bool_flag
+    manual = import_manual_listing(
+        {
+            "title": "Bilocale test bools",
+            "has_elevator": "false",
+            "has_balcony": "no",
+            "has_terrace": "si",
+            "has_parking": "Box privato",
+            "has_ac": "Aria condizionata assente",
+            "is_furnished": "false",
+            "is_top_floor": "false",
+            "is_private_seller": "no",
+        }
+    )
+    assert manual.has_elevator is False
+    assert manual.has_balcony is False
+    assert manual.has_terrace is True
+    assert manual.has_parking is True
+    assert manual.has_ac is False
+    assert manual.is_furnished is False
+    assert manual.is_top_floor is False
+    assert manual.is_private_seller is False
+
+
+@respx.mock
+async def test_r3p13_idealista_center_warning_bathrooms_and_concurrent_401_dedup(
+    tmp_db_path: Path, db: Database
+) -> None:
+    import asyncio
+
+    settings = Settings(
+        db_path=tmp_db_path,
+        idealista_api_key="k_r3",
+        idealista_api_secret="s_r3",
+    )
+    token_calls = 0
+    captured_forms: list[str] = []
+
+    def _token_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        token_calls += 1
+        return httpx.Response(
+            200,
+            json={"access_token": f"tok_{token_calls}", "expires_in": 3600},
+        )
+
+    def _search_handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        captured_forms.append(body)
+        if request.headers["authorization"] == "Bearer tok_1":
+            return httpx.Response(401, json={"error": "expired"})
+        return httpx.Response(
+            200,
+            json={
+                "total": 2,
+                "elementList": [
+                    {
+                        "propertyCode": "701001",
+                        "url": "https://www.idealista.it/immobile/701001/",
+                        "price": 240000,
+                        "size": 85,
+                        "rooms": 3,
+                        "bathrooms": 2,
+                        "municipality": "Treviglio",
+                        "province": "BG",
+                    },
+                    {
+                        "propertyCode": "701002",
+                        "url": "https://www.idealista.it/immobile/701002/",
+                        "price": 250000,
+                        "size": 90,
+                        "rooms": 3,
+                        "bathrooms": 2,
+                        "municipality": "Bergamo",
+                        "province": "BG",
+                    },
+                ],
+            },
+        )
+
+    respx.post("https://api.idealista.com/oauth/token").mock(side_effect=_token_handler)
+    respx.post("https://api.idealista.com/3.5/it/search").mock(side_effect=_search_handler)
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+        adapter = IdealistaAdapter(hc)
+        # 1. Exact-match `bathrooms` MUST NOT be sent in v3.5 form
+        form = adapter._build_v35_form(SearchQuery(comune="Treviglio", min_bathrooms=1))
+        assert "bathrooms" not in form
+
+        # 2. Pre-prime stale token and fire two concurrent searches that both hit 401 -> ONLY ONE refresh!
+        await adapter._get_access_token()
+        assert token_calls == 1
+        q_a = SearchQuery(comune="Treviglio", min_bathrooms=1, max_price=300000)
+        q_b = SearchQuery(comune="Treviglio", min_bathrooms=1, max_price=350000)
+        out_a, out_b = await asyncio.gather(adapter.search(q_a), adapter.search(q_b))
+
+    assert token_calls == 2  # Initial tok_1 + SINGLE refresh to tok_2 (not 3!)
+    assert any("Treviglio" in w and "Bergamo" in w for w in out_a.warnings)
+    # Only Treviglio listing kept (Bergamo listing filtered out), and 2-bathroom home passes min_bathrooms=1
+    assert [x.portal_listing_id for x in out_a.listings] == ["701001"]
+    assert [x.portal_listing_id for x in out_b.listings] == ["701001"]
+
+
+def test_r3p16_r3d9_subito_key_fallback_immobiliare_dedup_and_dead_get_adapter() -> None:
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    # Subito empty/non-numeric key falls back to val while preserving 0
+    ad = _make_subito_ad()
+    ad["features"] = [
+        {"uri": "/price", "values": [{"key": "", "value": "275.000 €"}]},
+        {"uri": "/size", "values": [{"key": "n/a", "value": "88 mq"}]},
+        {"uri": "/condo_fees", "values": [{"key": "0", "value": "€ 120"}]},
+        {"uri": "/room", "values": [{"key": "", "value": "3 locali"}]},
+        {"uri": "/bathrooms", "values": [{"key": "", "value": "2 bagni"}]},
+    ]
+    sub_l = parse_subito_ad(ad)
+    assert sub_l is not None
+    assert sub_l.price_eur == 275000.0
+    assert sub_l.sqm == 88.0
+    assert sub_l.condo_fees_monthly == 0.0
+    assert sub_l.rooms == 3
+    assert sub_l.bathrooms == 2
+
+    # Immobiliare JSON deduplicates duplicate portal_listing_ids across results + dehydratedState
+    dup_re = {
+        "realEstate": {
+            "id": 99887766,
+            "title": "Trilocale duplicato",
+            "price": {"value": 320000},
+            "properties": [{"surface": "90 m²"}],
+        }
+    }
+    imm_dedup = parse_immobiliare_json(
+        {
+            "props": {
+                "pageProps": {
+                    "results": [dup_re],
+                    "dehydratedState": {"queries": [{"state": {"data": {"results": [dup_re]}}}]},
+                }
+            }
+        }
+    )
+    assert len(imm_dedup) == 1
+    assert imm_dedup[0].portal_listing_id == "99887766"
+
+    # R3D-9: dead PortalRegistry.get_adapter removed
+    assert not hasattr(PortalRegistry, "get_adapter")
+
+
+@respx.mock
+async def test_r3r1_idealista_pre_oauth_cache_hit_fresh_adapter(
+    tmp_db_path: Path, db: Database
+) -> None:
+    settings = Settings(
+        db_path=tmp_db_path,
+        idealista_api_key="k_r3r1",
+        idealista_api_secret="s_r3r1",
+    )
+    token_calls = 0
+    search_calls = 0
+
+    def _token_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        token_calls += 1
+        return httpx.Response(200, json={"access_token": "tok_warm", "expires_in": 3600})
+
+    def _search_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal search_calls
+        search_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "total": 1,
+                "elementList": [
+                    {
+                        "propertyCode": "8099001",
+                        "url": "https://www.idealista.it/immobile/8099001/",
+                        "price": 310000,
+                        "size": 92,
+                        "rooms": 3,
+                        "bathrooms": 2,
+                        "municipality": "Milano",
+                        "province": "MI",
+                    }
+                ],
+            },
+        )
+
+    respx.post("https://api.idealista.com/oauth/token").mock(side_effect=_token_handler)
+    respx.post("https://api.idealista.com/3.5/it/search").mock(side_effect=_search_handler)
+
+    q = SearchQuery(comune="Milano", provincia="MI", max_price=400000)
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+        # 1. Cold search warms SQLite api_cache (1 OAuth + 1 search request)
+        warm_adapter = IdealistaAdapter(hc)
+        out1 = await warm_adapter.search(q)
+        assert len(out1.listings) == 1
+        assert out1.listings[0].portal_listing_id == "8099001"
+        assert token_calls == 1
+        assert search_calls == 1
+
+        # 2. Fresh IdealistaAdapter (no in-memory OAuth token) MUST hit SQLite api_cache
+        # BEFORE requesting a token -> 0 additional OAuth calls and 0 additional search calls!
+        fresh_adapter = IdealistaAdapter(hc)
+        assert fresh_adapter._access_token is None
+        out2 = await fresh_adapter.search(q)
+        assert len(out2.listings) == 1
+        assert out2.listings[0].portal_listing_id == "8099001"
+        assert token_calls == 1
+        assert search_calls == 1
+        assert fresh_adapter._access_token is None
+
+
+def test_r3r3_parse_bool_flag_colon_and_equals_zero() -> None:
+    from case_lombardia_mcp.portals.base import parse_bool_flag
+
+    for falsy in (
+        "0 posti auto",
+        "Posti auto: 0",
+        "Box auto: 0",
+        "Posto auto = 0",
+        "Posti auto:0",
+        "Box=0",
+    ):
+        assert parse_bool_flag(falsy) is False, f"Expected False for {falsy!r}"
+
+    for truthy in (
+        "Posti auto: 1",
+        "Box auto: 2",
+        "Posto auto = 1",
+        "Box auto: 10",
+    ):
+        assert parse_bool_flag(truthy) is True, f"Expected True for {truthy!r}"
+
+
+
+

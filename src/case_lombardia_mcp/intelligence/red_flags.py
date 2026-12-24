@@ -16,9 +16,22 @@ from case_lombardia_mcp.models import (
 )
 
 # Clause delimiters: strictly bound negation scope to the current clause (DC-11)
-# Avoid splitting on the abbreviation dot in "cat." (e.g. "cat. C/2" / "cat. C3")
+# Protect decimal commas/thousands dots and common Italian abbreviations (mq., m2., n., nr., p.,
+# ca., c.a., cat., p.zza., s.r.l., art., rif.) so phrases never split mid-expression.
 _CLAUSE_SPLIT_RE = re.compile(
-    r"(?:[,;:\n!?]|(?<!\bcat)\.)+|\b(?:ma|per[oò]|tuttavia|mentre|bens[iì])\b",
+    r"(?:"
+    r"[;:\n!?]"
+    r"|(?!(?<=\d),(?=\d)),"
+    r"|(?!(?<=\d)\.(?=\d))"
+    r"(?!(?<=\bc)\.a\b)"
+    r"(?!(?<=\bs)\.r\.l\b)"
+    r"(?!(?<=\bs\.r)\.l\b)"
+    r"(?<!\b[np])"
+    r"(?<!\b(?:mq|m2|nr|ca))"
+    r"(?<!\b(?:cat|art|rif|c\.a))"
+    r"(?<!\b(?:p\.zza|s\.r\.l))"
+    r"\."
+    r")+|\b(?:ma|per[oò]|tuttavia|mentre|bens[iì])\b",
     re.IGNORECASE,
 )
 
@@ -185,9 +198,9 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
         ),
         triggers=_compile(
             r"\bda\s+sanare\b",
-            r"\bdifformit[aà]\s+(?:catastal[ie]|urbanistich[ie])\b",
+            r"\bdifformit[aà]\s+(?:catastal[ie]|urbanistic(?:a|he))\b",
             r"\bsenza\s+agibilit[aà]\b",
-            r"\bprivo\s+di\s+(?:agibilit[aà]|abitabilit[aà]|conformit[aà])\b",
+            r"\bpriv[oa]\s+di\s+(?:agibilit[aà]|abitabilit[aà]|conformit[aà])\b",
             r"\babuso\s+edilizio\b",
         ),
         clause_negations=_compile(
@@ -215,8 +228,11 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\btaverna\s+abitabile\b",
         ),
         clause_negations=_compile(
-            r"\b(?:cantina|box|garage|posto\s+auto|autorimessa|locale\s+deposito)\s+"
-            r"(?:al\s+|posto\s+al\s+|ubicat[oa]\s+al\s+)?(?:piano\s+)?(?:seminterrato|interrato)\b",
+            r"\b(?:cantina|box(?:\s+auto)?|garage|post[oi]\s+auto|autorimessa|locale\s+deposito)\s+"
+            r"(?:(?:di\s+(?:circa\s+|ca\.?\s+|c\.a\.?\s+)?\d+(?:[.,]\d+)?\s*(?:mq\.?|m2\.?|m²)|"
+            r"n\.?\s*\d+|nr\.?\s*\d+|pertinenziale|privata|privato|singolo|doppio)\s+)*"
+            r"(?:(?:post[oa]|ubicat[oa]|sitat[oa]|collocat[oa])\s+)?(?:al\s+)?"
+            r"(?:(?:piano|p\.)\s+)?(?:seminterrato|interrato)\b",
             r"\bnon\s+(?:e|è)\s+(?:un\s+)?seminterrat[oa]\b",
             r"\bno\s+seminterrat[oa]\b",
         ),
@@ -407,8 +423,9 @@ def _split_clauses_with_spans(text: str) -> list[tuple[int, int, str]]:
     return spans
 
 
-# Tight local context checks for NON_RESIDENTIAL_CAT C/[236] appurtenance suppression
-_C_CAT_MATCH_RE = re.compile(r"^(?:cat(?:egoria)?\.?\s*)?C\s*/?\s*[236]$", re.IGNORECASE)
+# Tight local context checks for NON_RESIDENTIAL_CAT C/[26] appurtenance suppression
+# Under DPR 131/1986 & L. 160/2019, only C/2, C/6 (and C/7) are residential pertinenze; C/3 is NEVER suppressed.
+_C_CAT_MATCH_RE = re.compile(r"^(?:cat(?:egoria)?\.?\s*)?C\s*/?\s*[26]$", re.IGNORECASE)
 _APPURTENANCE_NOUN_RE = re.compile(
     r"\b(?:box(?:\s+auto)?|garage|post[oi]\s+auto|cantin[ae]|pertinenz\w*|solai[oi]?|autorimess[ae])\b",
     re.IGNORECASE,
@@ -421,10 +438,10 @@ _APPURTENANCE_BOUNDARY_RE = re.compile(
 
 
 def _is_appurtenance_c_cat_match(clause: str, match: re.Match[str]) -> bool:
-    """Return True only when a specific C/[236] span clearly refers to a residential appurtenance."""
+    """Return True only when a specific C/[26] span clearly refers to a residential appurtenance."""
     if not _C_CAT_MATCH_RE.match(match.group(0)):
         return False
-    raw_before = clause[max(0, match.start() - 32) : match.start()]
+    raw_before = clause[max(0, match.start() - 40) : match.start()]
     local_before = _APPURTENANCE_BOUNDARY_RE.split(raw_before)[-1]
     if _ACCATASTATO_PREFIX_RE.search(local_before):
         return False

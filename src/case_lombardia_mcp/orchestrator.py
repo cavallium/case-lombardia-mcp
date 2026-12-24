@@ -31,6 +31,7 @@ from case_lombardia_mcp.intelligence import (
     calculate_tco_mortgage,
     detect_red_flags,
 )
+from case_lombardia_mcp.lombardia import resolve_province
 from case_lombardia_mcp.maps import MapsService, validate_commute_mode
 from case_lombardia_mcp.models import (
     BuyerProfile,
@@ -71,7 +72,6 @@ from case_lombardia_mcp.shared_utils import (
     TIER_RANK,
     combine_risk_tiers,
     dedupe_preserve,
-    fold_italian,
     seismic_to_tier,
 )
 from case_lombardia_mcp.territorial import TerritorialService
@@ -89,6 +89,57 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+MAX_LIVE_ENRICH_CLUSTERS = 50
+_CLUSTER_PAGE_SIZE = 200
+_VALID_INSPECT_ACTIONS: frozenset[str] = frozenset(
+    {
+        "inspect",
+        "list_clusters",
+        "price_drops",
+        "price_spreads",
+        "possible_duplicates",
+        "mark_removed",
+    }
+)
+
+
+def _normalize_provincia_filter(provincia: str | None) -> str | None:
+    """Normalize a province filter via resolve_province(), falling back to upper-stripped."""
+    if provincia is None:
+        return None
+    cleaned = provincia.strip()
+    if not cleaned:
+        return None
+    info = resolve_province(cleaned)
+    return info.sigla if info is not None else cleaned.upper()
+
+
+def _validate_finite_float(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _validate_positive_finite_float(name: str, value: Any) -> float:
+    val = _validate_finite_float(name, value)
+    if val <= 0:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
+    return val
+
+
+def _merge_manual_defaults(
+    item: dict[str, Any],
+    *,
+    portal: PortalName | None,
+    url: str | None,
+) -> dict[str, Any]:
+    merged = dict(item)
+    if portal is not None and not merged.get("portal"):
+        merged["portal"] = portal
+    if url is not None and url.strip() and not merged.get("url"):
+        merged["url"] = url.strip()
+    return merged
 
 
 def _validate_limit(limit: int, *, offset: int = 0) -> None:
@@ -369,6 +420,70 @@ class CaseLombardiaOrchestrator:
     async def _run_timed(self, coro: Coroutine[Any, Any, T], timeout_s: float) -> T:
         return await asyncio.wait_for(coro, timeout=timeout_s)
 
+    async def _list_all_clusters(
+        self,
+        *,
+        comune: str | None = None,
+        provincia: str | None = None,
+        contract_type: ContractType | None = None,
+        min_price: float | None = None,
+        max_price: float | None = None,
+        active_only: bool = False,
+        include_listings: bool = True,
+        page_size: int = _CLUSTER_PAGE_SIZE,
+        max_total: int | None = None,
+    ) -> tuple[list[PropertyCluster], bool]:
+        """Paginate db.list_clusters across all pages, optionally capping at max_total."""
+        all_clusters: list[PropertyCluster] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        truncated = False
+        while True:
+            fetch_limit = page_size
+            if max_total is not None:
+                remaining = max_total - len(all_clusters)
+                if remaining <= 0:
+                    probe = await self.db.list_clusters(
+                        comune=comune,
+                        provincia=provincia,
+                        contract_type=contract_type,
+                        min_price=min_price,
+                        max_price=max_price,
+                        active_only=active_only,
+                        include_listings=False,
+                        limit=1,
+                        offset=offset,
+                    )
+                    truncated = bool(probe)
+                    break
+                fetch_limit = min(page_size, remaining + 1)
+
+            page = await self.db.list_clusters(
+                comune=comune,
+                provincia=provincia,
+                contract_type=contract_type,
+                min_price=min_price,
+                max_price=max_price,
+                active_only=active_only,
+                include_listings=include_listings,
+                limit=fetch_limit,
+                offset=offset,
+            )
+            if not page:
+                break
+            for cl in page:
+                if cl.cluster_id in seen_ids:
+                    continue
+                if max_total is not None and len(all_clusters) >= max_total:
+                    truncated = True
+                    return all_clusters, truncated
+                seen_ids.add(cl.cluster_id)
+                all_clusters.append(cl)
+            if len(page) < fetch_limit:
+                break
+            offset += len(page)
+        return all_clusters, truncated
+
     async def analyze_listing_risks(
         self,
         *,
@@ -466,7 +581,15 @@ class CaseLombardiaOrchestrator:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Inspect live Subito URN, tracked clusters/listings, price drops/spreads, or mark removed."""
+        if action not in _VALID_INSPECT_ACTIONS:
+            raise ValueError(
+                f"Unsupported action {action!r}. Expected one of: "
+                f"{', '.join(sorted(_VALID_INSPECT_ACTIONS))}."
+            )
         _validate_limit(limit)
+        min_spread_pct = _validate_finite_float("min_spread_pct", min_spread_pct)
+        clean_comune = comune.strip() if comune and comune.strip() else None
+        norm_provincia = _normalize_provincia_filter(provincia)
         await self.initialize()
 
         if action == "mark_removed":
@@ -486,62 +609,14 @@ class CaseLombardiaOrchestrator:
             }
 
         if action == "price_drops":
-            has_filters = any(
-                v is not None
-                for v in (comune, provincia, contract_type, min_price, max_price)
+            drops = await self.db.list_price_drops(
+                limit=limit,
+                comune=clean_comune,
+                provincia=norm_provincia,
+                contract_type=contract_type,
+                min_price=min_price,
+                max_price=max_price,
             )
-            if not has_filters:
-                drops = await self.db.list_price_drops(limit=limit)
-            else:
-                want_comune = fold_italian(comune) if comune and comune.strip() else None
-                want_prov = provincia.strip().upper() if provincia and provincia.strip() else None
-                drops = []
-                batch_size = max(limit * 3, 100)
-                offset = 0
-                listing_cache: dict[int, Listing | None] = {}
-                while len(drops) < limit:
-                    batch = await self.db.list_price_drops(limit=batch_size, offset=offset)
-                    if not batch:
-                        break
-                    for drop in batch:
-                        lid_raw = drop.get("listing_id")
-                        if lid_raw is None:
-                            continue
-                        lid_int = int(lid_raw)
-                        if lid_int not in listing_cache:
-                            listing_cache[lid_int] = await self.db.get_listing(lid_int)
-                        lobj = listing_cache[lid_int]
-                        if want_comune is not None:
-                            c_val = (lobj.comune if lobj is not None else None) or drop.get("comune") or ""
-                            if fold_italian(str(c_val)) != want_comune:
-                                continue
-                        if want_prov is not None:
-                            p_val = (lobj.provincia if lobj is not None else None) or ""
-                            if p_val.strip().upper() != want_prov:
-                                continue
-                        if contract_type is not None and (
-                            lobj is None or lobj.contract_type != contract_type
-                        ):
-                            continue
-                        eff_price = (
-                            drop.get("price_eur")
-                            if drop.get("price_eur") is not None
-                            else (lobj.price_eur if lobj is not None else None)
-                        )
-                        if min_price is not None and (
-                            eff_price is None or float(eff_price) < min_price
-                        ):
-                            continue
-                        if max_price is not None and (
-                            eff_price is None or float(eff_price) > max_price
-                        ):
-                            continue
-                        drops.append(drop)
-                        if len(drops) >= limit:
-                            break
-                    if len(batch) < batch_size:
-                        break
-                    offset += batch_size
             return {
                 "action": "price_drops",
                 "count": len(drops),
@@ -549,15 +624,14 @@ class CaseLombardiaOrchestrator:
             }
 
         if action == "price_spreads":
-            clusters = await self.db.list_clusters(
-                comune=comune,
-                provincia=provincia,
+            clusters, _ = await self._list_all_clusters(
+                comune=clean_comune,
+                provincia=norm_provincia,
                 contract_type=contract_type,
                 min_price=min_price,
                 max_price=max_price,
                 active_only=True,
                 include_listings=True,
-                limit=max(limit * 3, 150),
             )
             spread_clusters = [
                 _hydrate_cluster_red_flags(cl)
@@ -576,18 +650,33 @@ class CaseLombardiaOrchestrator:
             }
 
         if action == "possible_duplicates":
-            clusters = await self.db.list_clusters(
-                comune=comune,
-                provincia=provincia,
-                contract_type=contract_type,
-                min_price=min_price,
-                max_price=max_price,
-                include_listings=True,
-                limit=max(limit * 3, 150),
-            )
-            dup_clusters = [
-                _hydrate_cluster_red_flags(cl) for cl in clusters if cl.possible_duplicates
-            ][:limit]
+            dup_clusters: list[PropertyCluster] = []
+            seen_ids: set[str] = set()
+            offset = 0
+            while len(dup_clusters) < limit:
+                page = await self.db.list_clusters(
+                    comune=clean_comune,
+                    provincia=norm_provincia,
+                    contract_type=contract_type,
+                    min_price=min_price,
+                    max_price=max_price,
+                    include_listings=True,
+                    limit=_CLUSTER_PAGE_SIZE,
+                    offset=offset,
+                )
+                if not page:
+                    break
+                for cl in page:
+                    if cl.cluster_id in seen_ids:
+                        continue
+                    seen_ids.add(cl.cluster_id)
+                    if cl.possible_duplicates:
+                        dup_clusters.append(_hydrate_cluster_red_flags(cl))
+                        if len(dup_clusters) >= limit:
+                            break
+                if len(page) < _CLUSTER_PAGE_SIZE:
+                    break
+                offset += len(page)
             return {
                 "action": "possible_duplicates",
                 "count": len(dup_clusters),
@@ -596,8 +685,8 @@ class CaseLombardiaOrchestrator:
 
         if action == "list_clusters":
             clusters = await self.db.list_clusters(
-                comune=comune,
-                provincia=provincia,
+                comune=clean_comune,
+                provincia=norm_provincia,
                 contract_type=contract_type,
                 min_price=min_price,
                 max_price=max_price,
@@ -612,6 +701,23 @@ class CaseLombardiaOrchestrator:
             }
 
         # action == "inspect"
+        if subito_urn is not None and not subito_urn.strip():
+            raise ValueError("subito_urn must not be blank when provided.")
+        if cluster_id is not None and not cluster_id.strip():
+            raise ValueError("cluster_id must not be blank when provided.")
+        has_portal_arg = portal is not None
+        has_plid_arg = portal_listing_id is not None
+        if has_portal_arg != has_plid_arg:
+            raise ValueError(
+                "Provide both 'portal' and 'portal_listing_id' together when inspecting by portal listing ID."
+            )
+        clean_portal = portal.strip().lower() if portal is not None else ""
+        clean_plid = portal_listing_id.strip() if portal_listing_id is not None else ""
+        if has_portal_arg and (not clean_portal or not clean_plid):
+            raise ValueError(
+                "Both 'portal' and 'portal_listing_id' must be non-empty strings when provided."
+            )
+
         clean_subito_urn = subito_urn.strip() if subito_urn else ""
         if clean_subito_urn:
             live_listing = await fetch_allowlisted_subito_urn(clean_subito_urn, self.portals.subito)
@@ -679,12 +785,12 @@ class CaseLombardiaOrchestrator:
                 "shortlist": shortlist_item.model_dump() if shortlist_item else None,
             }
 
-        if listing_id is not None or (portal and portal_listing_id):
+        if listing_id is not None or (clean_portal and clean_plid):
             listing: Listing | None = None
             if listing_id is not None:
                 listing = await self.db.get_listing(listing_id)
-            elif portal and portal_listing_id:
-                row = await self.db.get_listing_by_portal_id(portal, portal_listing_id)
+            elif clean_portal and clean_plid:
+                row = await self.db.get_listing_by_portal_id(clean_portal, clean_plid)
                 if row is not None:
                     listing = await self.db.get_listing(int(row["listing_id"]))
             if listing is None:
@@ -693,8 +799,8 @@ class CaseLombardiaOrchestrator:
                     "mode": "listing",
                     "found": False,
                     "listing_id": listing_id,
-                    "portal": portal,
-                    "portal_listing_id": portal_listing_id,
+                    "portal": clean_portal or portal,
+                    "portal_listing_id": clean_plid or portal_listing_id,
                 }
             snapshots = (
                 await self.db.get_listing_snapshots(listing.listing_id)
@@ -726,8 +832,8 @@ class CaseLombardiaOrchestrator:
 
         # Default fallback when no specific ID provided: list tracked clusters
         clusters = await self.db.list_clusters(
-            comune=comune,
-            provincia=provincia,
+            comune=clean_comune,
+            provincia=norm_provincia,
             contract_type=contract_type,
             min_price=min_price,
             max_price=max_price,
@@ -808,9 +914,18 @@ class CaseLombardiaOrchestrator:
             )
         elif source_type == "manual":
             if isinstance(content, dict):
-                imported = [import_manual_listing(content)]
+                imported = [
+                    import_manual_listing(
+                        _merge_manual_defaults(content, portal=portal, url=url)
+                    )
+                ]
             elif isinstance(content, list) and all(isinstance(x, dict) for x in content):
-                imported = [import_manual_listing(x) for x in content]
+                imported = [
+                    import_manual_listing(
+                        _merge_manual_defaults(x, portal=portal, url=url)
+                    )
+                    for x in content
+                ]
             else:
                 raise ImportParseError(
                     "Provide a listing dict or list of listing dicts in 'content' for source_type='manual'."
@@ -824,16 +939,46 @@ class CaseLombardiaOrchestrator:
             imported = _hydrate_ingested_listings(imported, clusters)
 
         rf_summary: list[dict[str, Any]] = []
-        for cl in clusters:
-            if cl.red_flags:
-                rf_summary.append(
-                    {
-                        "cluster_id": cl.cluster_id,
-                        "codes": [rf.code for rf in cl.red_flags],
-                        "critical_count": sum(1 for rf in cl.red_flags if rf.severity == "CRITICAL"),
-                        "high_count": sum(1 for rf in cl.red_flags if rf.severity == "HIGH"),
-                    }
+        if clusters:
+            for cl in clusters:
+                if cl.red_flags:
+                    rf_summary.append(
+                        {
+                            "cluster_id": cl.cluster_id,
+                            "codes": [rf.code for rf in cl.red_flags],
+                            "critical_count": sum(
+                                1 for rf in cl.red_flags if rf.severity == "CRITICAL"
+                            ),
+                            "high_count": sum(
+                                1 for rf in cl.red_flags if rf.severity == "HIGH"
+                            ),
+                        }
+                    )
+        elif imported:
+            for item in imported:
+                flags = item.red_flags or detect_red_flags(
+                    title=item.title,
+                    description=item.description,
+                    floor_num=item.floor_num,
+                    has_elevator=item.has_elevator,
+                    heating_type=item.heating_type,
                 )
+                if flags:
+                    item.red_flags = list(flags)
+                    rf_summary.append(
+                        {
+                            "cluster_id": item.cluster_id,
+                            "portal": item.portal,
+                            "portal_listing_id": item.portal_listing_id,
+                            "codes": [rf.code for rf in flags],
+                            "critical_count": sum(
+                                1 for rf in flags if rf.severity == "CRITICAL"
+                            ),
+                            "high_count": sum(
+                                1 for rf in flags if rf.severity == "HIGH"
+                            ),
+                        }
+                    )
 
         return {
             "source_type": source_type,
@@ -855,8 +1000,9 @@ class CaseLombardiaOrchestrator:
         *,
         enrich_live: bool = False,
         commute_mode: str = "drive",
-    ) -> EvaluationContext:
+    ) -> tuple[EvaluationContext, list[str]]:
         risk = analyze_cluster_risks(cluster)
+        cluster_degraded: list[str] = []
 
         tco: TcoMortgageResult | None = None
         if cluster.min_price_eur is not None and cluster.min_price_eur > 0:
@@ -946,7 +1092,22 @@ class CaseLombardiaOrchestrator:
                 if isinstance(res, BaseException) and not isinstance(res, Exception):
                     raise res
             for name, res in zip(branch_names, results, strict=True):
+                if isinstance(res, TimeoutError):
+                    logger.warning(
+                        "score_and_rank live enrichment branch %s timed out for cluster %s",
+                        name,
+                        cluster.cluster_id,
+                    )
+                    cluster_degraded.append(f"{name}_timeout")
+                    continue
                 if isinstance(res, Exception):
+                    logger.warning(
+                        "score_and_rank live enrichment branch %s failed for cluster %s: %s",
+                        name,
+                        cluster.cluster_id,
+                        res,
+                    )
+                    cluster_degraded.append(f"{name}_failed:{type(res).__name__}")
                     continue
                 if name == "omi" and isinstance(res, OmiValuation):
                     omi_val = res
@@ -959,15 +1120,18 @@ class CaseLombardiaOrchestrator:
                 elif name == "commute" and isinstance(res, CommuteMatrixResult):
                     commute_val = res
 
-        return EvaluationContext(
-            omi_valuation=omi_val,
-            hydro_hazard=hydro_val,
-            seismic_hazard=seismic_val,
-            neighborhood_audit=neigh_val,
-            commute_results=commute_val,
-            red_flag_report=risk,
-            ape_report=risk.ape_assessment,
-            tco_summary=tco,
+        return (
+            EvaluationContext(
+                omi_valuation=omi_val,
+                hydro_hazard=hydro_val,
+                seismic_hazard=seismic_val,
+                neighborhood_audit=neigh_val,
+                commute_results=commute_val,
+                red_flag_report=risk,
+                ape_report=risk.ape_assessment,
+                tco_summary=tco,
+            ),
+            dedupe_preserve(cluster_degraded),
         )
 
     async def score_and_rank(
@@ -986,6 +1150,8 @@ class CaseLombardiaOrchestrator:
         """Load BuyerProfile, evaluate tracked clusters on-demand, and return ranked 0-100 scores."""
         _validate_limit(limit)
         validate_commute_mode(commute_mode)
+        clean_comune = comune.strip() if comune and comune.strip() else None
+        norm_provincia = _normalize_provincia_filter(provincia)
         await self.initialize()
 
         profile: BuyerProfile | None = None
@@ -1004,31 +1170,54 @@ class CaseLombardiaOrchestrator:
         effective_contract = contract_type or profile.contract_type
 
         clusters: list[PropertyCluster] = []
-        if cluster_ids:
+        truncated = False
+        warnings: list[str] = []
+
+        if cluster_ids is not None:
             unique_cids = dedupe_preserve(cid.strip() for cid in cluster_ids if cid and cid.strip())
+            if enrich_live and len(unique_cids) > MAX_LIVE_ENRICH_CLUSTERS:
+                unique_cids = unique_cids[:MAX_LIVE_ENRICH_CLUSTERS]
+                truncated = True
+                warnings.append(
+                    f"Live enrichment capped at {MAX_LIVE_ENRICH_CLUSTERS} clusters; "
+                    "remaining cluster_ids were not evaluated."
+                )
             for cid in unique_cids:
                 cl = await self.db.get_cluster(cid, include_listings=True)
                 if cl is not None:
                     clusters.append(_hydrate_cluster_red_flags(cl))
         else:
-            raw_clusters = await self.db.list_clusters(
-                comune=comune,
-                provincia=provincia,
+            raw_clusters, truncated = await self._list_all_clusters(
+                comune=clean_comune,
+                provincia=norm_provincia,
                 contract_type=effective_contract,
                 active_only=True,
                 include_listings=True,
-                limit=max(limit * 2, 100),
+                max_total=(MAX_LIVE_ENRICH_CLUSTERS if enrich_live else None),
             )
+            if truncated:
+                warnings.append(
+                    f"Live enrichment capped at {MAX_LIVE_ENRICH_CLUSTERS} clusters; "
+                    "narrow filters or pass explicit cluster_ids to evaluate remaining clusters."
+                )
             clusters = [_hydrate_cluster_red_flags(cl) for cl in raw_clusters]
 
         eval_contexts: dict[str, EvaluationContext] = {}
+        degraded_by_cluster: dict[str, list[str]] = {}
         for cl in clusters:
-            eval_contexts[cl.cluster_id] = await self._build_eval_context_for_cluster(
+            ctx, cl_degraded = await self._build_eval_context_for_cluster(
                 cl,
                 profile,
                 enrich_live=enrich_live,
                 commute_mode=commute_mode,
             )
+            eval_contexts[cl.cluster_id] = ctx
+            if cl_degraded:
+                degraded_by_cluster[cl.cluster_id] = cl_degraded
+                warnings.append(
+                    f"Cluster {cl.cluster_id}: live enrichment degraded "
+                    f"({', '.join(cl_degraded)}); affected hard rules/subscores could not be verified."
+                )
 
         ranked = self.buyer_intel.rank_clusters(clusters, profile, eval_contexts)
         if not include_failed:
@@ -1041,7 +1230,16 @@ class CaseLombardiaOrchestrator:
             "total_evaluated": len(clusters),
             "passed_count": passed_count,
             "returned_count": len(trimmed),
-            "ranked": [s.model_dump() for s in trimmed],
+            "truncated": truncated,
+            "degraded": degraded_by_cluster,
+            "warnings": warnings,
+            "ranked": [
+                {
+                    **s.model_dump(),
+                    "degraded_features": degraded_by_cluster.get(s.cluster_id, []),
+                }
+                for s in trimmed
+            ],
         }
 
     # ------------------------------------------------------------------
@@ -1087,6 +1285,15 @@ class CaseLombardiaOrchestrator:
 
         # Always enforce strict drive/bike/walk-only scope upfront (rejects 'transit' -> tpl-lombardia-mcp)
         valid_commute_mode = validate_commute_mode(commute_mode)
+
+        if cluster_id is not None and not cluster_id.strip():
+            raise ValueError("cluster_id must not be blank.")
+        if asking_price_eur is not None:
+            asking_price_eur = _validate_positive_finite_float(
+                "asking_price_eur", asking_price_eur
+            )
+        if sqm is not None:
+            sqm = _validate_positive_finite_float("sqm", sqm)
 
         clean_cluster_id = cluster_id.strip() if cluster_id else ""
         clean_address = address.strip() if address else ""
@@ -1449,72 +1656,91 @@ class CaseLombardiaOrchestrator:
 
         cluster_score: ClusterScore | None = None
         if profile is not None:
-            eval_ctx = EvaluationContext(
-                omi_valuation=omi_val,
-                hydro_hazard=hydro_val,
-                seismic_hazard=seismic_val,
-                neighborhood_audit=neighborhood,
-                commute_results=commute,
-                red_flag_report=risk_analysis,
-                ape_report=risk_analysis.ape_assessment,
-                tco_summary=tco_mortgage,
+            has_property_data = (
+                cluster is not None
+                or (lat is not None and lon is not None)
+                or bool(address_eff)
+                or (asking_price_eur is not None and asking_price_eur > 0)
+                or (sqm is not None and sqm > 0)
+                or bool(title.strip())
+                or bool(description.strip())
             )
-            if cluster is not None:
-                coord_prec = (
-                    "exact"
-                    if (
-                        lat is not None
-                        and lon is not None
-                        and (cluster.lat is None or cluster.lon is None or lat != cluster.lat or lon != cluster.lon)
-                    )
-                    else cluster.coord_precision
-                )
-                eval_target = cluster.model_copy(
-                    update={
-                        "contract_type": contract_type,
-                        "comune": comune or cluster.comune,
-                        "provincia": provincia or cluster.provincia,
-                        "canonical_address": address_eff or cluster.canonical_address,
-                        "lat": lat,
-                        "lon": lon,
-                        "coord_precision": coord_prec,
-                        "min_price_eur": asking_price_eur,
-                        "max_price_eur": (
-                            asking_price_eur
-                            if caller_asking_price_override
-                            else cluster.max_price_eur
-                        ),
-                        "sqm": sqm,
-                        "ape_class": ape_class,
-                        "floor_num": floor_num,
-                        "has_elevator": has_elevator,
-                        "heating_type": heating_type,
-                        "condo_fees_monthly": condo_fees_monthly,
-                        "red_flags": list(risk_analysis.red_flags),
-                    }
-                )
+            if not has_property_data:
+                degraded.append("scoring_skipped_insufficient_data")
             else:
-                eval_target = PropertyCluster(
-                    cluster_id=clean_cluster_id or "ephemeral_dossier",
-                    contract_type=contract_type,
-                    canonical_title=title or address_eff or "Valutazione immobile",
-                    comune=comune or "",
-                    provincia=provincia,
-                    canonical_address=address_eff,
-                    lat=lat,
-                    lon=lon,
-                    coord_precision="exact" if (lat is not None and lon is not None) else "none",
-                    sqm=sqm,
-                    floor_num=floor_num,
-                    has_elevator=has_elevator,
-                    ape_class=ape_class,
-                    heating_type=heating_type,
-                    condo_fees_monthly=condo_fees_monthly,
-                    min_price_eur=asking_price_eur,
-                    max_price_eur=asking_price_eur,
-                    red_flags=list(risk_analysis.red_flags),
+                eval_ctx = EvaluationContext(
+                    omi_valuation=omi_val,
+                    hydro_hazard=hydro_val,
+                    seismic_hazard=seismic_val,
+                    neighborhood_audit=neighborhood,
+                    commute_results=commute,
+                    red_flag_report=risk_analysis,
+                    ape_report=risk_analysis.ape_assessment,
+                    tco_summary=tco_mortgage,
                 )
-            cluster_score = self.buyer_intel.evaluate_cluster(eval_target, profile, eval_ctx)
+                if cluster is not None:
+                    coord_prec = (
+                        "exact"
+                        if (
+                            lat is not None
+                            and lon is not None
+                            and (
+                                cluster.lat is None
+                                or cluster.lon is None
+                                or lat != cluster.lat
+                                or lon != cluster.lon
+                            )
+                        )
+                        else cluster.coord_precision
+                    )
+                    eval_target = cluster.model_copy(
+                        update={
+                            "contract_type": contract_type,
+                            "comune": comune or cluster.comune,
+                            "provincia": provincia or cluster.provincia,
+                            "canonical_address": address_eff or cluster.canonical_address,
+                            "lat": lat,
+                            "lon": lon,
+                            "coord_precision": coord_prec,
+                            "min_price_eur": asking_price_eur,
+                            "max_price_eur": (
+                                asking_price_eur
+                                if caller_asking_price_override
+                                else cluster.max_price_eur
+                            ),
+                            "sqm": sqm,
+                            "ape_class": ape_class,
+                            "floor_num": floor_num,
+                            "has_elevator": has_elevator,
+                            "heating_type": heating_type,
+                            "condo_fees_monthly": condo_fees_monthly,
+                            "red_flags": list(risk_analysis.red_flags),
+                        }
+                    )
+                else:
+                    eval_target = PropertyCluster(
+                        cluster_id=clean_cluster_id or "ephemeral_dossier",
+                        contract_type=contract_type,
+                        canonical_title=title or address_eff or "Valutazione immobile",
+                        comune=comune or "",
+                        provincia=provincia,
+                        canonical_address=address_eff,
+                        lat=lat,
+                        lon=lon,
+                        coord_precision=(
+                            "exact" if (lat is not None and lon is not None) else "none"
+                        ),
+                        sqm=sqm,
+                        floor_num=floor_num,
+                        has_elevator=has_elevator,
+                        ape_class=ape_class,
+                        heating_type=heating_type,
+                        condo_fees_monthly=condo_fees_monthly,
+                        min_price_eur=asking_price_eur,
+                        max_price_eur=asking_price_eur,
+                        red_flags=list(risk_analysis.red_flags),
+                    )
+                cluster_score = self.buyer_intel.evaluate_cluster(eval_target, profile, eval_ctx)
 
         return PropertyDossier(
             cluster=cluster,

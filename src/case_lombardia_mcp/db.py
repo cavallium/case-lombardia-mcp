@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from case_lombardia_mcp.config import API_CACHE_MAX_ROWS, DEFAULT_DB_PATH
+from case_lombardia_mcp.lombardia import resolve_province
 from case_lombardia_mcp.models import (
     BuyerProfile,
     Listing,
@@ -360,6 +361,38 @@ def _row_to_listing(row: sqlite3.Row) -> Listing:
     )
 
 
+_RED_FLAG_SEVERITY_RANK: dict[str, int] = {
+    "CRITICAL": 0,
+    "HIGH": 1,
+    "MEDIUM": 2,
+    "INFO": 3,
+}
+
+
+def _hydrate_cluster_red_flags(listings: Sequence[Listing] | None) -> list[RedFlag]:
+    if not listings:
+        return []
+    rf_by_code: dict[str, RedFlag] = {}
+    for listing in listings:
+        if listing.status != "active":
+            continue
+        for rf in listing.red_flags:
+            prev = rf_by_code.get(rf.code)
+            if prev is None or _RED_FLAG_SEVERITY_RANK.get(
+                rf.severity, 99
+            ) < _RED_FLAG_SEVERITY_RANK.get(prev.severity, 99):
+                rf_by_code[rf.code] = rf
+    return sorted(
+        rf_by_code.values(),
+        key=lambda rf: _RED_FLAG_SEVERITY_RANK.get(rf.severity, 99),
+    )
+
+
+def _normalize_province_filter(provincia: str) -> str:
+    info = resolve_province(provincia)
+    return info.sigla if info is not None else provincia.strip().upper()
+
+
 def _row_to_cluster(row: sqlite3.Row, listings: list[Listing] | None = None) -> PropertyCluster:
     min_p = row["min_price_eur"]
     max_p = row["max_price_eur"]
@@ -413,6 +446,7 @@ def _row_to_cluster(row: sqlite3.Row, listings: list[Listing] | None = None) -> 
         listings=listings if listings is not None else [],
         relisting_history=json.loads(row["relisting_history_json"] or "[]"),
         possible_duplicates=json.loads(row["possible_duplicates_json"] or "[]"),
+        red_flags=_hydrate_cluster_red_flags(listings),
     )
 
 
@@ -441,6 +475,7 @@ class Database:
             "py_fold",
             1,
             lambda s: fold_italian(str(s)) if s is not None else None,
+            deterministic=True,
         )
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA foreign_keys=ON;")
@@ -663,7 +698,11 @@ class Database:
                     rooms = COALESCE(excluded.rooms, property_clusters.rooms),
                     bathrooms = COALESCE(excluded.bathrooms, property_clusters.bathrooms),
                     floor_num = COALESCE(excluded.floor_num, property_clusters.floor_num),
-                    is_top_floor = excluded.is_top_floor,
+                    is_top_floor = CASE
+                        WHEN excluded.is_top_floor = 1 OR excluded.floor_num IS NOT NULL
+                        THEN excluded.is_top_floor
+                        ELSE property_clusters.is_top_floor
+                    END,
                     has_elevator = COALESCE(excluded.has_elevator, property_clusters.has_elevator),
                     ape_class = COALESCE(excluded.ape_class, property_clusters.ape_class),
                     heating_type = COALESCE(excluded.heating_type, property_clusters.heating_type),
@@ -770,12 +809,12 @@ class Database:
         def _read(conn: sqlite3.Connection) -> list[PropertyCluster]:
             clauses: list[str] = []
             params: list[Any] = []
-            if comune:
-                clauses.append("py_fold(comune) = py_fold(?)")
-                params.append(comune.strip())
-            if provincia:
-                clauses.append("upper(provincia) = upper(?)")
-                params.append(provincia.strip())
+            if comune and comune.strip():
+                clauses.append("py_fold(comune) = ?")
+                params.append(fold_italian(comune))
+            if provincia and provincia.strip():
+                clauses.append("upper(provincia) = ?")
+                params.append(_normalize_province_filter(provincia))
             if contract_type:
                 clauses.append("contract_type = ?")
                 params.append(contract_type)
@@ -846,6 +885,7 @@ class Database:
             if listing.initial_price_eur is not None
             else listing.price_eur
         )
+        initial_removed_at = now_iso if listing.status in ("removed", "expired") else None
 
         def _write(conn: sqlite3.Connection) -> int:
             existing = conn.execute(
@@ -867,11 +907,11 @@ class Database:
                     has_parking, has_ac, is_furnished, provincia, comune, istat_code, quartiere,
                     address_raw, street_norm, civic_norm, lat, lon, coord_precision,
                     is_private_seller, agency_name, portal_published_at, photos_json,
-                    red_flags_json, raw_payload_json, first_seen_at, last_seen_at
+                    red_flags_json, raw_payload_json, first_seen_at, last_seen_at, removed_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(portal, portal_listing_id) DO UPDATE SET
                     url = excluded.url,
@@ -889,7 +929,13 @@ class Database:
                     bathrooms = COALESCE(excluded.bathrooms, listings.bathrooms),
                     floor_raw = COALESCE(excluded.floor_raw, listings.floor_raw),
                     floor_num = COALESCE(excluded.floor_num, listings.floor_num),
-                    is_top_floor = excluded.is_top_floor,
+                    is_top_floor = CASE
+                        WHEN excluded.is_top_floor = 1
+                            OR excluded.floor_raw IS NOT NULL
+                            OR excluded.floor_num IS NOT NULL
+                        THEN excluded.is_top_floor
+                        ELSE listings.is_top_floor
+                    END,
                     has_elevator = COALESCE(excluded.has_elevator, listings.has_elevator),
                     ape_class = COALESCE(excluded.ape_class, listings.ape_class),
                     condition = COALESCE(excluded.condition, listings.condition),
@@ -921,7 +967,12 @@ class Database:
                     red_flags_json = excluded.red_flags_json,
                     raw_payload_json = CASE WHEN excluded.raw_payload_json != '{}' THEN excluded.raw_payload_json ELSE listings.raw_payload_json END,
                     last_seen_at = excluded.last_seen_at,
-                    removed_at = CASE WHEN excluded.status = 'active' THEN NULL ELSE listings.removed_at END
+                    removed_at = CASE
+                        WHEN excluded.status = 'active' THEN NULL
+                        WHEN excluded.status IN ('removed', 'expired')
+                        THEN COALESCE(listings.removed_at, excluded.last_seen_at)
+                        ELSE listings.removed_at
+                    END
                 """,
                 (
                     listing.portal,
@@ -970,6 +1021,7 @@ class Database:
                     raw_json,
                     now_iso,
                     now_iso,
+                    initial_removed_at,
                 ),
             )
             row = conn.execute(
@@ -995,10 +1047,13 @@ class Database:
         portal: str,
         portal_listing_id: str,
     ) -> dict[str, Any] | None:
+        portal_norm = portal.strip().lower()
+        pid_norm = portal_listing_id.strip()
+
         def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(
                 "SELECT * FROM listings WHERE portal = ? AND portal_listing_id = ?",
-                (portal, portal_listing_id),
+                (portal_norm, pid_norm),
             ).fetchone()
             return dict(row) if row is not None else None
 
@@ -1037,9 +1092,9 @@ class Database:
             if portal:
                 clauses.append("portal = ?")
                 params.append(portal)
-            if comune:
-                clauses.append("py_fold(comune) = py_fold(?)")
-                params.append(comune.strip())
+            if comune and comune.strip():
+                clauses.append("py_fold(comune) = ?")
+                params.append(fold_italian(comune))
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.extend((limit, offset))
             rows = conn.execute(
@@ -1072,15 +1127,18 @@ class Database:
         def _write(conn: sqlite3.Connection) -> bool:
             if listing_id is not None:
                 cur = conn.execute(
-                    "UPDATE listings SET status = ?, removed_at = ?, last_seen_at = ? WHERE listing_id = ?",
+                    "UPDATE listings SET status = ?, removed_at = COALESCE(removed_at, ?), last_seen_at = ? "
+                    "WHERE listing_id = ?",
                     (status, now_iso, now_iso, listing_id),
                 )
                 return cur.rowcount > 0
-            if portal and portal_listing_id:
+            if portal and portal.strip() and portal_listing_id and portal_listing_id.strip():
+                portal_norm = portal.strip().lower()
+                pid_norm = portal_listing_id.strip()
                 cur = conn.execute(
-                    "UPDATE listings SET status = ?, removed_at = ?, last_seen_at = ? "
+                    "UPDATE listings SET status = ?, removed_at = COALESCE(removed_at, ?), last_seen_at = ? "
                     "WHERE portal = ? AND portal_listing_id = ?",
-                    (status, now_iso, now_iso, portal, portal_listing_id),
+                    (status, now_iso, now_iso, portal_norm, pid_norm),
                 )
                 return cur.rowcount > 0
             raise ValueError("Provide listing_id or (portal, portal_listing_id)")
@@ -1139,20 +1197,51 @@ class Database:
 
         return await self._run_read(_read)
 
-    async def list_price_drops(self, limit: int = 50, offset: int = 0) -> list[dict[str, Any]]:
+    async def list_price_drops(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        *,
+        comune: str | None = None,
+        provincia: str | None = None,
+        contract_type: str | None = None,
+        min_price: float | None = None,
+        max_price: float | None = None,
+    ) -> list[dict[str, Any]]:
         _validate_pagination(limit, offset)
 
         def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            clauses: list[str] = ["s.price_delta_eur IS NOT NULL", "s.price_delta_eur < 0"]
+            params: list[Any] = []
+            if comune and comune.strip():
+                clauses.append("py_fold(l.comune) = ?")
+                params.append(fold_italian(comune))
+            if provincia and provincia.strip():
+                clauses.append("upper(l.provincia) = ?")
+                params.append(_normalize_province_filter(provincia))
+            if contract_type and contract_type.strip():
+                clauses.append("l.contract_type = ?")
+                params.append(contract_type.strip())
+            if min_price is not None:
+                clauses.append("COALESCE(s.price_eur, l.price_eur) >= ?")
+                params.append(min_price)
+            if max_price is not None:
+                clauses.append("COALESCE(s.price_eur, l.price_eur) <= ?")
+                params.append(max_price)
+
+            where = " AND ".join(clauses)
+            params.extend((limit, offset))
             rows = conn.execute(
-                """
-                SELECT s.*, l.portal, l.portal_listing_id, l.cluster_id, l.title, l.url, l.comune
+                f"""
+                SELECT s.*, l.portal, l.portal_listing_id, l.cluster_id, l.title, l.url,
+                       l.comune, l.provincia, l.contract_type
                 FROM listing_snapshots s
                 JOIN listings l ON l.listing_id = s.listing_id
-                WHERE s.price_delta_eur IS NOT NULL AND s.price_delta_eur < 0
-                ORDER BY s.observed_at DESC
+                WHERE {where}
+                ORDER BY s.observed_at DESC, s.snapshot_id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (limit, offset),
+                params,
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -1577,17 +1666,18 @@ class Database:
         name = comune.strip()
         if not name:
             return None
+        folded_name = fold_italian(name)
 
         def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            if provincia:
+            if provincia and provincia.strip():
                 row = conn.execute(
-                    "SELECT * FROM seismic_comuni WHERE py_fold(comune) = py_fold(?) AND upper(provincia) = ? LIMIT 1",
-                    (name, provincia.strip().upper()),
+                    "SELECT * FROM seismic_comuni WHERE py_fold(comune) = ? AND upper(provincia) = ? LIMIT 1",
+                    (folded_name, _normalize_province_filter(provincia)),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT * FROM seismic_comuni WHERE py_fold(comune) = py_fold(?) LIMIT 1",
-                    (name,),
+                    "SELECT * FROM seismic_comuni WHERE py_fold(comune) = ? LIMIT 1",
+                    (folded_name,),
                 ).fetchone()
             return dict(row) if row is not None else None
 
@@ -1647,6 +1737,8 @@ class Database:
                 """,
                 batch,
             )
+            if prov == "MI":
+                conn.execute("DELETE FROM dataset_meta WHERE key = 'omi_zones:F205_ckan'")
             conn.execute(
                 """
                 INSERT INTO dataset_meta (key, value, updated_at)
@@ -1809,7 +1901,7 @@ class Database:
             (
                 str(r.get("semestre") or semestre),
                 str(r["codice_catastale"]).strip().upper(),
-                r.get("codice_istat"),
+                normalize_istat_code(r.get("codice_istat")),
                 str(r["comune"]).strip(),
                 str(r["provincia"]).strip().upper(),
                 str(r["zona"]).strip().upper(),
@@ -1948,8 +2040,8 @@ class Database:
                 clauses.append("codice_catastale = ?")
                 params.append(codice_catastale.strip().upper())
             if comune:
-                clauses.append("py_fold(comune) = py_fold(?)")
-                params.append(comune.strip())
+                clauses.append("py_fold(comune) = ?")
+                params.append(fold_italian(comune))
             if zona:
                 clauses.append("zona = ?")
                 params.append(zona.strip().upper())
@@ -1957,8 +2049,8 @@ class Database:
                 clauses.append("semestre = ?")
                 params.append(semestre.strip())
             if destinazione:
-                clauses.append("py_fold(destinazione) = py_fold(?)")
-                params.append(destinazione.strip())
+                clauses.append("py_fold(destinazione) = ?")
+                params.append(fold_italian(destinazione))
 
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
@@ -1980,16 +2072,12 @@ class Database:
     # ------------------------------------------------------------------
 
     async def get_db_stats(self) -> dict[str, Any]:
+        provs = await self.list_loaded_omi_provinces()
+
         def _read(conn: sqlite3.Connection) -> dict[str, Any]:
             counts: dict[str, int] = {}
             for tbl in EXPECTED_TABLES:
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
-            provs = [
-                str(r["prov_omi"])
-                for r in conn.execute(
-                    "SELECT DISTINCT prov_omi FROM omi_zones ORDER BY prov_omi ASC"
-                ).fetchall()
-            ]
             meta = {
                 str(r["key"]): {"value": str(r["value"]), "updated_at": str(r["updated_at"])}
                 for r in conn.execute("SELECT key, value, updated_at FROM dataset_meta").fetchall()

@@ -1876,3 +1876,600 @@ class TestMapsCancellationPropagation:
 
         with pytest.raises(asyncio.CancelledError):
             await service.environment_check(*MILANO_VIA_TORINO, include_radon=False)
+
+
+# ---------------------------------------------------------------------------
+# 9. Round 3 Audit Regressions (R3T-1, R3T-2, R3T-3, R3T-14, R3T-15)
+# ---------------------------------------------------------------------------
+
+
+class TestMapsRound3Regressions:
+    # --- R3T-1: Overpass HTTP 200 remark error/timeout failover + no cache poison ---
+
+    @respx.mock
+    async def test_overpass_remark_timeout_not_cached_and_fails_over_to_mirror_1(
+        self,
+        http_client: HttpClient,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        r0 = respx.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [],
+                    "remark": 'runtime error: Query timed out in "recurse" at line 1 after 3 seconds.',
+                },
+            )
+        )
+        r1 = respx.post(OVERPASS_MIRRORS[1]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 901,
+                            "lat": MILANO_VIA_TORINO[0] + 0.0004,
+                            "lon": MILANO_VIA_TORINO[1],
+                            "tags": {"shop": "supermarket", "name": "Carrefour Express"},
+                        }
+                    ]
+                },
+            )
+        )
+        r2 = respx.post(OVERPASS_MIRRORS[2]).mock(return_value=httpx.Response(504, text="Timeout"))
+
+        client = OsmClient(http_client)
+        with caplog.at_level(logging.WARNING, logger="case_lombardia_mcp.maps.osm"):
+            audit = await client.neighborhood_audit(*MILANO_VIA_TORINO, radius_m=500)
+
+        assert r0.call_count == 1
+        assert r1.call_count == 1
+        assert r2.call_count == 0
+        assert audit.provider == "overpass"
+        assert audit.amenity_counts["supermarket_grocery"] == 1
+        assert audit.walkability_score > 0.0
+        assert any("remark" in rec.getMessage().lower() for rec in caplog.records)
+
+        # Overpass QL [timeout:...] must exceed attempt_timeout (at least 5s)
+        from urllib.parse import unquote_plus
+
+        sent_query = unquote_plus(r0.calls[0].request.content.decode("utf-8"))
+        assert "[timeout:3]" not in sent_query
+        assert "[timeout:4]" not in sent_query
+        assert "[timeout:6]" in sent_query or "[timeout:5]" in sent_query
+
+        # Subsequent call hits valid cached result from mirror 1 (zero new HTTP calls)
+        audit_cached = await client.neighborhood_audit(*MILANO_VIA_TORINO, radius_m=500)
+        assert r0.call_count == 1
+        assert r1.call_count == 1
+        assert audit_cached.amenity_counts["supermarket_grocery"] == 1
+
+    @respx.mock
+    async def test_overpass_all_mirrors_remark_degrades_without_caching(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        routes = [
+            respx.post(mirror).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"elements": [], "remark": f"runtime error: server too busy ({idx})"},
+                )
+            )
+            for idx, mirror in enumerate(OVERPASS_MIRRORS)
+        ]
+
+        client = OsmClient(http_client)
+        audit1 = await client.neighborhood_audit(*COMO_CENTER, radius_m=500)
+        assert audit1.provider == "overpass_degraded"
+        assert "overpass_all_mirrors_failed" in audit1.degraded_features
+        assert all(r.call_count == 1 for r in routes)
+
+        # Must NOT have cached the remark payload -> second call retries mirrors
+        audit2 = await client.neighborhood_audit(*COMO_CENTER, radius_m=500)
+        assert audit2.provider == "overpass_degraded"
+        assert all(r.call_count == 2 for r in routes)
+
+    # --- R3T-2: Closed linear ways never yield 0.0m; None vertices never crash ---
+
+    @respx.mock
+    async def test_overpass_closed_linear_loops_do_not_yield_zero_distance(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        lat0, lon0 = MILANO_VIA_TORINO
+        # Closed square ~100m around property:
+        # 0.00090 deg lat ~ 100m; 0.00128 deg lon at 45.46N ~ 100m
+        dlat = 0.00090
+        dlon = 0.00128
+        square_geom = [
+            {"lat": lat0 - dlat, "lon": lon0 - dlon},
+            {"lat": lat0 - dlat, "lon": lon0 + dlon},
+            {"lat": lat0 + dlat, "lon": lon0 + dlon},
+            {"lat": lat0 + dlat, "lon": lon0 - dlon},
+            {"lat": lat0 - dlat, "lon": lon0 - dlon},
+        ]
+        # Slightly larger square (~110m) for power=line so it is >= 100m (no penalty)
+        dlat_p = 0.00100
+        dlon_p = 0.00142
+        power_loop = [
+            {"lat": lat0 - dlat_p, "lon": lon0 - dlon_p},
+            {"lat": lat0 - dlat_p, "lon": lon0 + dlon_p},
+            {"lat": lat0 + dlat_p, "lon": lon0 + dlon_p},
+            {"lat": lat0 + dlat_p, "lon": lon0 - dlon_p},
+            {"lat": lat0 - dlat_p, "lon": lon0 - dlon_p},
+        ]
+        respx.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {"type": "way", "id": 10, "geometry": square_geom, "tags": {"highway": "primary"}},
+                        {"type": "way", "id": 11, "geometry": square_geom, "tags": {"railway": "tram"}},
+                        {"type": "way", "id": 12, "geometry": square_geom, "tags": {"highway": "cycleway"}},
+                        {"type": "way", "id": 13, "geometry": power_loop, "tags": {"power": "line"}},
+                    ]
+                },
+            )
+        )
+
+        client = OsmClient(http_client)
+        audit = await client.neighborhood_audit(lat0, lon0, radius_m=500)
+
+        # None of the closed linear loops may report 0.0m!
+        assert audit.nearest_nuisances_m["primary_road"] == pytest.approx(100.0, abs=5.0)
+        assert audit.nearest_nuisances_m["tram"] == pytest.approx(100.0, abs=5.0)
+        assert audit.nearest_amenities_m["cycleway"] == pytest.approx(100.0, abs=5.0)
+        assert audit.nearest_nuisances_m["power_infra"] == pytest.approx(111.0, abs=5.0)
+
+        # Primary road at ~100m incurs only -6.0 (50-120m), NOT -15.0 (<50m);
+        # tram at ~100m (>=40m) and power line at ~111m (>=100m) incur ZERO penalty!
+        factors = {p["factor"]: p["penalty"] for p in audit.quietness_penalties}
+        assert factors == {"primary_road": 6.0}
+
+    @respx.mock
+    async def test_overpass_none_and_malformed_vertices_in_geom_handled_cleanly(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        lat0, lon0 = MILANO_LAMBRATE
+        # ~30m north of property (0.00027 deg lat ~ 30m)
+        mw_lat = lat0 + 0.00027
+        respx.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "way",
+                            "id": 21,
+                            "geometry": [
+                                None,
+                                {"lat": mw_lat, "lon": lon0 - 0.0005},
+                                {"lat": mw_lat, "lon": lon0 + 0.0005},
+                                None,
+                                {"bad": "vertex"},
+                            ],
+                            "tags": {"highway": "motorway"},
+                        },
+                        {
+                            "type": "way",
+                            "id": 22,
+                            "geometry": [None, None],
+                            "center": {"lat": lat0 + 0.0009, "lon": lon0},
+                            "tags": {"leisure": "park"},
+                        },
+                    ]
+                },
+            )
+        )
+
+        client = OsmClient(http_client)
+        audit = await client.neighborhood_audit(lat0, lon0, radius_m=500)
+
+        assert audit.nuisance_counts["motorway_trunk"] == 1
+        assert audit.nearest_nuisances_m["motorway_trunk"] == pytest.approx(30.0, abs=3.0)
+        assert audit.amenity_counts["park_green"] == 1
+        assert audit.nearest_amenities_m["park_green"] == pytest.approx(100.0, abs=5.0)
+
+    # --- R3T-3: Multipolygon park & industrial relations in out tags geom; ---
+
+    @respx.mock
+    async def test_overpass_multipolygon_park_relation_uses_members_geometry_and_inner_holes(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        q = build_overpass_query(*MILANO_VIA_TORINO, radius_m=500)
+        center_idx = q.index("out tags center;")
+        geom_idx = q.index("out tags geom;")
+        park_rel = 'relation["leisure"~"^(park|garden)$"];'
+        ind_rel = 'relation["landuse"~"^(industrial|railway|landfill|quarry)$"];'
+        assert park_rel in q
+        assert ind_rel in q
+        assert center_idx < q.index(park_rel) < geom_idx
+        assert center_idx < q.index(ind_rel) < geom_idx
+
+        # Parco Sempione / Parco Nord multipolygon:
+        # Centroid is >1.2 km north, but south outer edge is ~25m north of property!
+        lat0, lon0 = MILANO_VIA_TORINO
+        south_edge = lat0 + 0.000225  # ~25m north
+        north_edge = lat0 + 0.0220
+        respx.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "relation",
+                            "id": 3001,
+                            "center": {"lat": lat0 + 0.011, "lon": lon0},
+                            "members": [
+                                {
+                                    "type": "way",
+                                    "ref": 1,
+                                    "role": "outer",
+                                    "geometry": [
+                                        {"lat": south_edge, "lon": lon0 - 0.005},
+                                        {"lat": south_edge, "lon": lon0 + 0.005},
+                                        {"lat": north_edge, "lon": lon0 + 0.005},
+                                        {"lat": north_edge, "lon": lon0 - 0.005},
+                                        {"lat": south_edge, "lon": lon0 - 0.005},
+                                    ],
+                                }
+                            ],
+                            "tags": {"type": "multipolygon", "leisure": "park", "name": "Parco Sempione"},
+                        }
+                    ]
+                },
+            )
+        )
+
+        client = OsmClient(http_client)
+        audit = await client.neighborhood_audit(lat0, lon0, radius_m=500)
+        assert audit.amenity_counts["park_green"] == 1
+        assert audit.nearest_amenities_m["park_green"] == pytest.approx(25.0, abs=3.0)
+        # Near park (<250m) gets full 15.0 base + 2.5 count = 17.5 pts
+        assert audit.walkability_score == pytest.approx(17.5)
+
+        # Also verify inner hole exclusion: point inside outer ring AND inside inner hole must NOT be 0.0m!
+        from case_lombardia_mcp.maps.osm import _element_distance_m
+
+        hole_park = {
+            "type": "relation",
+            "id": 3002,
+            "members": [
+                # Outer ring stitched from 2 ways enclosing (lat0, lon0) at ~300m
+                {
+                    "type": "way",
+                    "ref": 10,
+                    "role": "outer",
+                    "geometry": [
+                        {"lat": lat0 - 0.003, "lon": lon0 - 0.004},
+                        {"lat": lat0 - 0.003, "lon": lon0 + 0.004},
+                        {"lat": lat0 + 0.003, "lon": lon0 + 0.004},
+                    ],
+                },
+                {
+                    "type": "way",
+                    "ref": 11,
+                    "role": "outer",
+                    "geometry": [
+                        {"lat": lat0 + 0.003, "lon": lon0 + 0.004},
+                        {"lat": lat0 + 0.003, "lon": lon0 - 0.004},
+                        {"lat": lat0 - 0.003, "lon": lon0 - 0.004},
+                    ],
+                },
+                # Inner hole (~25m around lat0, lon0)
+                {
+                    "type": "way",
+                    "ref": 12,
+                    "role": "inner",
+                    "geometry": [
+                        {"lat": lat0 - 0.000225, "lon": lon0 - 0.00032},
+                        {"lat": lat0 - 0.000225, "lon": lon0 + 0.00032},
+                        {"lat": lat0 + 0.000225, "lon": lon0 + 0.00032},
+                        {"lat": lat0 + 0.000225, "lon": lon0 - 0.00032},
+                        {"lat": lat0 - 0.000225, "lon": lon0 - 0.00032},
+                    ],
+                },
+            ],
+            "tags": {"type": "multipolygon", "leisure": "park"},
+        }
+        # Point inside hole -> NOT 0.0m (distance to hole boundary ~25m)
+        dist_in_hole = _element_distance_m(lat0, lon0, hole_park)
+        assert dist_in_hole is not None
+        assert dist_in_hole == pytest.approx(25.0, abs=3.0)
+
+        # Point inside outer ring and outside inner hole -> 0.0m
+        dist_in_park = _element_distance_m(lat0 + 0.001, lon0, hole_park)
+        assert dist_in_park == pytest.approx(0.0)
+
+    # --- R3T-14: Google Maps reverse_geocode, commute_matrix, and v1 error envelopes ---
+
+    @respx.mock
+    async def test_google_reverse_geocode_invalid_request_and_non_list_fallback_to_nominatim(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            g_route = respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "INVALID_REQUEST", "results": []}),
+                    httpx.Response(200, json={"status": "OK", "results": "not-a-list"}),
+                ]
+            )
+            respx.get("https://nominatim.openstreetmap.org/reverse").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "place_id": 55,
+                        "lat": str(MILANO_VIA_TORINO[0]),
+                        "lon": str(MILANO_VIA_TORINO[1]),
+                        "display_name": "Via Torino, Milano",
+                        "address": {"road": "Via Torino", "city": "Milano", "ISO3166-2-lvl6": "IT-MI"},
+                    },
+                )
+            )
+            service = MapsService(hc, settings=settings)
+
+            # 1. INVALID_REQUEST -> triggers Nominatim fallback (and NOT cached!)
+            pt1 = await service.reverse_geocode(*MILANO_VIA_TORINO)
+            assert pt1.provider == "nominatim"
+            assert pt1.comune == "Milano"
+            assert any("google_reverse_geocode_fallback" in f for f in pt1.degraded_features)
+
+            # 2. Non-list results -> raises GoogleMapsUnavailableError
+            with pytest.raises(GoogleMapsUnavailableError):
+                await service.google.reverse_geocode(*MILANO_VIA_TORINO)
+            assert g_route.call_count == 2
+
+    @respx.mock
+    async def test_google_commute_matrix_empty_fatal_grpc_and_bad_distance(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        dests = [{"name": "Gae Aulenti", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]}]
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            g_route = respx.post(
+                "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+            ).mock(
+                side_effect=[
+                    # Call 1: empty [] -> must NOT be cached!
+                    httpx.Response(200, json=[]),
+                    # Call 2: all-error fatal gRPC code=8 (RESOURCE_EXHAUSTED) -> NOT cached + fallback to Valhalla!
+                    httpx.Response(
+                        200,
+                        json=[{"status": {"code": 8, "message": "Quota exceeded"}}],
+                    ),
+                    # Call 3: malformed distanceMeters -> guarded without ValueError crash
+                    httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "status": {},
+                                "condition": "ROUTE_EXISTS",
+                                "distanceMeters": "bad_value",
+                                "duration": "420s",
+                                "staticDuration": "360s",
+                            }
+                        ],
+                    ),
+                ]
+            )
+            valhalla_route = respx.post(
+                "https://valhalla1.openstreetmap.de/sources_to_targets"
+            ).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"sources_to_targets": [[{"distance": 2.9, "time": 610}]]},
+                )
+            )
+            service = MapsService(hc, settings=settings)
+
+            # Call 1: empty [] returns unreachable leg, NOT cached
+            res1 = await service.google.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+            assert res1.legs[0].status == "unreachable"
+            assert g_route.call_count == 1
+
+            # Call 2: fatal gRPC code=8 raises GoogleMapsUnavailableError -> MapsService falls back to Valhalla!
+            res2 = await service.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+            assert g_route.call_count == 2
+            assert valhalla_route.call_count == 1
+            assert res2.provider == "valhalla"
+            assert any("google_routes_fallback" in f for f in res2.degraded_features)
+
+            # Call 3: malformed distanceMeters does not crash -> distance_m is None, duration works
+            res3 = await service.google.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+            assert g_route.call_count == 3
+            assert res3.legs[0].status == "ok"
+            assert res3.legs[0].distance_m is None
+            assert res3.legs[0].duration_s == pytest.approx(420.0)
+
+    @respx.mock
+    async def test_google_commute_matrix_all_error_nonfatal_not_cached_and_all_fatal_codes_raise(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        dests = [{"name": "Gae Aulenti", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]}]
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            g_route = respx.post(
+                "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+            ).mock(
+                side_effect=[
+                    # Non-fatal all-error gRPC code=3 -> NOT cached
+                    httpx.Response(200, json=[{"status": {"code": 3, "message": "INVALID_ARGUMENT"}}]),
+                    # Every fatal gRPC code in {7, 8, 13, 14, 16} raises GoogleMapsUnavailableError & NOT cached
+                    httpx.Response(200, json=[{"status": {"code": 7, "message": "PERMISSION_DENIED"}}]),
+                    httpx.Response(200, json=[{"status": {"code": 13, "message": "INTERNAL"}}]),
+                    httpx.Response(200, json=[{"status": {"code": 14, "message": "UNAVAILABLE"}}]),
+                    httpx.Response(200, json=[{"status": {"code": 16, "message": "UNAUTHENTICATED"}}]),
+                ]
+            )
+            gclient = GoogleMapsClient(hc, settings=settings)
+
+            nonfatal = await gclient.commute_matrix(*MILANO_VIA_TORINO, dests, mode="walk")
+            assert nonfatal.legs[0].status == "error"
+            assert nonfatal.legs[0].error == "INVALID_ARGUMENT"
+
+            for _ in (7, 13, 14, 16):
+                with pytest.raises(GoogleMapsUnavailableError):
+                    await gclient.commute_matrix(*MILANO_VIA_TORINO, dests, mode="walk")
+            assert g_route.call_count == 5
+
+    @respx.mock
+    async def test_google_v1_http_200_error_envelopes_raise_unavailable_and_not_cached(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        err_envelope = {
+            "error": {"code": 403, "message": "API not enabled", "status": "PERMISSION_DENIED"}
+        }
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            places_route = respx.post("https://places.googleapis.com/v1/places:searchNearby").mock(
+                side_effect=[
+                    httpx.Response(200, json=err_envelope),
+                    httpx.Response(200, json={"places": [{"id": "p_ok", "types": ["park"]}]}),
+                ]
+            )
+            aq_route = respx.post(
+                "https://airquality.googleapis.com/v1/currentConditions:lookup"
+            ).mock(
+                side_effect=[
+                    httpx.Response(200, json=err_envelope),
+                    httpx.Response(200, json={"indexes": [{"code": "uaqi", "aqi": 72}]}),
+                ]
+            )
+            solar_route = respx.get(
+                "https://solar.googleapis.com/v1/buildingInsights:findClosest"
+            ).mock(
+                side_effect=[
+                    httpx.Response(200, json=err_envelope),
+                    httpx.Response(
+                        200,
+                        json={"solarPotential": {"maxSunshineHoursPerYear": 1410.0}},
+                    ),
+                ]
+            )
+
+            gclient = GoogleMapsClient(hc, settings=settings)
+
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.places_nearby(*MILANO_VIA_TORINO, radius_m=500)
+            places = await gclient.places_nearby(*MILANO_VIA_TORINO, radius_m=500)
+            assert places_route.call_count == 2
+            assert len(places) == 1
+
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.get_air_quality(*MILANO_VIA_TORINO)
+            aq = await gclient.get_air_quality(*MILANO_VIA_TORINO)
+            assert aq_route.call_count == 2
+            assert aq["indexes"][0]["aqi"] == 72
+
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.get_solar(*MILANO_VIA_TORINO)
+            solar = await gclient.get_solar(*MILANO_VIA_TORINO)
+            assert solar_route.call_count == 2
+            assert solar["max_sunshine_hours_per_year"] == pytest.approx(1410.0)
+
+    # --- R3T-15: Open-Meteo & Valhalla cache_validator tightening ---
+
+    @respx.mock
+    async def test_open_meteo_and_valhalla_cache_validators_reject_empty_and_null_payloads(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        om_client = OpenMeteoClient(http_client)
+        osm_client = OsmClient(http_client)
+
+        # 1. Open-Meteo AQ {"current": None} -> NOT cached
+        aq_route = respx.get("https://air-quality-api.open-meteo.com/v1/air-quality").mock(
+            side_effect=[
+                httpx.Response(200, json={"current": None}),
+                httpx.Response(200, json={"current": {"european_aqi": 35, "pm2_5": 15.0}}),
+            ]
+        )
+        with pytest.raises(ValueError, match="current"):
+            await om_client.get_air_quality(*MILANO_VIA_TORINO)
+        aq = await om_client.get_air_quality(*MILANO_VIA_TORINO)
+        assert aq_route.call_count == 2
+        assert aq["european_aqi"] == 35
+
+        # 2. Open-Meteo Solar {"daily": None} -> NOT cached
+        solar_route = respx.get("https://api.open-meteo.com/v1/forecast").mock(
+            side_effect=[
+                httpx.Response(200, json={"daily": None}),
+                httpx.Response(
+                    200,
+                    json={
+                        "daily": {
+                            "time": ["2026-12-24"],
+                            "sunshine_duration": [14400.0],
+                            "shortwave_radiation_sum": [5.0],
+                        }
+                    },
+                ),
+            ]
+        )
+        with pytest.raises(ValueError, match="daily"):
+            await om_client.get_solar(*MILANO_VIA_TORINO)
+        solar = await om_client.get_solar(*MILANO_VIA_TORINO)
+        assert solar_route.call_count == 2
+        assert solar["avg_sunshine_hours_day"] == pytest.approx(4.0)
+
+        # 3. Open-Meteo Elevation {"elevation": []} and {"elevation": [None]} -> NOT cached
+        elev_route = respx.get("https://api.open-meteo.com/v1/elevation").mock(
+            side_effect=[
+                httpx.Response(200, json={"elevation": []}),
+                httpx.Response(200, json={"elevation": [None]}),
+                httpx.Response(200, json={"elevation": [121.5]}),
+            ]
+        )
+        with pytest.raises(ValueError, match="elevation"):
+            await om_client.get_elevation(*MILANO_VIA_TORINO)
+        with pytest.raises(ValueError, match="elevation"):
+            await om_client.get_elevation(*MILANO_VIA_TORINO)
+        elev = await om_client.get_elevation(*MILANO_VIA_TORINO)
+        assert elev_route.call_count == 3
+        assert elev == pytest.approx(121.5)
+
+        # 4. Valhalla /route {"trip": {}} -> NOT cached
+        valhalla_route = respx.post("https://valhalla1.openstreetmap.de/route").mock(
+            side_effect=[
+                httpx.Response(200, json={"trip": {}}),
+                httpx.Response(
+                    200,
+                    json={"trip": {"summary": {"length": 4.2, "time": 600.0}}},
+                ),
+            ]
+        )
+        osrm_url = (
+            "https://routing.openstreetmap.de/routed-car/table/v1/driving/"
+            f"{MILANO_VIA_TORINO[1]:.6f},{MILANO_VIA_TORINO[0]:.6f};"
+            f"{MILANO_GAE_AULENTI[1]:.6f},{MILANO_GAE_AULENTI[0]:.6f}"
+        )
+        respx.get(osrm_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={"code": "Ok", "durations": [[650.0]], "distances": [[4300.0]]},
+            )
+        )
+        leg1 = await osm_client.route_single(
+            *MILANO_VIA_TORINO, *MILANO_GAE_AULENTI, dest_name="Gae Aulenti", mode="drive"
+        )
+        assert leg1.provider == "fossgis_osrm"
+        leg2 = await osm_client.route_single(
+            *MILANO_VIA_TORINO, *MILANO_GAE_AULENTI, dest_name="Gae Aulenti", mode="drive"
+        )
+        assert valhalla_route.call_count == 2
+        assert leg2.provider == "valhalla"
+        assert leg2.distance_m == pytest.approx(4200.0)
+

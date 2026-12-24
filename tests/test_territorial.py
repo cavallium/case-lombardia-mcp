@@ -432,7 +432,9 @@ async def test_catasto_pv_so_layer17_routing_and_parcel_mismatch_flag(
         assert info_split.parcel_geometry_geojson is None
         assert info_split.parcel_area_sqm is None
         assert info_split.geometry_updated_at is None
-        assert not any("CatastoRL" in a for a in info_split.attributions)
+        assert info_split.comune == "MILANO"
+        assert info_split.provincia == "MI"
+        assert any("CatastoRL" in a for a in info_split.attributions)
         assert "rl_parcel_geometry_mismatch" in info_split.degraded_features
 
 
@@ -1899,19 +1901,17 @@ async def test_arcgis_http200_error_body_never_cached(
     http_client: HttpClient,
     db: Database,
 ) -> None:
-    """TM-2: HTTP 200 ArcGIS {'error': ...} responses are never cached in api_cache or service cache."""
-    # Verify validator directly via HttpClient.get_json cache_validator hook
-    from case_lombardia_mcp.territorial.catasto import _valid_arcgis_json as catasto_valid
-    from case_lombardia_mcp.territorial.hydro import _valid_arcgis_json as hydro_valid
-    from case_lombardia_mcp.territorial.seismic import _valid_arcgis_json as seismic_valid
+    """TM-2 & R3T-16: HTTP 200 ArcGIS {'error': ...} responses are never cached and dead _valid_arcgis_json is removed."""
+    import case_lombardia_mcp.territorial.catasto as catasto_mod
+    import case_lombardia_mcp.territorial.hydro as hydro_mod
+    import case_lombardia_mcp.territorial.seismic as seismic_mod
+
+    for mod in (catasto_mod, hydro_mod, seismic_mod):
+        assert not hasattr(mod, "_valid_arcgis_json")
 
     err_payload = {"error": {"code": 500, "message": "Service failed"}}
-    ok_payload = {"results": []}
-    for validator in (catasto_valid, hydro_valid, seismic_valid):
-        assert validator(err_payload) is False
-        assert validator(ok_payload) is True
 
-    # Verify seismic HTTP 200 ArcGIS error is not cached and retries on next call
+    # 1. Seismic HTTP 200 ArcGIS error is not cached and retries on next call
     svc = SeismicService(http_client, db)
     with respx.mock:
         respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(return_value=httpx.Response(200, json=err_payload))
@@ -1936,6 +1936,56 @@ async def test_arcgis_http200_error_body_never_cached(
         r2 = await svc.assess_seismic(lat=45.4800, lon=9.1900)
         assert r2.ag_point == pytest.approx(0.055)
         assert r2.zona_sismica == "3"
+
+    # 2. Hydro HTTP 200 ArcGIS error is not cached and retries on next call
+    hydro = HydroService(http_client, db)
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(200, json=err_payload))
+        respx.get(IDROGEO_WMS_URL).mock(return_value=httpx.Response(503))
+        h1 = await hydro.assess_hydro(45.4810, 9.1910)
+        assert "rl_attestato_unavailable" in h1.degraded_features
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "cod_com": 15146,
+                    "nome_com": "Milano",
+                    "pericolosita_idraulica": None,
+                    "pericolosita_frane": None,
+                    "elenco_frane": [],
+                    "elenco_eventi": [],
+                },
+            )
+        )
+        mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(return_value=httpx.Response(200, json={}))
+        mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(200, json={"results": []}))
+        h2 = await hydro.assess_hydro(45.4810, 9.1910)
+        assert "rl_attestato_unavailable" not in h2.degraded_features
+
+    # 3. Catasto HTTP 200 ArcGIS error is not cached and retries on next call
+    catasto = CatastoService(http_client, db)
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_SCALA_HTML, headers={"content-type": "text/html"})
+        )
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(return_value=httpx.Response(200, json=err_payload))
+        respx.get(f"{RL_CATASTO_BASE_URL}/17/query").mock(return_value=httpx.Response(200, json=err_payload))
+        c1 = await catasto.lookup_parcel(45.4820, 9.1920)
+        assert "rl_catasto_unavailable" in c1.degraded_features
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_SCALA_HTML, headers={"content-type": "text/html"})
+        )
+        mock.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(return_value=httpx.Response(200, json={"features": []}))
+        mock.get(f"{RL_CATASTO_BASE_URL}/17/query").mock(return_value=httpx.Response(200, json={"features": []}))
+        c2 = await catasto.lookup_parcel(45.4820, 9.1920)
+        assert "rl_catasto_unavailable" not in c2.degraded_features
 
 
 @pytest.mark.asyncio
@@ -2328,6 +2378,680 @@ async def test_rl_attestato_live_identify_field_aliases_hydro_and_seismic(
         assert s_res.zona_sismica == "3"
         assert "amplificazioni litologiche e geometriche" in s_res.local_amplification
         assert "Z4a" in s_res.local_amplification
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests (R3D-1, R3D-7, R3T-4..R3T-13, R3T-16)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3_omi_blank_guards_province_norm_and_istat_norm(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3D-1 & R3D-7: Whitespace-only location params rejected; provincia normalized via resolve_province; ISTAT normalized on CSV ingest."""
+    svc = OmiService(http_client, db)
+
+    # Blank comune / codice_catastale must raise ValueError BEFORE querying DB
+    with pytest.raises(ValueError, match="comune or codice_catastale"):
+        await svc.get_valuation(comune="   ", codice_catastale="  ")
+    with pytest.raises(ValueError, match="comune or codice_catastale"):
+        await svc.get_valuation(comune="\t\n")
+
+    # R3D-7: unpadded/RL-prefixed ISTAT in CSV is normalized on ingest
+    csv_unpadded = "\n".join(
+        [
+            "semestre,codice_istat,codice_catastale,comune,sigla_provincia,zona,link_zona,fascia,"
+            "descrizione_zona,destinazione,tipologia,stato_conservativo,compravendita_min,"
+            "compravendita_max,superficie_compravendita,locazione_min,locazione_max,superficie_locazione",
+            "20261,03015146,F205,MILANO,MI,B12,MI00003228,B,DUOMO,Residenziale,"
+            "Abitazioni civili,NORMALE,8700,11400,L,26.0,35.0,L",
+            "20261,000000,F704,MONZA,MB,B1,MI00004001,B,CENTRO,Residenziale,"
+            "Abitazioni civili,NORMALE,3600,4800,L,12.5,16.5,L",
+        ]
+    )
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(csv_unpadded))
+        )
+        sem, ok = await svc.ensure_quotations_loaded()
+        assert sem == "20261"
+        assert ok is True
+
+    mi_rows = await db.query_omi_quotations(codice_catastale="F205")
+    assert len(mi_rows) == 1
+    assert mi_rows[0]["codice_istat"] == "015146"
+    mb_rows = await db.query_omi_quotations(codice_catastale="F704")
+    assert len(mb_rows) == 1
+    assert mb_rows[0]["codice_istat"] is None
+
+    # R3D-1: provincia full name normalized via resolve_province; blank zona/provincia stripped to None
+    val = await svc.get_valuation(
+        comune="Monza",
+        provincia="Monza e della Brianza",
+        zona="   ",
+    )
+    assert val.provincia == "MB"
+    assert val.prov_omi == "MI"
+    assert val.zona is None
+
+    # Unmatched lookup still preserves normalized provincia sigla (not raw full name!)
+    val_miss = await svc.get_valuation(
+        comune="Comune Sconosciuto",
+        provincia="Milano",
+    )
+    assert val_miss.provincia == "MI"
+    assert val_miss.prov_omi == "MI"
+
+    # Blank provincia string does not raise ValueError("Unknown Lombardia province code: ''")
+    val_blank_prov = await svc.get_valuation(comune="Milano", provincia="   ", zona="B12")
+    assert val_blank_prov.codice_catastale == "F205"
+
+
+@pytest.mark.asyncio
+async def test_r3_omi_ckan_vs_mi_state_machine(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-4: CKAN checks F205 existence, never overwrites fresh full MI, and always flags CKAN polygons."""
+    from case_lombardia_mcp.lombardia import ATTRIBUTIONS
+
+    svc = OmiService(http_client, db)
+    mi_full_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"codice_catastale": "F205", "zona": "B12", "comune": "MILANO"},
+                "geometry": _square_polygon(9.18, 45.46, 9.20, 45.47),
+            }
+        ],
+    }
+    ckan_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"CODZONA": "B99", "FASCIA": "B", "DESCRIZIONE": "CKAN OLD"},
+                "geometry": _square_polygon(9.10, 45.40, 9.25, 45.52),
+            }
+        ],
+    }
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(SAMPLE_OMI_CSV))
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/MI.geojson.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(json.dumps(mi_full_geojson)))
+        )
+        for other in ("BG", "LC", "CO", "LO", "PV", "VA"):
+            respx.get(f"{OMI_PORTALE_BASE}/perimetri/{other}.geojson.gz").mock(
+                return_value=httpx.Response(
+                    200,
+                    content=_gz_bytes(json.dumps({"type": "FeatureCollection", "features": []})),
+                )
+            )
+        ckan_route = respx.get(MILANO_CKAN_GEOJSON_URL).mock(
+            return_value=httpx.Response(200, json=ckan_geojson)
+        )
+        respx.get(ADE_WMS_URL).mock(return_value=httpx.Response(503))
+
+        # 1) Fresh MI loaded; point in Milano bbox outside B12 polygon with codice_catastale="F205"
+        # must NOT invoke CKAN or overwrite fresh MI F205 polygons!
+        await svc.get_valuation(lat=45.4200, lon=9.1500, codice_catastale="F205")
+        assert not ckan_route.called
+        assert await db.get_omi_zone("F205", "B12") is not None
+        assert await db.get_omi_zone("F205", "B99") is None
+
+    # 2) If omi_zones:F205_ckan meta is fresh but F205 rows were deleted, _load_milano_ckan_zones must re-fetch!
+    await db.set_dataset_meta("omi_zones:F205_ckan", "20261")
+    await db._run_write(lambda conn: conn.execute("DELETE FROM omi_zones WHERE codice_catastale = 'F205'"))
+    with respx.mock(assert_all_called=True) as mock:
+        ckan_refetch = mock.get(MILANO_CKAN_GEOJSON_URL).mock(
+            return_value=httpx.Response(200, json=ckan_geojson)
+        )
+        ok = await svc._load_milano_ckan_zones("20261")
+        assert ok is True
+        assert ckan_refetch.call_count == 1
+        assert await db.get_omi_zone("F205", "B99") is not None
+
+    # 3) Even when omi_zones:MI meta exists (so loaded_ok['MI'] is True), CKAN polygons loaded AFTER mi_meta
+    # MUST still report match_method='milano_ckan_polygon', 'omi_milano_ckan_fallback', and ATTRIBUTIONS['milano_ckan']!
+    val_ckan = await svc.get_valuation(lat=45.4641, lon=9.1919)
+    assert val_ckan.zona == "B99"
+    assert val_ckan.match_method == "milano_ckan_polygon"
+    assert "omi_milano_ckan_fallback" in val_ckan.degraded_features
+    assert ATTRIBUTIONS["milano_ckan"] in val_ckan.attributions
+
+    # 4) Once full MI reloads (force=True), replace_omi_zones_for_province deletes omi_zones:F205_ckan
+    # and subsequent lookup reports clean match_method='polygon' without CKAN attribution.
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/MI.geojson.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(json.dumps(mi_full_geojson)))
+        )
+        assert await svc.ensure_province_zones_loaded("MI", "20261", force=True) is True
+        assert await db.get_dataset_meta("omi_zones:F205_ckan") is None
+
+    val_full = await svc.get_valuation(lat=45.4641, lon=9.1919)
+    assert val_full.zona == "B12"
+    assert val_full.match_method == "polygon"
+    assert "omi_milano_ckan_fallback" not in val_full.degraded_features
+    assert ATTRIBUTIONS["milano_ckan"] not in val_full.attributions
+
+
+@pytest.mark.asyncio
+async def test_r3_omi_geopoi_destinazione_cache_miss_triggers_fetch(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-5: Cached Residenziale from GeoPOI must NOT block subsequent Commerciale GeoPOI fetch when mirror is down."""
+    svc = OmiService(http_client, db)
+    commerciale_html = """<html><body><table>
+        <tr><td>Negozi</td><td>NORMALE</td><td>5000</td><td>7000</td><td>L</td><td>20,0</td><td>30,0</td><td>L</td></tr>
+    </table></body></html>"""
+
+    # Seed MI polygon so polygon path is exercised too
+    await db.replace_omi_zones_for_province(
+        "MI",
+        "20261",
+        [
+            {
+                "codice_catastale": "F704",
+                "zona": "B1",
+                "comune": "MONZA",
+                "min_lat": 45.57,
+                "max_lat": 45.60,
+                "min_lon": 9.25,
+                "max_lon": 9.30,
+                "geometry_json": _square_polygon(9.25, 45.57, 9.30, 45.60),
+            }
+        ],
+    )
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(return_value=httpx.Response(503))
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(return_value=httpx.Response(503))
+        respx.get(f"{ADE_GEOPOI_BASE}/zoneomi.php").mock(
+            side_effect=lambda req: (
+                httpx.Response(200, json=[{"SEMESTRE": "20261"}])
+                if req.url.params.get("richiesta") == "5"
+                else httpx.Response(
+                    200,
+                    json=[{"LINK_ZONA": "MI00004001", "FASCIA": "B", "ZONA": "B1", "DIZIONE": "CENTRO MONZA"}],
+                )
+            )
+        )
+        stampa_route = respx.get(f"{ADE_GEOPOI_BASE}/stampaomi.php").mock(
+            side_effect=lambda req: (
+                httpx.Response(200, text=commerciale_html, headers={"content-type": "text/html"})
+                if "/C/" in str(req.url)
+                else httpx.Response(200, text=SAMPLE_STAMPAOMI_HTML, headers={"content-type": "text/html"})
+            )
+        )
+
+        # 1) First query Residenziale -> caches Residenziale in DB via GeoPOI
+        v_res = await svc.get_valuation(
+            lat=45.5840, lon=9.2730, destinazione="Residenziale", asking_price_eur=420_000, sqm=100
+        )
+        assert v_res.omi_mid_eur_sqm == pytest.approx(4200.0)
+        assert stampa_route.call_count == 1
+
+        # 2) Second query Commerciale on same zone -> MUST invoke GeoPOI with /C/ (NOT blocked by Residenziale!)
+        v_comm = await svc.get_valuation(
+            lat=45.5840, lon=9.2730, destinazione="Commerciale", asking_price_eur=600_000, sqm=100
+        )
+        assert stampa_route.call_count == 2
+        assert "/C/" in str(stampa_route.calls[1].request.url)
+        assert v_comm.omi_mid_eur_sqm == pytest.approx(6000.0)
+        assert v_comm.fairness_verdict == "fair"
+
+        # 3) Non-coordinate lookup for Terziaria -> MUST also invoke GeoPOI with /T/
+        v_terz = await svc.get_valuation(
+            codice_catastale="F704", zona="B1", destinazione="Terziaria", asking_price_eur=600_000, sqm=100
+        )
+        assert stampa_route.call_count == 3
+        assert "/T/" in str(stampa_route.calls[2].request.url)
+        assert len(v_terz.bands) >= 1
+
+
+def test_r3_omi_compute_fairness_zero_bands_and_non_finite_guards() -> None:
+    """R3T-6: _compute_fairness rejects NaN/Inf/bool inputs and excludes 0.0 unquoted OMI sub-bands."""
+    from case_lombardia_mcp.models import OmiBand
+    from case_lombardia_mcp.territorial.omi import _compute_fairness
+
+    bands = [
+        OmiBand(
+            destinazione="Residenziale",
+            tipologia="Abitazioni civili",
+            stato_conservativo="NORMALE",
+            stato_prevalente=True,
+            compr_min=4000.0,
+            compr_max=6000.0,
+            loc_min=15.0,
+            loc_max=25.0,
+        ),
+        OmiBand(
+            destinazione="Residenziale",
+            tipologia="Abitazioni civili",
+            stato_conservativo="OTTIMO",
+            stato_prevalente=True,
+            compr_min=0.0,
+            compr_max=0.0,
+            loc_min=0.0,
+            loc_max=0.0,
+        ),
+    ]
+
+    # Zero-value sub-band must be excluded so omi_mid stays 5000.0 (not halved to 2500.0!)
+    ask_sqm, omi_mid, ratio, verdict = _compute_fairness(
+        bands, asking_price_eur=500_000.0, sqm=100.0, contract_type="sale"
+    )
+    assert ask_sqm == pytest.approx(5000.0)
+    assert omi_mid == pytest.approx(5000.0)
+    assert ratio == pytest.approx(1.0)
+    assert verdict == "fair"
+
+    ask_r, mid_r, ratio_r, verd_r = _compute_fairness(
+        bands, asking_price_eur=2000.0, sqm=100.0, contract_type="rent"
+    )
+    assert ask_r == pytest.approx(20.0)
+    assert mid_r == pytest.approx(20.0)
+    assert ratio_r == pytest.approx(1.0)
+    assert verd_r == "fair"
+
+    # Non-finite and boolean asking_price_eur / sqm must return all None
+    for bad_price, bad_sqm in (
+        (float("nan"), 100.0),
+        (float("inf"), 100.0),
+        (500_000.0, float("nan")),
+        (500_000.0, float("inf")),
+        (True, 100.0),
+        (500_000.0, True),
+    ):
+        assert _compute_fairness(bands, asking_price_eur=bad_price, sqm=bad_sqm) == (
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_r3_omi_corrupt_gzip_and_non_dict_geojson_handled(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-7: Truncated gzip (EOFError), corrupt deflate (zlib.error), and non-dict JSON root never crash."""
+    svc = OmiService(http_client, db)
+    truncated_gz = _gz_bytes(SAMPLE_OMI_CSV)[:20]  # valid gzip header, truncated payload -> EOFError
+    valid_gz_body = bytearray(_gz_bytes(json.dumps({"type": "FeatureCollection", "features": []})))
+    valid_gz_body[12] ^= 0xFF  # corrupt deflate stream -> zlib.error / BadGzipFile
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/stato.json").mock(
+            return_value=httpx.Response(200, json={"ultimo_semestre_pubblicato": "20261"})
+        )
+        respx.get(f"{OMI_PORTALE_BASE}/quotazioni/OMI_20261.csv.gz").mock(
+            return_value=httpx.Response(200, content=truncated_gz)
+        )
+        sem, ok = await svc.ensure_quotations_loaded()
+        assert sem == "20261"
+        assert ok is False
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/MI.geojson.gz").mock(
+            return_value=httpx.Response(200, content=truncated_gz)
+        )
+        assert await svc.ensure_province_zones_loaded("MI", "20261") is False
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/BG.geojson.gz").mock(
+            return_value=httpx.Response(200, content=bytes(valid_gz_body))
+        )
+        assert await svc.ensure_province_zones_loaded("BG", "20261") is False
+
+    with respx.mock:
+        respx.get(f"{OMI_PORTALE_BASE}/perimetri/CO.geojson.gz").mock(
+            return_value=httpx.Response(200, content=_gz_bytes(json.dumps(["not", "a", "dict"])))
+        )
+        assert await svc.ensure_province_zones_loaded("CO", "20261") is False
+
+
+@pytest.mark.asyncio
+async def test_r3_hydro_descriptive_flood_codes_wms_alluvioni_and_feasibility_variants(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-8 & R3T-9: Descriptive PGRA flood strings, WMS alluvioni parsing, and float/ordinal/subclass feasibility."""
+    from case_lombardia_mcp.territorial.hydro import (
+        _map_flood_code,
+        _parse_feasibility_class_rank,
+    )
+
+    # R3T-8: _map_flood_code descriptive tokens
+    assert _map_flood_code("P3 - H (Alluvioni frequenti)") == "P3"
+    assert _map_flood_code("Elevata probabilità (P3)") == "P3"
+    assert _map_flood_code("P2 - M (Alluvioni poco frequenti)") == "P2"
+    assert _map_flood_code("Media probabilità") == "P2"
+    assert _map_flood_code("Scarsa probabilità di alluvioni") == "P1"
+    assert _map_flood_code("Bassa pericolosità") == "P1"
+    assert _map_flood_code("Scenario H") == "P3"
+    assert _map_flood_code("Scenario L") == "P1"
+    assert _map_flood_code("ADDA") is None
+    assert _map_flood_code("L'Adda") is None
+    assert _map_flood_code("500 m") is None
+    assert _map_flood_code(True) is None
+
+    # R3T-9: _parse_feasibility_class_rank numeric float, ordinal, underscore/hyphen subclass
+    assert _parse_feasibility_class_rank(4.0) == 4  # type: ignore[arg-type]
+    assert _parse_feasibility_class_rank("4.0") == 4
+    assert _parse_feasibility_class_rank("3°") == 3
+    assert _parse_feasibility_class_rank("3º") == 3
+    assert _parse_feasibility_class_rank("Classe 3°") == 3
+    assert _parse_feasibility_class_rank("3b_1") == 3
+    assert _parse_feasibility_class_rank("Classe 3b-1") == 3
+    assert _parse_feasibility_class_rank("Classe IIIb_1") == 3
+    assert _parse_feasibility_class_rank("4.5") == 0
+    assert _parse_feasibility_class_rank("10") == 0
+
+    svc = HydroService(http_client, db)
+
+    # RL Layer 4-7 'Scenario rischio' / 'Pericolosità idraulica' + Layer 10 '3b_1'
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 5,
+                            "layerName": "PGRA secondario",
+                            "attributes": {"Scenario rischio": "P3 - H (Alluvioni frequenti)"},
+                        },
+                        {
+                            "layerId": 6,
+                            "layerName": "PGRA costiero",
+                            "attributes": {"Pericolosità idraulica": "Media probabilità"},
+                        },
+                        {
+                            "layerId": 10,
+                            "layerName": "Fattibilità",
+                            "attributes": {"CLASSE_FATTIBILITA": "3b_1"},
+                        },
+                    ]
+                },
+            )
+        )
+        res = await svc.assess_hydro(45.5500, 9.2500)
+        assert res.flood_hazard_levels == ["P2", "P3"]
+        assert res.max_flood_level == "P3"
+        assert res.classe_fattibilita_geologica == "3b_1"
+        assert res.risk_tier == "very_high"
+
+    # ISPRA WMS fallback with "alluvion" in feat_id and descriptive property (without 'scenariop3' key)
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(503)
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(return_value=httpx.Response(503))
+        respx.get(IDROGEO_WMS_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "id": "pericolosita_alluvioni.42",
+                            "properties": {
+                                "id": 1,  # non-hazard id must NOT trigger P1!
+                                "pericolosita": "Elevata probabilità (P3)",
+                            },
+                        }
+                    ],
+                },
+            )
+        )
+        res_wms = await svc.assess_hydro(45.5600, 9.2600)
+        assert res_wms.flood_hazard_levels == ["P3"]
+        assert res_wms.max_flood_level == "P3"
+        assert res_wms.risk_tier == "very_high"
+
+
+@pytest.mark.asyncio
+async def test_r3_catasto_safe_int_particella_norm_island_in_hole_and_road_outage_no_hybrid(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-10, R3T-11, R3T-12: Integral float foglio + zero-padded particella match, island-in-hole geometry, no hybrid road overwrite."""
+    from case_lombardia_mcp.territorial.catasto import (
+        _arcgis_rings_to_geojson,
+        _norm_particella,
+        _safe_int,
+    )
+
+    # R3T-10 helpers
+    assert _safe_int(389.0) == 389
+    assert _safe_int("389.0") == 389
+    assert _safe_int(389.5) is None
+    assert _safe_int(True) is None
+    assert _safe_int(float("nan")) is None
+    assert _safe_int(float("inf")) is None
+
+    assert _norm_particella("00097") == "97"
+    assert _norm_particella(97.0) == "97"
+    assert _norm_particella("97.0") == "97"
+    assert _norm_particella("000") == "0"
+    assert _norm_particella("0") == "0"
+    assert _norm_particella("A") == "A"
+
+    # R3T-10 integration: RL returns FOGLIO=389.0, NUMERO="00097" -> matches AdE foglio=389, particella="97"!
+    svc = CatastoService(http_client, db)
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(
+            return_value=httpx.Response(200, text=ADE_SCALA_HTML, headers={"content-type": "text/html"})
+        )
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "features": [
+                        {
+                            "attributes": {
+                                "CODICE_BELFIORE": "F205",
+                                "PROVINCIA": "MILANO",
+                                "NOME_COMUNE": "MILANO",
+                                "SEZIONE": "_",
+                                "FOGLIO": 389.0,
+                                "NUMERO": "00097",
+                                "DESC_QUALITA": "ENTE URBANO",
+                                "Shape_Area": 3210.5,
+                                "Shape_Length": 250.2,
+                            },
+                            "geometry": {
+                                "rings": [
+                                    [
+                                        [9.1893, 45.4673],
+                                        [9.1898, 45.4673],
+                                        [9.1898, 45.4676],
+                                        [9.1893, 45.4676],
+                                    ]  # intentionally unclosed!
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        info = await svc.lookup_parcel(45.46745, 9.18955)
+        assert info.geometry_stale_or_split is False
+        assert info.parcel_area_sqm == pytest.approx(3210.5)
+        assert info.parcel_geometry_geojson is not None
+        ring0 = info.parcel_geometry_geojson["coordinates"][0]
+        assert len(ring0) == 5
+        assert ring0[0] == ring0[-1]  # closed!
+
+    # R3T-11: Island-in-hole topology + degenerate zero-area ring dropped
+    # Outer CW box [9.0..9.4, 45.0..45.4], big CCW hole [9.05..9.35, 45.05..45.35],
+    # island CW box [9.1..9.3, 45.1..45.3], tiny CCW hole inside island [9.15..9.25, 45.15..45.25]
+    outer_cw = [[9.0, 45.0], [9.0, 45.4], [9.4, 45.4], [9.4, 45.0]]  # unclosed CW
+    hole_big_ccw = [[9.05, 45.05], [9.35, 45.05], [9.35, 45.35], [9.05, 45.35]]  # unclosed CCW
+    island_cw = [[9.1, 45.1], [9.1, 45.3], [9.3, 45.3], [9.3, 45.1]]  # unclosed CW
+    hole_tiny_ccw = [[9.15, 45.15], [9.25, 45.15], [9.25, 45.25], [9.15, 45.25]]  # unclosed CCW
+    degenerate = [[9.0, 45.0], [9.1, 45.0], [9.2, 45.0], [9.0, 45.0]]  # collinear zero area
+
+    geom = _arcgis_rings_to_geojson(
+        {"rings": [outer_cw, hole_big_ccw, island_cw, hole_tiny_ccw, degenerate]}
+    )
+    assert geom is not None
+    assert geom["type"] == "MultiPolygon"
+    assert len(geom["coordinates"]) == 2
+    # Point inside outer ring (outside big hole) -> True
+    assert point_in_geojson(45.02, 9.02, geom) is True
+    # Point inside big hole (outside island) -> False
+    assert point_in_geojson(45.07, 9.07, geom) is False
+    # Point inside island (outside tiny hole) -> True
+    assert point_in_geojson(45.12, 9.12, geom) is True
+    # Point inside tiny hole inside island -> MUST be False (proves tiny hole attached to island, not outer!)
+    assert point_in_geojson(45.20, 9.20, geom) is False
+
+    # Degenerate-only geometry returns None
+    assert _arcgis_rings_to_geojson({"rings": [degenerate]}) is None
+
+    # R3T-12: AdE confirmed road point (has_zoning=True, has_parcel=False) + offset retry 503
+    # must NOT overwrite with unrelated RL parcel (creating hybrid AdE zoning + RL parcel record)!
+    calls = {"n": 0}
+
+    def _road_then_503(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, text=ADE_ZONING_ONLY_HTML, headers={"content-type": "text/html"})
+        return httpx.Response(503, text="AdE offset 503")
+
+    with respx.mock:
+        respx.get(ADE_WMS_URL).mock(side_effect=_road_then_503)
+        respx.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "features": [
+                        {
+                            "attributes": {
+                                "CODICE_BELFIORE": "G388",
+                                "PROVINCIA": "PAVIA",
+                                "NOME_COMUNE": "PAVIA",
+                                "FOGLIO": 1,
+                                "NUMERO": "999",
+                            },
+                            "geometry": {"rings": [[[9.18, 45.46], [9.19, 45.46], [9.19, 45.47], [9.18, 45.46]]]},
+                        }
+                    ]
+                },
+            )
+        )
+        road_info = await svc.lookup_parcel(45.47500, 9.19500)
+        assert road_info.codice_belfiore == "F205"
+        assert road_info.foglio == 389
+        assert road_info.particella is None
+        assert road_info.inspire_local_id == "IT.AGE.MAP.F205_038900"
+        assert "ade_wms_unavailable" in road_info.degraded_features
+
+
+@pytest.mark.asyncio
+async def test_r3_seismic_province_norm_rl_fallback_and_assess_hazards_hydro_bridge(
+    http_client: HttpClient,
+    db: Database,
+) -> None:
+    """R3T-13: SeismicService normalizes provincia, preserves RL cod_istat/comune + source_version, and assess_hazards bridges hydro -> offline seismic."""
+    from case_lombardia_mcp.territorial.seismic import _match_bundled_comune
+
+    # 1) _match_bundled_comune & assess_seismic normalize full province names via resolve_province()
+    sg_full = _match_bundled_comune("San Giorgio", provincia="Milano")
+    assert sg_full is not None
+    assert sg_full["provincia"] == "MI"
+
+    svc = SeismicService(http_client, db)
+    s_norm = await svc.assess_seismic(comune="San Giorgio", provincia="Milano")
+    assert s_norm.provincia == "MI"
+    assert s_norm.zona_sismica is not None
+
+    # 2) When DPC row is None and RL Layer 64 succeeds, preserve RL cod_istat/comune & source_version='rl-attestato-live'
+    with respx.mock:
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200, json={"results": [{"layerId": 0, "attributes": {"Classify.Pixel Value": "0.062"}}]}
+            )
+        )
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "layerId": 64,
+                            "attributes": {
+                                "zona_sism": "Zona 3",
+                                "COD_ISTAT": "015998",
+                                "COMUNE": "Comune Fuso RL",
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        s_live = await svc.assess_seismic(lat=45.4900, lon=9.2200)
+        assert s_live.cod_istat == "015998"
+        assert s_live.comune == "Comune Fuso RL"
+        assert s_live.zona_sismica == "3"
+        assert s_live.source_version == "rl-attestato-live"
+
+    # 3) TerritorialService.assess_hazards(scope="all"): RL seismic down -> bridges hydro cod_istat ('017170' Salò) to offline DPC table!
+    facade = TerritorialService(http_client, db)
+    with respx.mock:
+        respx.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "cod_com": 17170,
+                    "nome_com": "Salò",
+                    "nome_adbd": "Po",
+                    "pericolosita_idraulica": None,
+                    "pericolosita_frane": None,
+                    "elenco_frane": [],
+                    "elenco_eventi": [],
+                },
+            )
+        )
+        respx.get(f"{IDROGEO_BASE_URL}/pir/comuni/017170").mock(return_value=httpx.Response(200, json={}))
+        respx.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(return_value=httpx.Response(503))
+        respx.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            side_effect=lambda req: (
+                httpx.Response(503)
+                if req.url.params.get("layers") == "all:64,65"
+                else httpx.Response(200, json={"results": []})
+            )
+        )
+
+        hz = await facade.assess_hazards(45.6070, 10.5220, scope="all")
+        assert hz.hydro is not None
+        assert hz.hydro.cod_istat == "017170"
+        assert hz.seismic is not None
+        assert hz.seismic.cod_istat == "017170"
+        assert hz.seismic.comune == "Salò"
+        assert hz.seismic.zona_sismica == "2"
+        assert hz.seismic.ag_max_comune == pytest.approx(0.161725)
+        assert hz.overall_risk_tier == "high"
+
 
 
 

@@ -5,9 +5,9 @@ from __future__ import annotations
 import functools
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, overload
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServerBase
@@ -53,21 +53,43 @@ _ANTICIPATED_TOOL_ERRORS = (
 )
 
 
-def _handle_tool_errors(fn: _F) -> _F:
-    """Convert anticipated domain/validation exceptions into MCP ToolError with clean messages."""
+@overload
+def _handle_tool_errors(fn: _F) -> _F: ...
 
-    @functools.wraps(fn)
-    async def _wrapper(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return await fn(*args, **kwargs)
-        except sqlite3.IntegrityError:
-            raise _ToolError(
-                "Database integrity error: referenced record does not exist or violates a constraint."
-            ) from None
-        except _ANTICIPATED_TOOL_ERRORS as exc:
-            raise _ToolError(redact_secrets(str(exc))) from None
 
-    return _wrapper  # type: ignore[return-value]
+@overload
+def _handle_tool_errors(
+    fn: None = None,
+    *,
+    extra_secrets: Callable[[], Iterable[str]] | Iterable[str] = (),
+) -> Callable[[_F], _F]: ...
+
+
+def _handle_tool_errors(
+    fn: _F | None = None,
+    *,
+    extra_secrets: Callable[[], Iterable[str]] | Iterable[str] = (),
+) -> Any:
+    """Convert anticipated domain/validation exceptions into secret-redacted MCP ToolError."""
+
+    def _decorator(inner: _F) -> _F:
+        @functools.wraps(inner)
+        async def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await inner(*args, **kwargs)
+            except sqlite3.IntegrityError:
+                raise _ToolError(
+                    "Database integrity error: referenced record does not exist or violates a constraint."
+                ) from None
+            except _ANTICIPATED_TOOL_ERRORS as exc:
+                secrets = extra_secrets() if callable(extra_secrets) else extra_secrets
+                raise _ToolError(redact_secrets(str(exc), extra_secrets=secrets)) from None
+
+        return _wrapper  # type: ignore[return-value]
+
+    if fn is not None:
+        return _decorator(fn)
+    return _decorator
 
 EXPECTED_TOOL_NAMES: tuple[str, ...] = (
     "search_listings",
@@ -114,12 +136,15 @@ def create_server(
         ),
         lifespan=_lifespan,
     )
+    _tool_error_guard = _handle_tool_errors(
+        extra_secrets=lambda: orch.settings.secret_values()
+    )
 
     # ------------------------------------------------------------------
     # 1. search_listings
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def search_listings(
         contract_type: ContractType = "sale",
         property_type: SearchPropertyType = "apartment",
@@ -185,7 +210,7 @@ def create_server(
     # 2. inspect_tracked_properties
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def inspect_tracked_properties(
         action: Literal[
             "inspect",
@@ -235,7 +260,7 @@ def create_server(
     # 3. import_listings
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def import_listings(
         source_type: Literal["html", "json", "file", "manual", "url", "subito_urn"],
         content: str | dict[str, Any] | list[Any] | None = None,
@@ -262,7 +287,7 @@ def create_server(
     # 4. resolve_portal_location
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def resolve_portal_location(
         provincia: str | None = None,
         comune: str | None = None,
@@ -284,7 +309,7 @@ def create_server(
     # 5. catasto_lookup_parcel
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def catasto_lookup_parcel(
         lat: float,
         lon: float,
@@ -309,7 +334,7 @@ def create_server(
     # 6. omi_get_valuation
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def omi_get_valuation(
         lat: float | None = None,
         lon: float | None = None,
@@ -348,7 +373,7 @@ def create_server(
     # 7. hazard_assessment
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def hazard_assessment(
         lat: float,
         lon: float,
@@ -377,7 +402,7 @@ def create_server(
     # 8. maps_geocode
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def maps_geocode(
         query: str | None = None,
         lat: float | None = None,
@@ -419,7 +444,7 @@ def create_server(
     # 9. maps_neighborhood_audit
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def maps_neighborhood_audit(
         lat: float,
         lon: float,
@@ -442,7 +467,7 @@ def create_server(
     # 10. maps_commute_matrix
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def maps_commute_matrix(
         origin_lat: float,
         origin_lon: float,
@@ -472,7 +497,7 @@ def create_server(
     # 11. maps_environment_check
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def maps_environment_check(
         lat: float,
         lon: float,
@@ -493,7 +518,7 @@ def create_server(
     # 12. pro_analyze_listing_risks
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def pro_analyze_listing_risks(
         title: str = "",
         description: str = "",
@@ -523,7 +548,7 @@ def create_server(
     # 13. pro_calculate_tco_mortgage
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def pro_calculate_tco_mortgage(
         price_eur: float,
         contract_type: ContractType = "sale",
@@ -579,7 +604,7 @@ def create_server(
     # 14. pro_buyer_profile
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def pro_buyer_profile(
         action: Literal["save", "get", "list", "delete", "create_default"] = "list",
         profile_id: str | None = None,
@@ -623,13 +648,13 @@ def create_server(
                     "action": "get",
                     "found": False,
                     "ephemeral_default": True,
-                    "profile": default_prof.model_dump(mode="json"),
+                    "profile": default_prof.model_dump(),
                 }
             return {
                 "action": "get",
                 "found": True,
                 "ephemeral_default": False,
-                "profile": default_prof.model_dump(mode="json"),
+                "profile": default_prof.model_dump(),
             }
 
         if action == "delete":
@@ -650,9 +675,14 @@ def create_server(
             saved = await orch.buyer_intel.save_profile(base)
             return {"action": "create_default", "profile": saved.model_dump()}
 
+        if action != "save":
+            raise ValueError(f"Unsupported pro_buyer_profile action: {action!r}")
+
         # action == "save"
         if not pid:
             raise ValueError("Provide a non-empty 'profile_id' when action='save'.")
+        if commute_pois:
+            validate_commute_destinations(commute_pois)
         existing = await orch.buyer_intel.get_profile(pid)
         eff_contract_type: ContractType = (
             contract_type
@@ -698,7 +728,7 @@ def create_server(
     # 15. pro_score_and_rank
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def pro_score_and_rank(
         profile_id: str | None = None,
         contract_type: ContractType | None = None,
@@ -727,7 +757,7 @@ def create_server(
     # 16. pro_shortlist
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def pro_shortlist(
         action: Literal["save", "get", "list", "remove"] = "list",
         cluster_id: str | None = None,
@@ -764,6 +794,9 @@ def create_server(
             removed = await orch.buyer_intel.remove_from_shortlist(cid)
             return {"action": "remove", "cluster_id": cid, "removed": removed}
 
+        if action != "save":
+            raise ValueError(f"Unsupported pro_shortlist action: {action!r}")
+
         # action == "save"
         saved = await orch.buyer_intel.save_to_shortlist(
             cid,
@@ -779,7 +812,7 @@ def create_server(
     # 17. property_full_dossier
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def property_full_dossier(
         cluster_id: str | None = None,
         lat: float | None = None,
@@ -856,7 +889,7 @@ def create_server(
     # 18. system_status_and_sync
     # ------------------------------------------------------------------
     @mcp.tool()
-    @_handle_tool_errors
+    @_tool_error_guard
     async def system_status_and_sync(
         sync_omi_all: bool = False,
         refresh_seismic: bool = False,

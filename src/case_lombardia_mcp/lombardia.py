@@ -350,7 +350,7 @@ def _lombardia_comuni_index() -> dict[str, list[tuple[str, str]]]:
     index: dict[str, list[tuple[str, str]]] = {}
     try:
         seed = files("case_lombardia_mcp.data").joinpath("dpc_seismic_lombardia_2025.csv.gz")
-        raw = gzip.decompress(seed.read_bytes()).decode("utf-8")
+        raw = gzip.decompress(seed.read_bytes()).decode("utf-8-sig")
         for row in csv.DictReader(io.StringIO(raw)):
             comune_key = fold_italian(row.get("comune") or "")
             prov = (row.get("provincia") or "").strip().upper()

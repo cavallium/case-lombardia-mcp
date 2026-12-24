@@ -43,7 +43,7 @@ _SEISMIC_ZONE_MAP: dict[str, HazardRiskTier] = {
 }
 
 _TOP_FLOOR_RE = re.compile(r"\b(?:ultimo|attico|superattico|mansarda|sottotetto)\b")
-_FLOOR_NEG_RE = re.compile(r"(?:^|(?<!\d)\s|[,:(/])-\s*([1-5])(?:\b|$)")
+_FLOOR_NEG_RE = re.compile(r"(?:^|(?<!\d)(?<!\d[°º])\s|[,:(/])-([1-5])(?:\b|$)")
 _FLOOR_S_NEG_RE = re.compile(r"\bs-?([1-5])\b")
 _SEMINTERRATO_RE = re.compile(
     r"\b(?:seminterrato|seminterr\.?|interrato|sottostrada|sottosuolo)\b|(?:^|\s)s(?:\s|$)"
@@ -95,7 +95,7 @@ _APE_MISSING_RE = re.compile(
 # Whole-string APE code or leading code followed by parenthetical / kWh metric (e.g. "g (290 kWh/m2a)")
 _APE_WHOLE_OR_LEADING_RE = re.compile(
     r"^\s*(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+])"
-    r"(?:\s*(?:$|\(.*\)|[-–—/:]?\s*[\d.,]+\s*(?:kwh|ep|m2|m²).*$))",
+    r"(?:\s*(?:$|\(.*\)|[-–—/:]?\s*(?:>=|<=|[<>≥≤])?\s*[\d.,]+\s*(?:kwh|ep|m2|m²).*$))",
     re.IGNORECASE,
 )
 
@@ -312,7 +312,11 @@ def clean_arcgis_value(raw: Any) -> str | None:
     return s
 
 
-def pick_arcgis_attr(attrs: Any, *normalized_keys: str) -> Any:
+def _normalize_arcgis_key(key: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", strip_accents(str(key)).lower()).strip()
+
+
+def pick_arcgis_attr(attrs: Any, *targets: str) -> Any:
     """Pick the first non-empty ArcGIS attribute matching any accent-folded, lowercased key.
 
     Supports both `/query` DB column names (e.g. `CLASSE_FATTIBILITA`, `EFFETTI_SCENARIO`)
@@ -322,18 +326,16 @@ def pick_arcgis_attr(attrs: Any, *normalized_keys: str) -> Any:
         return None
     norm_map: dict[str, Any] = {}
     for k, v in attrs.items():
-        nk = re.sub(r"[^a-z0-9]+", " ", strip_accents(str(k)).lower()).strip()
+        if v is None:
+            continue
+        cleaned = clean_arcgis_value(v)
+        if cleaned is None:
+            continue
+        nk = _normalize_arcgis_key(k)
         if nk and nk not in norm_map:
-            norm_map[nk] = v
-    for target in normalized_keys:
-        if target in norm_map:
-            val = norm_map[target]
-            if val is None:
-                continue
-            if isinstance(val, str):
-                cleaned = clean_arcgis_value(val)
-                if cleaned is None:
-                    continue
-                return cleaned
-            return val
+            norm_map[nk] = cleaned if isinstance(v, str) else v
+    for target in targets:
+        nt = _normalize_arcgis_key(target)
+        if nt and nt in norm_map:
+            return norm_map[nt]
     return None

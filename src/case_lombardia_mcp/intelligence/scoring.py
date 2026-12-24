@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -177,8 +179,40 @@ def build_default_profile(
     )
 
 
+_RF_SEVERITY_RANK: dict[str, int] = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
+_ZONA_PREFIX_RE = re.compile(r"^ZONA\s+", re.IGNORECASE)
+
+
 def _clamp(val: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    if isinstance(val, bool) or not math.isfinite(val):
+        return lo
     return max(lo, min(hi, val))
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _validate_soft_weights(weights: Mapping[str, Any]) -> dict[str, float]:
+    validated: dict[str, float] = {}
+    for dim, raw_w in weights.items():
+        if not _is_finite_number(raw_w) or float(raw_w) < 0.0:
+            raise ValueError(
+                f"soft_weights[{dim!r}] must be a finite non-negative number, got {raw_w!r}"
+            )
+        validated[dim] = float(raw_w)
+    return validated
+
+
+def _merge_red_flag(rf_map: dict[str, RedFlag], rf: RedFlag) -> None:
+    prev = rf_map.get(rf.code)
+    if prev is None:
+        rf_map[rf.code] = rf
+        return
+    prev_rank = (_RF_SEVERITY_RANK.get(prev.severity, 99), -prev.score_penalty)
+    curr_rank = (_RF_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty)
+    if curr_rank < prev_rank:
+        rf_map[rf.code] = rf
 
 
 def _score_price_vs_omi(fair_price_ratio: float) -> float:
@@ -209,7 +243,7 @@ def _score_commute_leg(duration_min: float, max_min: float) -> float:
 def _score_seismic_zone(zona_sismica: str | None) -> float | None:
     if not zona_sismica:
         return None
-    z = zona_sismica.strip().upper()
+    z = _ZONA_PREFIX_RE.sub("", zona_sismica.strip()).upper()
     if z.startswith("4"):
         return 100.0
     if z.startswith("3"):
@@ -232,6 +266,8 @@ class BuyerIntelligenceService:
     # ------------------------------------------------------------------
 
     async def save_profile(self, profile: BuyerProfile) -> BuyerProfile:
+        if profile.soft_weights:
+            _validate_soft_weights(profile.soft_weights)
         return await self.db.upsert_buyer_profile(profile)
 
     async def get_profile(self, profile_id: str) -> BuyerProfile | None:
@@ -264,12 +300,29 @@ class BuyerIntelligenceService:
         rules = profile.hard_rules or {}
         failed_rules: list[str] = []
 
-        # Collect red flags from cluster + evaluation context (deduplicated by code)
-        rf_map: dict[str, RedFlag] = {rf.code: rf for rf in cluster.red_flags}
+        # Validate soft_weights upfront so non-finite / negative weights never corrupt scoring
+        weights = (
+            _validate_soft_weights(profile.soft_weights)
+            if profile.soft_weights
+            else dict(DEFAULT_SOFT_WEIGHTS)
+        )
+
+        # Collect deduplicated red flags from cluster + active member listings + evaluation context
+        rf_map: dict[str, RedFlag] = {}
+        for rf in cluster.red_flags:
+            _merge_red_flag(rf_map, rf)
+        for item in cluster.listings:
+            if item.status != "active":
+                continue
+            for rf in item.red_flags:
+                _merge_red_flag(rf_map, rf)
         if ctx.red_flag_report is not None:
             for rf in ctx.red_flag_report.red_flags:
-                rf_map.setdefault(rf.code, rf)
-        all_flags = list(rf_map.values())
+                _merge_red_flag(rf_map, rf)
+        all_flags = sorted(
+            rf_map.values(),
+            key=lambda rf: (_RF_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty, rf.code),
+        )
 
         # Determine effective APE class
         eff_ape = normalize_ape_class(
@@ -390,26 +443,32 @@ class BuyerIntelligenceService:
         # ---- 2. Soft Subscores (0-100 over available dimensions) ----
         subscores: dict[str, float] = {}
 
-        if ctx.omi_valuation is not None and ctx.omi_valuation.fair_price_ratio is not None:
+        if ctx.omi_valuation is not None and _is_finite_number(ctx.omi_valuation.fair_price_ratio):
+            assert ctx.omi_valuation.fair_price_ratio is not None
             subscores["price_vs_omi"] = round(
                 _clamp(_score_price_vs_omi(ctx.omi_valuation.fair_price_ratio)), 2
             )
 
         if ctx.neighborhood_audit is not None:
-            subscores["quietness"] = round(_clamp(ctx.neighborhood_audit.quietness_score), 2)
-            subscores["walkability"] = round(_clamp(ctx.neighborhood_audit.walkability_score), 2)
+            if _is_finite_number(ctx.neighborhood_audit.quietness_score):
+                subscores["quietness"] = round(_clamp(ctx.neighborhood_audit.quietness_score), 2)
+            if _is_finite_number(ctx.neighborhood_audit.walkability_score):
+                subscores["walkability"] = round(
+                    _clamp(ctx.neighborhood_audit.walkability_score), 2
+                )
 
         if ctx.commute_results is not None:
             poi_weights = {
                 str(p.get("name", "")).strip().lower(): float(p.get("weight", 1.0))
                 for p in (profile.commute_pois or [])
-                if p.get("name")
+                if p.get("name") and _is_finite_number(p.get("weight", 1.0))
             }
             leg_w_sum = 0.0
             leg_score_sum = 0.0
             for leg in ctx.commute_results.legs:
-                if leg.status != "ok" or leg.duration_min is None:
+                if leg.status != "ok" or not _is_finite_number(leg.duration_min):
                     continue
+                assert leg.duration_min is not None
                 key = leg.destination_name.strip().lower()
                 target_min = poi_max_map.get(
                     key, float(global_max_commute) if global_max_commute is not None else 30.0
@@ -485,15 +544,16 @@ class BuyerIntelligenceService:
             subscores["building_features"] = round(_clamp(bf_score), 2)
 
         # ---- 3. Weighted Composite Score ----
-        weights = profile.soft_weights if profile.soft_weights else DEFAULT_SOFT_WEIGHTS
         if not passed_hard:
             composite = 0.0
         else:
             w_total = 0.0
             w_score = 0.0
             for dim, score_val in subscores.items():
-                w = float(weights.get(dim, 0.0))
-                if w > 0:
+                if not _is_finite_number(score_val):
+                    continue
+                w = weights.get(dim, 0.0)
+                if w > 0 and math.isfinite(w):
                     w_score += score_val * w
                     w_total += w
             composite = round(_clamp(w_score / w_total), 2) if w_total > 0 else 50.0
@@ -561,22 +621,30 @@ class BuyerIntelligenceService:
 
         if checklist_updates:
             for key, val in checklist_updates.items():
-                if isinstance(val, bool):
-                    entry = checklist.get(key, {"label": key, "checked": False, "note": ""})
-                    entry["checked"] = val
-                    checklist[key] = entry
-                elif isinstance(val, Mapping):
-                    entry = checklist.get(key, {"label": key, "checked": False, "note": ""})
-                    entry.update(dict(val))
-                    checklist[key] = entry
+                raw_existing = checklist.get(key)
+                if isinstance(raw_existing, Mapping):
+                    entry = dict(raw_existing)
+                    entry.setdefault("label", key)
+                    entry.setdefault("checked", False)
+                    entry.setdefault("note", "")
                 else:
-                    existing_entry = checklist.get(key)
-                    label = (
-                        existing_entry["label"]
-                        if isinstance(existing_entry, Mapping) and "label" in existing_entry
-                        else key
-                    )
-                    checklist[key] = {"label": label, "checked": bool(val), "note": str(val)}
+                    entry = {"label": key, "checked": False, "note": ""}
+
+                if isinstance(val, bool):
+                    entry["checked"] = val
+                elif isinstance(val, Mapping):
+                    for k2, v2 in val.items():
+                        if k2 == "note":
+                            entry["note"] = "" if v2 is None else str(v2)
+                        elif k2 == "checked":
+                            entry["checked"] = bool(v2)
+                        else:
+                            entry[k2] = v2
+                elif val is None:
+                    entry["note"] = ""
+                else:
+                    entry["note"] = str(val)
+                checklist[key] = entry
 
         item = ShortlistItem(
             cluster_id=cluster_id,

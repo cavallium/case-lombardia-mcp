@@ -590,6 +590,31 @@ class DeduplicationEngine:
             offset += page_size
         return rows
 
+    async def _load_all_clusters(
+        self,
+        *,
+        contract_type: str | None = None,
+        page_size: int = 1000,
+    ) -> list[PropertyCluster]:
+        """Paginate through db.list_clusters without silently truncating."""
+        assert self.db is not None
+        rows: list[PropertyCluster] = []
+        offset = 0
+        while True:
+            batch = await self.db.list_clusters(
+                contract_type=contract_type,
+                include_listings=False,
+                limit=page_size,
+                offset=offset,
+            )
+            if not batch:
+                break
+            rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return rows
+
     async def ingest_listings(
         self,
         listings: Sequence[Listing],
@@ -607,6 +632,9 @@ class DeduplicationEngine:
         contract_types_seen: set[str] = set()
         ingested_listing_ids: set[int] = set()
         listing_red_flags: dict[int, list[RedFlag]] = {}
+        forced_changed_cids: set[str] = set()
+        prior_affected_cids: set[str] = set()
+        ctype_changed_listing_ids: set[int] = set()
 
         # Step 1: Upsert each listing & record snapshots on creation or change
         for raw_listing in listings:
@@ -650,6 +678,19 @@ class DeduplicationEngine:
                     content_hash=chash,
                 )
             else:
+                prev_cid = existing_row.get("cluster_id")
+                prev_status = existing_row.get("status")
+                prev_ctype = existing_row.get("contract_type")
+                if prev_ctype and prev_ctype != listing.contract_type:
+                    contract_types_seen.add(str(prev_ctype))
+                    ctype_changed_listing_ids.add(lid)
+                    if prev_cid:
+                        forced_changed_cids.add(str(prev_cid))
+                        prior_affected_cids.add(str(prev_cid))
+                if prev_status != listing.status and prev_cid:
+                    forced_changed_cids.add(str(prev_cid))
+                    prior_affected_cids.add(str(prev_cid))
+
                 snapshots = await db.get_listing_snapshots(lid)
                 last_hash = snapshots[-1]["content_hash"] if snapshots else None
                 changed = (
@@ -673,6 +714,7 @@ class DeduplicationEngine:
 
         # Step 2: Relisting detection for newly created active listings vs removed listings
         relisting_links: dict[int, tuple[str, dict[str, Any], int, PairScore]] = {}
+        claimed_old_ids: set[int] = set()
         now_utc = datetime.now(UTC)
 
         for ctype in sorted(contract_types_seen):
@@ -681,26 +723,35 @@ class DeduplicationEngine:
             )
             if not removed_listings:
                 continue
+            old_row_ts_cache: dict[int, datetime | None] = {}
             for new_lid in sorted(newly_created_ids):
                 new_l = await db.get_listing(new_lid)
                 if new_l is None or new_l.status != "active" or new_l.contract_type != ctype:
                     continue
                 best_match: tuple[float, Listing, PairScore, float] | None = None
                 for old_l in removed_listings:
-                    if old_l.listing_id is None or old_l.listing_id == new_lid:
+                    if (
+                        old_l.listing_id is None
+                        or old_l.listing_id == new_lid
+                        or old_l.listing_id in claimed_old_ids
+                    ):
                         continue
-                    old_row = await db.get_listing_by_portal_id(old_l.portal, old_l.portal_listing_id)
-                    ref_dt = _parse_iso_utc(
-                        (old_row or {}).get("removed_at") or (old_row or {}).get("last_seen_at")
-                    )
+                    if not self.passes_blocking(new_l, old_l):
+                        continue
+                    if old_l.listing_id not in old_row_ts_cache:
+                        old_row = await db.get_listing_by_portal_id(
+                            old_l.portal, old_l.portal_listing_id
+                        )
+                        old_row_ts_cache[old_l.listing_id] = _parse_iso_utc(
+                            (old_row or {}).get("removed_at") or (old_row or {}).get("last_seen_at")
+                        )
+                    ref_dt = old_row_ts_cache[old_l.listing_id]
                     gap_days = (
                         max(0.0, (now_utc - ref_dt).total_seconds() / 86400.0)
                         if ref_dt is not None
                         else 0.0
                     )
                     if gap_days > RELISTING_WINDOW_DAYS:
-                        continue
-                    if not self.passes_blocking(new_l, old_l):
                         continue
                     ps = self.score_pair(new_l, old_l)
                     if (
@@ -713,9 +764,11 @@ class DeduplicationEngine:
 
                 if best_match is not None:
                     score_val, old_l, ps, gap_days = best_match
+                    old_id = int(old_l.listing_id)  # type: ignore[arg-type]
+                    claimed_old_ids.add(old_id)
                     target_cid = old_l.cluster_id or f"clu_{uuid.uuid4().hex[:12]}"
                     event = {
-                        "old_listing_id": old_l.listing_id,
+                        "old_listing_id": old_id,
                         "new_listing_id": new_lid,
                         "old_portal": old_l.portal,
                         "new_portal": new_l.portal,
@@ -727,10 +780,11 @@ class DeduplicationEngine:
                         "confidence": score_val,
                         "detected_at": now_utc.isoformat(),
                     }
-                    relisting_links[new_lid] = (target_cid, event, int(old_l.listing_id), ps)
+                    relisting_links[new_lid] = (target_cid, event, old_id, ps)
 
         # Step 3: Cluster active listings per contract_type respecting user overrides
         affected_cluster_ids: list[str] = []
+        rebuilt_active_cids: set[str] = set()
         all_user_overrides = await db.list_user_match_overrides()
 
         for ctype in sorted(contract_types_seen):
@@ -741,7 +795,11 @@ class DeduplicationEngine:
             # Snapshot prior cluster membership so untouched clusters can be skipped cleanly
             prev_members_by_cid: dict[str, set[int]] = {}
             for item in active_listings:
-                if item.cluster_id and item.listing_id is not None:
+                if (
+                    item.cluster_id
+                    and item.listing_id is not None
+                    and item.listing_id not in ctype_changed_listing_ids
+                ):
                     prev_members_by_cid.setdefault(item.cluster_id, set()).add(item.listing_id)
 
             # Collect user overrides for candidate pairs via single O(1) DB read
@@ -764,21 +822,33 @@ class DeduplicationEngine:
                 user_confirmed=user_confirmed,
             )
 
+            # Track which cluster_ids are actively owned by existing members of each group
+            cid_owner_groups: dict[str, set[int]] = {}
+            for g_idx, grp in enumerate(grouped):
+                for item in grp:
+                    if item.cluster_id and item.listing_id not in ctype_changed_listing_ids:
+                        cid_owner_groups.setdefault(item.cluster_id, set()).add(g_idx)
+
             # Pass 1: Assign surviving cluster_id for EVERY group before computing absorptions
             used_cluster_ids: set[str] = set()
             group_cluster_ids: list[str] = []
             group_candidate_cids: list[list[str]] = []
 
-            for grp in grouped:
-                # Prefer relisting target_cid if any member matched a removed listing
+            for g_idx, grp in enumerate(grouped):
+                # Prefer relisting target_cid ONLY when NOT actively owned by another group
                 candidate_cids: list[str] = []
                 for item in grp:
                     if item.listing_id in relisting_links:
                         tcid = relisting_links[item.listing_id][0]
-                        if tcid not in candidate_cids:
+                        owned_by_other = bool(cid_owner_groups.get(tcid, set()) - {g_idx})
+                        if not owned_by_other and tcid not in candidate_cids:
                             candidate_cids.append(tcid)
                 for item in grp:
-                    if item.cluster_id and item.cluster_id not in candidate_cids:
+                    if (
+                        item.cluster_id
+                        and item.listing_id not in ctype_changed_listing_ids
+                        and item.cluster_id not in candidate_cids
+                    ):
                         candidate_cids.append(item.cluster_id)
 
                 chosen_cid: str | None = None
@@ -792,6 +862,8 @@ class DeduplicationEngine:
                 used_cluster_ids.add(chosen_cid)
                 group_cluster_ids.append(chosen_cid)
                 group_candidate_cids.append(candidate_cids)
+
+            rebuilt_active_cids.update(group_cluster_ids)
 
             # Pass 2: Only non-surviving candidate cluster_ids can be absorbed (prevents split+merge theft!)
             all_surviving_cids = set(group_cluster_ids)
@@ -838,35 +910,56 @@ class DeduplicationEngine:
                         entry_b["other_cluster_id"] = cid_a
                         possible_dups_by_cid[cid_b].append(entry_b)
 
+            existing_clusters_by_cid = {
+                cl.cluster_id: cl for cl in await self._load_all_clusters(contract_type=ctype)
+            }
+
             # Determine which clusters actually changed (skip rewriting completely untouched clusters)
             changed_cids: set[str] = set()
             for cid, grp in zip(group_cluster_ids, grouped, strict=True):
+                existing_cl = existing_clusters_by_cid.get(cid)
                 if (
-                    any(item.listing_id in ingested_listing_ids for item in grp)
+                    cid in forced_changed_cids
+                    or existing_cl is None
+                    or any(item.listing_id in ingested_listing_ids for item in grp)
                     or any(item.listing_id in relisting_links for item in grp)
                     or bool(absorbed_cluster_ids.get(cid))
                     or prev_members_by_cid.get(cid) != new_members_by_cid.get(cid)
                     or any(item.cluster_id != cid for item in grp)
+                    or existing_cl.possible_duplicates != possible_dups_by_cid.get(cid, [])
                 ):
                     changed_cids.add(cid)
-            for cid in group_cluster_ids:
-                if cid in changed_cids:
-                    continue
-                for dup in possible_dups_by_cid.get(cid, []):
-                    if (
-                        dup.get("listing_id_a") in ingested_listing_ids
-                        or dup.get("listing_id_b") in ingested_listing_ids
-                        or dup.get("other_cluster_id") in changed_cids
-                    ):
-                        changed_cids.add(cid)
-                        break
+
+            # Propagate possible_duplicates invalidations so no dangling other_cluster_id remains
+            while True:
+                added = False
+                referenced_dirty = changed_cids | claimed_absorbed | prior_affected_cids
+                for cid in group_cluster_ids:
+                    if cid in changed_cids:
+                        continue
+                    existing_cl = existing_clusters_by_cid.get(cid)
+                    persisted_dups = existing_cl.possible_duplicates if existing_cl else []
+                    all_dups = (*possible_dups_by_cid.get(cid, []), *persisted_dups)
+                    for dup in all_dups:
+                        if (
+                            dup.get("listing_id_a") in ingested_listing_ids
+                            or dup.get("listing_id_b") in ingested_listing_ids
+                            or dup.get("other_cluster_id") in referenced_dirty
+                        ):
+                            changed_cids.add(cid)
+                            added = True
+                            break
+                if not added:
+                    break
 
             # Upsert changed clusters, update listing cluster_ids, and persist cluster_matches
             for cid, grp in zip(group_cluster_ids, grouped, strict=True):
                 if cid not in changed_cids:
                     continue
                 # Merge existing cluster metadata (earliest_seen_at, initial_min_price, relisting_history)
-                existing_cluster = await db.get_cluster(cid, include_listings=False)
+                existing_cluster = existing_clusters_by_cid.get(cid) or await db.get_cluster(
+                    cid, include_listings=False
+                )
                 relist_hist: list[dict[str, Any]] = (
                     list(existing_cluster.relisting_history) if existing_cluster else []
                 )
@@ -939,10 +1032,11 @@ class DeduplicationEngine:
                     if item.listing_id is not None:
                         await db.update_listing_cluster(item.listing_id, cid)
 
-                # Persist relisting match rows and ensure old listing points to surviving cluster
+                # Persist relisting match rows, transition old listing to 'relisted', & link to survivor
                 for item in grp:
                     if item.listing_id in relisting_links:
                         _tcid, _ev, old_id, ps = relisting_links[item.listing_id]
+                        await db.mark_listing_removed(listing_id=old_id, status="relisted")
                         await db.update_listing_cluster(old_id, cid)
                         await db.upsert_cluster_match(
                             cid,
@@ -972,7 +1066,7 @@ class DeduplicationEngine:
                         await db.migrate_shortlist_item(old_cid, cid)
                         await db.delete_cluster(old_cid)
 
-                if any(item.listing_id in ingested_listing_ids for item in grp):
+                if any(item.listing_id in ingested_listing_ids for item in grp) or cid in forced_changed_cids:
                     affected_cluster_ids.append(cid)
 
             # Persist pairwise matches (auto_merged & possible_duplicate); preserves user overrides!
@@ -1002,6 +1096,24 @@ class DeduplicationEngine:
                         "possible_duplicate",
                         {"signals": ps.signals, "vetoes": ps.vetoes_applied},
                     )
+
+        # Zero out counts for any previously-affected cluster left with zero active listings
+        for prev_cid in sorted(prior_affected_cids):
+            if prev_cid in rebuilt_active_cids:
+                continue
+            cl = await db.get_cluster(prev_cid, include_listings=True)
+            if cl is None:
+                continue
+            active_remaining = [
+                x for x in cl.listings if x.status == "active" and x.contract_type == cl.contract_type
+            ]
+            if not active_remaining:
+                cl.active_listing_cnt = 0
+                cl.agency_cnt = 0
+                cl.portal_cnt = 0
+                cl.possible_duplicates = []
+                await db.upsert_cluster(cl)
+                affected_cluster_ids.append(prev_cid)
 
         # Return fresh canonical clusters from DB (hydrated with listings & red flags)
         results: list[PropertyCluster] = []
@@ -1041,18 +1153,21 @@ class DeduplicationEngine:
             raise RuntimeError("DeduplicationEngine requires a Database instance")
         db = self.db
 
+        portal_norm = portal.strip().lower() if portal is not None else None
+        pid_norm = portal_listing_id.strip() if portal_listing_id is not None else None
+
         target_cluster_id: str | None = None
         if listing_id is not None:
             existing = await db.get_listing(listing_id)
             target_cluster_id = existing.cluster_id if existing else None
-        elif portal and portal_listing_id:
-            row = await db.get_listing_by_portal_id(portal, portal_listing_id)
+        elif portal_norm and pid_norm:
+            row = await db.get_listing_by_portal_id(portal_norm, pid_norm)
             target_cluster_id = row["cluster_id"] if row else None
 
         ok = await db.mark_listing_removed(
             listing_id=listing_id,
-            portal=portal,
-            portal_listing_id=portal_listing_id,
+            portal=portal_norm,
+            portal_listing_id=pid_norm,
             status=status,
         )
         if not ok:
@@ -1078,6 +1193,7 @@ class DeduplicationEngine:
                     cl.active_listing_cnt = 0
                     cl.agency_cnt = 0
                     cl.portal_cnt = 0
+                    cl.possible_duplicates = []
                     await db.upsert_cluster(cl)
         return True
 
@@ -1173,6 +1289,7 @@ class DeduplicationEngine:
         comune = next((x.comune for x in active_listings if x.comune), "")
         provincia = next((x.provincia for x in active_listings if x.provincia), None)
         quartiere = next((x.quartiere for x in active_listings if x.quartiere), None)
+        cap = next((x.cap for x in active_listings if x.cap), None)
 
         rf_by_code: dict[str, RedFlag] = {}
         for x in active_listings:
@@ -1187,6 +1304,7 @@ class DeduplicationEngine:
             comune=comune,
             provincia=provincia,
             quartiere=quartiere,
+            cap=cap,
             canonical_address=addr_rep.address_raw,
             street_norm=street_norm,
             civic_norm=civic_norm,

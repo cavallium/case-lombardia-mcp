@@ -31,6 +31,7 @@ from case_lombardia_mcp.portals.base import (
     parse_italian_int,
     parse_italian_number,
     parse_json_ld_listings,
+    parse_positive_number,
     slugify_location,
 )
 
@@ -138,7 +139,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
 
     price_raw = obj.get("price")
     if isinstance(price_raw, dict):
-        price_eur = parse_italian_number(
+        price_eur = parse_positive_number(
             first_present(
                 price_raw.get("value"),
                 price_raw.get("amount"),
@@ -146,7 +147,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
             )
         )
     else:
-        price_eur = parse_italian_number(price_raw)
+        price_eur = parse_positive_number(price_raw)
 
     agency_obj = obj.get("agency")
     agency_name: str | None = None
@@ -190,7 +191,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
                 obj.get("condoFees"), obj.get("speseCondominiali"), features.get("condoFees")
             )
         ),
-        sqm=parse_italian_number(
+        sqm=parse_positive_number(
             first_present(obj.get("mq"), obj.get("sqm"), obj.get("size"), features.get("mq"))
         ),
         rooms=parse_italian_int(

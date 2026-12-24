@@ -33,6 +33,7 @@ from case_lombardia_mcp.portals.base import (
     parse_italian_int,
     parse_italian_number,
     parse_json_ld_listings,
+    parse_positive_number,
     slugify_location,
 )
 
@@ -160,7 +161,7 @@ def _parse_real_estate_obj(
 
     price_raw = re_obj.get("price")
     if isinstance(price_raw, dict):
-        price_eur = parse_italian_number(
+        price_eur = parse_positive_number(
             first_present(
                 price_raw.get("value"),
                 price_raw.get("formattedValue"),
@@ -168,14 +169,14 @@ def _parse_real_estate_obj(
             )
         )
     else:
-        price_eur = parse_italian_number(price_raw)
+        price_eur = parse_positive_number(price_raw)
 
     costs = prop.get("costs") if isinstance(prop.get("costs"), dict) else {}
     condo_fees = parse_italian_number(
         first_present(costs.get("condominiumExpenses"), prop.get("condominiumExpenses"))
     )
 
-    sqm = parse_italian_number(first_present(prop.get("surfaceValue"), prop.get("surface")))
+    sqm = parse_positive_number(first_present(prop.get("surfaceValue"), prop.get("surface")))
     rooms = parse_italian_int(prop.get("rooms"))
     bathrooms = parse_italian_int(prop.get("bathrooms"))
 
@@ -349,6 +350,16 @@ def _extract_next_data_results(next_data: dict[str, Any]) -> list[dict[str, Any]
     return found
 
 
+def _dedup_listings(listings: list[Listing]) -> list[Listing]:
+    seen: set[str] = set()
+    unique: list[Listing] = []
+    for item in listings:
+        if item.portal_listing_id not in seen:
+            seen.add(item.portal_listing_id)
+            unique.append(item)
+    return unique
+
+
 def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> list[Listing]:
     """Parse Immobiliare.it Next.js JSON, search results, or Apify export into canonical Listings."""
     listings: list[Listing] = []
@@ -359,7 +370,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
                 parsed = _parse_real_estate_obj(item, default_url=default_url)
                 if parsed is not None:
                     listings.append(parsed)
-            return listings
+            return _dedup_listings(listings)
         if "results" in payload and isinstance(payload["results"], list):
             for item in payload["results"]:
                 if isinstance(item, dict):
@@ -368,7 +379,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
                     )
                     if parsed is not None:
                         listings.append(parsed)
-            return listings
+            return _dedup_listings(listings)
         if "realEstate" in payload or "properties" in payload:
             parsed = _parse_real_estate_obj(payload, default_url=default_url)
             return [parsed] if parsed is not None else []
@@ -386,7 +397,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
             )
             if parsed is not None:
                 listings.append(parsed)
-    return listings
+    return _dedup_listings(listings)
 
 
 def parse_immobiliare_html(html: str, *, default_url: str | None = None) -> list[Listing]:

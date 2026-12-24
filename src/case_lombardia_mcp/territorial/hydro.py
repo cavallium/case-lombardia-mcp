@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 from typing import Any
 
@@ -50,20 +51,21 @@ _FLOOD_RANK: dict[str, int] = {"P1": 1, "P2": 2, "P3": 3}
 _LANDSLIDE_RANK: dict[str, int] = {"AA": 1, "P1": 2, "P2": 3, "P3": 4, "P4": 5}
 _ROMAN_TO_RANK: dict[str, int] = {"I": 1, "II": 2, "III": 3, "IV": 4}
 
+_FEASIBILITY_NUMERIC_TRAILING_ZERO_RE = re.compile(r"^([1-4])\.0+$")
 _FEASIBILITY_ARABIC_PREFIX_RE = re.compile(
-    r"\b(?:classe|cl\.?)\s*([1-4])(?:[a-d]\d?)?\b",
+    r"\b(?:classe|cl\.?)\s*([1-4])(?:\.0+)?[°º]?(?:[a-d](?:[_\-.]?\d)?)?(?![a-z0-9])",
     re.IGNORECASE,
 )
 _FEASIBILITY_ARABIC_LEADING_RE = re.compile(
-    r"^\s*([1-4])(?:[a-d]\d?)?(?:\s*[-–—:(,]|$)",
+    r"^\s*([1-4])[°º]?(?:[a-d](?:[_\-.]?\d)?)?(?:\s*[-–—:(,]|$)",
     re.IGNORECASE,
 )
 _FEASIBILITY_ROMAN_PREFIX_RE = re.compile(
-    r"\b(?:classe|cl\.?)\s*(IV|III|II|I)(?:[a-d]\d?)?\b",
+    r"\b(?:classe|cl\.?)\s*(IV|III|II|I)[°º]?(?:[a-d](?:[_\-.]?\d)?)?(?![a-z0-9])",
     re.IGNORECASE,
 )
 _FEASIBILITY_ROMAN_LEADING_RE = re.compile(
-    r"^\s*(IV|III|II|I)(?:[a-d]\d?)?(?:\s*[-–—:(,]|$)",
+    r"^\s*(IV|III|II|I)[°º]?(?:[a-d](?:[_\-.]?\d)?)?(?:\s*[-–—:(,]|$)",
     re.IGNORECASE,
 )
 
@@ -72,20 +74,29 @@ _WMS_LANDSLIDE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _WMS_LANDSLIDE_LEVEL_RE = re.compile(r"\b(P[1-4]|AA)\b", re.IGNORECASE)
+_WMS_FLOOD_KEY_RE = re.compile(
+    r"(?:peric|hazard|class|livell|liv_|grado|scenar|alluvion|idraul|flood|probab|sigla)",
+    re.IGNORECASE,
+)
+
+_FLOOD_P_TOKEN_RE = re.compile(r"\b(P[1-3])\b", re.IGNORECASE)
+_FLOOD_WORD_TOKEN_RE = re.compile(r"\b(elevat[ao]|alt[ao]|medi[ao]|bass[ao]|scars[ao])\b", re.IGNORECASE)
+_FLOOD_HML_TOKEN_RE = re.compile(r"(?<!\d)(?<!\d\s)(?<!['’])\b([HML])\b(?!['’])", re.IGNORECASE)
 
 
-def _valid_arcgis_json(payload: Any) -> bool:
-    """Reject HTTP 200 ArcGIS JSON error envelopes from api_cache."""
-    return isinstance(payload, dict) and not payload.get("error")
-
-
-def _parse_feasibility_class_rank(raw: str | None) -> int:
+def _parse_feasibility_class_rank(raw: Any) -> int:
     """Parse RL geological feasibility class (Arabic 1-4 / subclasses / Roman I-IV) to rank 1..4 (0 if unknown)."""
-    if not raw:
+    if raw is None or isinstance(raw, bool):
         return 0
-    text = str(raw).strip()
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return 0
+        text = str(int(raw))
+    else:
+        text = str(raw).strip()
     if not text:
         return 0
+    text = _FEASIBILITY_NUMERIC_TRAILING_ZERO_RE.sub(r"\1", text)
 
     m = _FEASIBILITY_ARABIC_PREFIX_RE.search(text) or _FEASIBILITY_ARABIC_LEADING_RE.match(text)
     if m:
@@ -104,25 +115,62 @@ def clamp_idrogeo_radius(radius_meter: int) -> int:
 
 
 def _map_flood_code(raw: Any) -> str | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
-    s = str(raw).strip().upper()
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        s = str(int(raw))
+    else:
+        s = str(raw).strip()
+    if not s:
+        return None
+    su = s.upper()
     mapping = {
         "1": "P1",
+        "1.0": "P1",
         "L": "P1",
         "P1": "P1",
         "BASSA": "P1",
+        "SCARSA": "P1",
         "2": "P2",
+        "2.0": "P2",
         "M": "P2",
         "P2": "P2",
         "MEDIA": "P2",
         "3": "P3",
+        "3.0": "P3",
         "H": "P3",
         "P3": "P3",
         "ALTA": "P3",
         "ELEVATA": "P3",
     }
-    return mapping.get(s)
+    direct = mapping.get(su)
+    if direct:
+        return direct
+
+    p_matches = [m.upper() for m in _FLOOD_P_TOKEN_RE.findall(s)]
+    if p_matches:
+        return max(p_matches, key=lambda x: _FLOOD_RANK[x])
+
+    word_matches: list[str] = []
+    for w in _FLOOD_WORD_TOKEN_RE.findall(s):
+        wl = w.lower()
+        if wl.startswith(("elevat", "alt")):
+            word_matches.append("P3")
+        elif wl.startswith("medi"):
+            word_matches.append("P2")
+        elif wl.startswith(("bass", "scars")):
+            word_matches.append("P1")
+    if word_matches:
+        return max(word_matches, key=lambda x: _FLOOD_RANK[x])
+
+    hml_map = {"H": "P3", "M": "P2", "L": "P1"}
+    hml_matches = [hml_map[m.upper()] for m in _FLOOD_HML_TOKEN_RE.findall(s)]
+    if hml_matches:
+        return max(hml_matches, key=lambda x: _FLOOD_RANK[x])
+
+    return None
 
 
 def _map_landslide_code(raw: Any) -> str | None:
@@ -237,7 +285,6 @@ class HydroService:
             RL_ATTESTATO_IDENTIFY_URL,
             params=params,
             allow_text_plain_json=True,
-            cache_validator=_valid_arcgis_json,
         )
         if not isinstance(data, dict) or data.get("error"):
             err_msg = data.get("error") if isinstance(data, dict) else "invalid response"
@@ -392,9 +439,11 @@ class HydroService:
                     scenar = pick_arcgis_attr(
                         attrs,
                         "scenario di rischio",
+                        "scenario rischio",
                         "codscenar",
                         "cod scenar",
                         "scenario",
+                        "pericolosita idraulica",
                         "pericolosita",
                     )
                     mapped = _map_flood_code(scenar) or _map_flood_code(
@@ -510,6 +559,19 @@ class HydroService:
                             has_avalanche = True
                             if "Pericolo valanghe" not in vincoli:
                                 vincoli.append("Pericolo valanghe")
+                        elif (
+                            ("alluvion" in feat_id and _WMS_FLOOD_KEY_RE.search(kl))
+                            or "alluvion" in kl
+                            or "idraul" in kl
+                            or (
+                                "scenar" in kl
+                                and "frane" not in feat_id
+                                and "valang" not in feat_id
+                            )
+                        ):
+                            mapped = _map_flood_code(v)
+                            if mapped:
+                                flood_levels.add(mapped)
             except RedactedHttpError as exc:
                 logger.warning("ISPRA GeoServer WMS fallback failed: %s", exc)
                 degraded.append("ispra_wms_fallback_unavailable")

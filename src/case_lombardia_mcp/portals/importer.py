@@ -23,10 +23,13 @@ from case_lombardia_mcp.portals.base import (
     normalize_energy_class,
     normalize_property_type,
     normalize_provincia,
+    parse_bool_flag,
     parse_coord,
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_json_ld_listings,
+    parse_positive_number,
 )
 from case_lombardia_mcp.portals.casa import parse_casa_html, parse_casa_json
 from case_lombardia_mcp.portals.idealista import parse_idealista_html, parse_idealista_json
@@ -51,6 +54,7 @@ _PORTAL_URL_PATTERNS: dict[PortalName, re.Pattern[str]] = {
     "casa": re.compile(r"^/immobili/(\d+)/?$"),
 }
 
+_SUBITO_URL_ID_RE = re.compile(r"-(\d+)\.htm")
 _SUBITO_URN_RE = re.compile(r"^id:ad:[A-Za-z0-9_-]+:list:[A-Za-z0-9_-]+$")
 
 
@@ -166,20 +170,62 @@ def _detect_portal_from_html(html: str, url: str | None = None) -> PortalName | 
     from_url = _detect_portal_from_url(url)
     if from_url is not None:
         return from_url
+
+    soup = BeautifulSoup(html, "html.parser")
+    # 1. Authoritative canonical / og:url links BEFORE loose domain prose
+    canonical_link = soup.find("link", rel="canonical")
+    if canonical_link and canonical_link.get("href"):
+        from_canon = _detect_portal_from_url(str(canonical_link["href"]))
+        if from_canon is not None:
+            return from_canon
+    og_url = soup.find("meta", attrs={"property": "og:url"})
+    if og_url and og_url.get("content"):
+        from_og = _detect_portal_from_url(str(og_url["content"]))
+        if from_og is not None:
+            return from_og
+
+    # 2. Portal-specific structural markers BEFORE loose domain substrings
+    next_script = soup.find("script", id="__NEXT_DATA__")
+    if next_script is not None:
+        raw_next = (next_script.string or next_script.get_text() or "").strip()
+        if raw_next:
+            try:
+                next_data = json.loads(raw_next)
+            except ValueError:
+                next_data = None
+            if isinstance(next_data, dict):
+                props = next_data.get("props")
+                page_props = props.get("pageProps") if isinstance(props, dict) else None
+                if isinstance(page_props, dict):
+                    if isinstance(page_props.get("ad"), dict):
+                        return "subito"
+                    if any(
+                        k in page_props
+                        for k in ("detailData", "searchList", "dehydratedState", "results", "listings")
+                    ):
+                        return "immobiliare"
+            next_low = raw_next.lower()
+            if '"detaildata"' in next_low or '"searchlist"' in next_low or '"realestate"' in next_low:
+                return "immobiliare"
+            if '"ad"' in next_low and '"urn"' in next_low:
+                return "subito"
+
     low = html.lower()
+    if "window.__initial_state__" in low:
+        return "casa"
+    if soup.select_one(".main-info__title-main") is not None or "main-info__title-main" in low:
+        return "idealista"
+
+    # 3. Loose domain substrings as lowest-priority heuristic
     if "immobiliare.it" in low:
         return "immobiliare"
     if "subito.it" in low or "hades.subito.it" in low:
         return "subito"
-    if "window.__initial_state__" in low or "casa.it" in low:
+    if "casa.it" in low:
         return "casa"
-    if "idealista.it" in low or "main-info__title-main" in low:
+    if "idealista.it" in low:
         return "idealista"
-    if "__next_data__" in low:
-        if '"detaildata"' in low or '"searchlist"' in low or '"realestate"' in low:
-            return "immobiliare"
-        if '"ad"' in low and '"urn"' in low:
-            return "subito"
+    if next_script is not None:
         return "immobiliare"
     return None
 
@@ -200,34 +246,12 @@ def _parse_subito_html_fallback(html: str, *, default_url: str | None = None) ->
                         return parse_subito_json(ad)
             except ValueError:
                 pass
-    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-        raw_text = script.string or script.get_text()
-        if not raw_text or not raw_text.strip():
-            continue
-        try:
-            data = json.loads(raw_text)
-        except ValueError:
-            continue
-        blocks = data if isinstance(data, list) else [data]
-        out: list[Listing] = []
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            offers = block.get("offers") if isinstance(block.get("offers"), dict) else {}
-            item = ApifyActorClient.normalize_item(
-                {
-                    "url": block.get("url") or offers.get("url") or default_url or "",
-                    "title": block.get("name") or "",
-                    "description": block.get("description") or "",
-                    "price": offers.get("price") or block.get("price"),
-                },
-                "subito",
-            )
-            if item is not None:
-                out.append(item)
-        if out:
-            return out
-    return []
+    return parse_json_ld_listings(
+        soup,
+        portal="subito",
+        default_url=default_url,
+        id_regex=_SUBITO_URL_ID_RE,
+    )
 
 
 def import_from_html(
@@ -243,24 +267,26 @@ def import_from_html(
             f"HTML payload exceeds maximum allowed import size of {MAX_IMPORT_BYTES // (1024 * 1024)} MiB."
         )
 
-    detected = portal or _detect_portal_from_html(html, url=url)
-    if detected == "immobiliare":
-        return parse_immobiliare_html(html, default_url=url)
-    if detected == "idealista":
-        return parse_idealista_html(html, default_url=url)
-    if detected == "casa":
-        return parse_casa_html(html, default_url=url)
-    if detected == "subito":
-        return _parse_subito_html_fallback(html, default_url=url)
+    parsers_by_portal = {
+        "immobiliare": parse_immobiliare_html,
+        "idealista": parse_idealista_html,
+        "casa": parse_casa_html,
+        "subito": _parse_subito_html_fallback,
+    }
+    if portal is not None:
+        parser = parsers_by_portal.get(portal)
+        return parser(html, default_url=url) if parser is not None else []
 
-    # Best-effort try all structured HTML parsers without echoing content
-    for parser in (
-        parse_immobiliare_html,
-        _parse_subito_html_fallback,
-        parse_casa_html,
-        parse_idealista_html,
-    ):
-        found = parser(html, default_url=url)
+    detected = _detect_portal_from_html(html, url=url)
+    ordered_portals: list[str] = []
+    if detected in parsers_by_portal:
+        ordered_portals.append(detected)
+    for name in ("immobiliare", "subito", "casa", "idealista"):
+        if name not in ordered_portals:
+            ordered_portals.append(name)
+
+    for name in ordered_portals:
+        found = parsers_by_portal[name](html, default_url=url)
         if found:
             return found
     return []
@@ -494,7 +520,7 @@ def import_manual_listing(data: dict[str, Any]) -> Listing:
 
     floor_raw = payload.get("floor_raw")
     floor_num = payload.get("floor_num")
-    is_top_floor = bool(payload.get("is_top_floor", False))
+    is_top_floor = bool(parse_bool_flag(payload.get("is_top_floor")))
     if floor_raw is not None:
         parsed_num, parsed_top = parse_floor_info(floor_raw)
         if floor_num is None:
@@ -520,33 +546,34 @@ def import_manual_listing(data: dict[str, Any]) -> Listing:
         status=payload.get("status") or "active",
         title=title,
         description=str(payload.get("description") or "").strip(),
-        price_eur=parse_italian_number(payload.get("price_eur")),
+        price_eur=parse_positive_number(payload.get("price_eur")),
         condo_fees_monthly=parse_italian_number(payload.get("condo_fees_monthly")),
-        sqm=parse_italian_number(payload.get("sqm")),
+        sqm=parse_positive_number(payload.get("sqm")),
         rooms=parse_italian_int(payload.get("rooms")),
         bathrooms=parse_italian_int(payload.get("bathrooms")),
         floor_raw=str(floor_raw) if floor_raw is not None else None,
         floor_num=floor_num,
         is_top_floor=is_top_floor,
-        has_elevator=payload.get("has_elevator"),
+        has_elevator=parse_bool_flag(payload.get("has_elevator")),
         ape_class=normalize_energy_class(payload.get("ape_class")),
         condition=payload.get("condition"),
         heating_type=payload.get("heating_type"),
-        has_balcony=payload.get("has_balcony"),
-        has_terrace=payload.get("has_terrace"),
-        has_garden=payload.get("has_garden"),
-        has_parking=payload.get("has_parking"),
-        has_ac=payload.get("has_ac"),
-        is_furnished=payload.get("is_furnished"),
+        has_balcony=parse_bool_flag(payload.get("has_balcony")),
+        has_terrace=parse_bool_flag(payload.get("has_terrace")),
+        has_garden=parse_bool_flag(payload.get("has_garden")),
+        has_parking=parse_bool_flag(payload.get("has_parking")),
+        has_ac=parse_bool_flag(payload.get("has_ac")),
+        is_furnished=parse_bool_flag(payload.get("is_furnished")),
         provincia=normalize_provincia(payload.get("provincia")),
         comune=payload.get("comune"),
         istat_code=payload.get("istat_code"),
         quartiere=payload.get("quartiere"),
+        cap=payload.get("cap"),
         address_raw=address_raw,
         lat=lat,
         lon=lon,
         coord_precision=coord_precision,
-        is_private_seller=bool(payload.get("is_private_seller", False)),
+        is_private_seller=bool(parse_bool_flag(payload.get("is_private_seller"))),
         agency_name=payload.get("agency_name"),
         portal_published_at=payload.get("portal_published_at"),
         photos=(

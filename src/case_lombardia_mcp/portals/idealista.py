@@ -31,16 +31,18 @@ from case_lombardia_mcp.portals.base import (
     parse_coord,
     parse_floor_info,
     parse_italian_int,
-    parse_italian_number,
     parse_json_ld_listings,
     parse_json_ld_payload,
+    parse_positive_number,
     slugify_location,
 )
+from case_lombardia_mcp.shared_utils import fold_italian
 
 IDEALISTA_TOKEN_URL = "https://api.idealista.com/oauth/token"
 IDEALISTA_SEARCH_URL = "https://api.idealista.com/3.5/it/search"
 IDEALISTA_CACHE_TTL_S = 900  # Preserve monthly Idealista API quota
 IDEALISTA_DEFAULT_DISTANCE_M = 15_000
+IDEALISTA_PROVINCE_FALLBACK_DISTANCE_M = 30_000
 _IDEALISTA_ID_RE = re.compile(r"/immobile/(\d+)")
 
 _PROP_TO_IDEALISTA_API: dict[str, str] = {
@@ -189,8 +191,8 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         status="active",
         title=title,
         description=str(elem.get("description") or "").strip(),
-        price_eur=parse_italian_number(elem.get("price")),
-        sqm=parse_italian_number(elem.get("size")),
+        price_eur=parse_positive_number(elem.get("price")),
+        sqm=parse_positive_number(elem.get("size")),
         rooms=parse_italian_int(elem.get("rooms")),
         bathrooms=parse_italian_int(elem.get("bathrooms")),
         floor_raw=floor_raw,
@@ -288,7 +290,7 @@ def parse_idealista_html(html: str, *, default_url: str | None = None) -> list[L
                 contract_type=normalize_contract_type(url, default="sale"),
                 title=title_el.get_text(strip=True) if title_el else "",
                 description=desc_el.get_text(" ", strip=True) if desc_el else "",
-                price_eur=parse_italian_number(price_el.get_text(strip=True)) if price_el else None,
+                price_eur=parse_positive_number(price_el.get_text(strip=True)) if price_el else None,
             )
         ]
     return []
@@ -314,15 +316,19 @@ class IdealistaAdapter:
     def build_search_url(self, query: SearchQuery) -> str:
         return build_idealista_search_url(query)
 
-    async def _get_access_token(self, *, force_refresh: bool = False) -> str:
+    async def _get_access_token(
+        self,
+        *,
+        force_refresh: bool = False,
+        stale_token: str | None = None,
+    ) -> str:
         async with self._token_lock:
             now = time.monotonic()
-            if (
-                not force_refresh
-                and self._access_token is not None
-                and now < self._token_expires_at
-            ):
-                return self._access_token
+            if self._access_token is not None and now < self._token_expires_at:
+                if not force_refresh:
+                    return self._access_token
+                if stale_token is not None and self._access_token != stale_token:
+                    return self._access_token
 
             key = self.settings.idealista_api_key
             secret = self.settings.idealista_api_secret
@@ -349,9 +355,11 @@ class IdealistaAdapter:
             self._token_expires_at = time.monotonic() + max(0, expires_in - 60)
             return token
 
-    def _resolve_center(self, query: SearchQuery) -> tuple[float, float]:
+    def _resolve_center_with_fallback(
+        self, query: SearchQuery
+    ) -> tuple[float, float, str | None]:
         if query.lat is not None and query.lon is not None:
-            return query.lat, query.lon
+            return query.lat, query.lon, None
         prov = resolve_province(query.provincia) if query.provincia else None
         if prov is None and query.comune:
             found_com = lookup_lombardia_comune(query.comune)
@@ -359,23 +367,43 @@ class IdealistaAdapter:
                 prov = PROVINCES[found_com[0]]
             else:
                 prov = resolve_province(query.comune)
-        if prov is not None:
-            return prov.capoluogo_lat, prov.capoluogo_lon
-        mi = PROVINCES["MI"]
-        return mi.capoluogo_lat, mi.capoluogo_lon
+        effective_prov = prov if prov is not None else PROVINCES["MI"]
+        lat, lon = effective_prov.capoluogo_lat, effective_prov.capoluogo_lon
+        warning: str | None = None
+        if query.comune and fold_italian(query.comune) != fold_italian(effective_prov.name):
+            warning = (
+                f"Idealista Official API v3.5 requires lat/lon coordinates; '{query.comune}' "
+                f"fell back to province capoluogo {effective_prov.name} ({effective_prov.sigla}) "
+                f"center ({lat:.4f}, {lon:.4f}) and post-filtered by comune. "
+                "Provide explicit lat/lon for exact municipality targeting."
+            )
+        return lat, lon, warning
 
-    def _build_v35_form(self, query: SearchQuery) -> dict[str, str]:
-        lat, lon = self._resolve_center(query)
+    def _resolve_center(self, query: SearchQuery) -> tuple[float, float]:
+        lat, lon, _warning = self._resolve_center_with_fallback(query)
+        return lat, lon
+
+    def _build_v35_form(
+        self, query: SearchQuery, *, center_override: tuple[float, float, str | None] | None = None
+    ) -> dict[str, str]:
+        lat, lon, center_warning = (
+            center_override if center_override is not None else self._resolve_center_with_fallback(query)
+        )
         max_items = min(max(query.limit, 1), 50)
         num_page = (max(query.offset, 0) // max_items) + 1
         order, sort_dir = _SORT_TO_IDEALISTA.get(query.sort, ("publicationDate", "desc"))
+        default_distance = (
+            IDEALISTA_PROVINCE_FALLBACK_DISTANCE_M
+            if center_warning is not None
+            else IDEALISTA_DEFAULT_DISTANCE_M
+        )
 
         form: dict[str, str] = {
             "country": "it",
             "operation": query.contract_type,
             "propertyType": _PROP_TO_IDEALISTA_API.get(query.property_type, "homes"),
             "center": f"{lat:.6f},{lon:.6f}",
-            "distance": str(query.radius_m or IDEALISTA_DEFAULT_DISTANCE_M),
+            "distance": str(query.radius_m or default_distance),
             "maxItems": str(max_items),
             "numPage": str(num_page),
             "order": order,
@@ -389,19 +417,27 @@ class IdealistaAdapter:
             form["minSize"] = str(query.min_sqm)
         if query.max_sqm is not None:
             form["maxSize"] = str(query.max_sqm)
-        # Do NOT map Italian `min_rooms` (locali) to Idealista exact-match `bedrooms`;
-        # room/seller filters are enforced accurately via `apply_post_filters(..., include_core_filters=True)`.
-        if query.min_bathrooms is not None:
-            form["bathrooms"] = str(query.min_bathrooms)
+        # Do NOT map `min_rooms` or `min_bathrooms` to Idealista exact-match `bedrooms`/`bathrooms`;
+        # room, bathroom, and seller filters are enforced accurately via `apply_post_filters(..., include_core_filters=True)`.
         return form
 
     async def _search_official_v35(
         self, query: SearchQuery, search_url: str
     ) -> PortalSearchOutput:
-        form = self._build_v35_form(query)
+        center_info = self._resolve_center_with_fallback(query)
+        center_warning = center_info[2]
+        form = self._build_v35_form(query, center_override=center_info)
         data: Any = None
         if self.http_client.db is not None:
-            cache_key = make_cache_key("idealista", "v35_search", IDEALISTA_SEARCH_URL, body=form)
+            cache_key = make_cache_key(
+                "idealista",
+                "v35_search",
+                IDEALISTA_SEARCH_URL,
+                body=form,
+                method="POST",
+                response_format="json",
+                headers={"Accept": "application/json"},
+            )
             data = await self.http_client.db.get_cache(cache_key)
 
         if data is None:
@@ -418,8 +454,8 @@ class IdealistaAdapter:
             except RedactedHttpError as exc:
                 if exc.status_code != 401:
                     raise
-                # Single 401 refresh retry
-                token = await self._get_access_token(force_refresh=True)
+                # Single 401 refresh retry (deduplicated across concurrent callers via stale_token)
+                token = await self._get_access_token(force_refresh=True, stale_token=token)
                 data = await self.http_client.post_json(
                     IDEALISTA_SEARCH_URL,
                     headers={"Authorization": f"Bearer {token}"},
@@ -434,7 +470,15 @@ class IdealistaAdapter:
         total_available = parse_italian_int(data.get("total")) if isinstance(data, dict) else None
         parsed = parse_idealista_json(data)
         matched = apply_post_filters(parsed, query, include_core_filters=True)
+        if center_warning is not None and query.comune:
+            target_comune = fold_italian(query.comune)
+            matched = [
+                item
+                for item in matched
+                if item.comune is None or fold_italian(item.comune) == target_comune
+            ]
         returned = matched[: query.limit]
+        warnings = [center_warning] if center_warning is not None else []
 
         return PortalSearchOutput(
             portal=self.portal_name,
@@ -449,6 +493,7 @@ class IdealistaAdapter:
             ),
             fetched_count=fetched_count,
             matched_count=len(matched),
+            warnings=warnings,
         )
 
     async def _search_apify(self, query: SearchQuery, search_url: str) -> PortalSearchOutput:

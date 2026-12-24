@@ -202,6 +202,56 @@ class TerritorialService:
                 seismic_res = s_out
             else:
                 degraded.append("seismic_branch_failed")
+
+            # Bridge hydro-resolved cod_istat/comune to offline DPC seismic table when live seismic
+            # endpoints did not yield a zona_sismica.
+            if (
+                hydro_res is not None
+                and (hydro_res.cod_istat or hydro_res.comune)
+                and (seismic_res is None or seismic_res.zona_sismica is None)
+            ):
+                try:
+                    offline_seismic = await self.seismic.assess_seismic(
+                        cod_istat=hydro_res.cod_istat,
+                        comune=hydro_res.comune,
+                        provincia=provincia,
+                    )
+                except Exception:
+                    offline_seismic = None
+
+                if offline_seismic is not None and offline_seismic.zona_sismica is not None:
+                    if seismic_res is None:
+                        seismic_res = offline_seismic.model_copy(
+                            update={"lat": lat, "lon": lon}
+                        )
+                    else:
+                        seismic_res = seismic_res.model_copy(
+                            update={
+                                "cod_istat": offline_seismic.cod_istat or seismic_res.cod_istat,
+                                "comune": offline_seismic.comune or seismic_res.comune,
+                                "provincia": offline_seismic.provincia or seismic_res.provincia,
+                                "zona_sismica": offline_seismic.zona_sismica,
+                                "zona_descrizione": offline_seismic.zona_descrizione,
+                                "ag_max_comune": (
+                                    offline_seismic.ag_max_comune
+                                    if offline_seismic.ag_max_comune is not None
+                                    else seismic_res.ag_max_comune
+                                ),
+                                "source_version": offline_seismic.source_version,
+                                "degraded_features": dedupe_preserve(
+                                    [
+                                        *seismic_res.degraded_features,
+                                        *offline_seismic.degraded_features,
+                                    ]
+                                ),
+                                "attributions": dedupe_preserve(
+                                    [
+                                        *seismic_res.attributions,
+                                        *offline_seismic.attributions,
+                                    ]
+                                ),
+                            }
+                        )
         elif scope == "hydro":
             hydro_res = await self.hydro.assess_hydro(
                 lat,

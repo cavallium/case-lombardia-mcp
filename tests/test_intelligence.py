@@ -1498,3 +1498,517 @@ class TestDeepAuditWave2Intelligence:
         assert after_drop.initial_min_price == pytest.approx(480_000.0)
 
 
+# =====================================================================
+# 8. Round 3 Audit Wave 2 regression tests (R3P-1..4, R3P-8..9, R3P-12, R3P-14..16, R3D-8..9)
+# =====================================================================
+
+
+class TestRound3AuditWave2Intelligence:
+    def test_r3p1_evaluate_cluster_aggregates_active_listing_red_flags(self, db: Database) -> None:
+        svc = BuyerIntelligenceService(db)
+        prof = build_default_profile(contract_type="sale")
+
+        active_nuda = _make_listing(
+            portal_listing_id="r3p1-active",
+            status="active",
+            red_flags=detect_red_flags(description="Vendesi nuda proprietà"),
+        )
+        removed_asta = _make_listing(
+            portal_listing_id="r3p1-removed",
+            status="removed",
+            red_flags=detect_red_flags(description="Immobile in asta giudiziaria"),
+        )
+        # Cluster itself has red_flags=[] (e.g., constructed directly without hydration)
+        cl = PropertyCluster(
+            cluster_id="clu-r3p1",
+            contract_type="sale",
+            comune="Milano",
+            min_price_eur=350_000.0,
+            listings=[active_nuda, removed_asta],
+            red_flags=[],
+        )
+        score = svc.evaluate_cluster(cl, prof)
+        assert score.passed_hard_rules is False
+        assert any("NUDA_PROPRIETA" in r for r in score.failed_rules)
+        assert not any("ASTA_GIUDIZIARIA" in r for r in score.failed_rules)
+
+    async def test_r3p2_r3d8_reingest_status_or_contract_change_updates_cluster_and_cap(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        l1 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r3p2-1",
+            price_eur=460_000.0,
+            address_raw="Via Torino 21, 20123 Milano",
+        )
+        l2 = _make_listing(
+            portal="idealista",
+            portal_listing_id="r3p2-2",
+            url="https://www.idealista.it/immobile/r3p2-2/",
+            agency_name="Agenzia Beta",
+            price_eur=440_000.0,
+            address_raw="Via Torino 21, 20123 Milano",
+        )
+        c_init = await engine.ingest_listings([l1, l2])
+        assert len(c_init) == 1
+        cid = c_init[0].cluster_id
+        assert c_init[0].cap == "20123"
+        assert c_init[0].active_listing_cnt == 2
+        assert c_init[0].price_spread_eur == 20_000.0
+
+        # Re-ingest l2 with status="removed" -> cluster MUST recompute counts & prices!
+        l2_rem = l2.model_copy(update={"status": "removed"})
+        await engine.ingest_listings([l2_rem])
+        after_one_rem = await db.get_cluster(cid, include_listings=True)
+        assert after_one_rem is not None
+        assert after_one_rem.active_listing_cnt == 1
+        assert after_one_rem.min_price_eur == 460_000.0
+        assert after_one_rem.max_price_eur == 460_000.0
+        assert after_one_rem.price_spread_eur == 0.0
+
+        # Re-ingest l1 as status="expired" -> cluster left with 0 active listings MUST zero counts!
+        l1_exp = l1.model_copy(update={"status": "expired"})
+        await engine.ingest_listings([l1_exp])
+        after_zero = await db.get_cluster(cid, include_listings=True)
+        assert after_zero is not None
+        assert after_zero.active_listing_cnt == 0
+        assert after_zero.agency_cnt == 0
+        assert after_zero.portal_cnt == 0
+
+        # Contract type change: sale -> rent leaves old sale cluster zeroed and creates new rent cluster
+        l3 = _make_listing(
+            portal="casa",
+            portal_listing_id="r3p2-3",
+            url="https://www.casa.it/immobili/r3p2-3/",
+            address_raw="Via Brera 10, 20121 Milano",
+            lat=45.4725,
+            lon=9.1882,
+            contract_type="sale",
+            price_eur=500_000.0,
+        )
+        c3 = await engine.ingest_listings([l3])
+        old_sale_cid = c3[0].cluster_id
+        l3_rent = l3.model_copy(update={"contract_type": "rent", "price_eur": 2_200.0})
+        c3_rent = await engine.ingest_listings([l3_rent])
+        assert len(c3_rent) >= 1
+        rent_cl = next(c for c in c3_rent if c.contract_type == "rent")
+        assert rent_cl.cluster_id != old_sale_cid
+        assert rent_cl.cap == "20121"
+        old_sale_reloaded = await db.get_cluster(old_sale_cid, include_listings=False)
+        assert old_sale_reloaded is not None
+        assert old_sale_reloaded.active_listing_cnt == 0
+        assert old_sale_reloaded.agency_cnt == 0
+        assert old_sale_reloaded.portal_cnt == 0
+
+    async def test_r3p3_relisted_status_no_duplicate_relistings_and_no_cluster_theft(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        old_l = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r3p3-old",
+            agency_name="Agenzia Alfa",
+            price_eur=450_000.0,
+        )
+        c1 = await engine.ingest_listings([old_l])
+        orig_cid = c1[0].cluster_id
+        assert await engine.mark_listing_removed(portal="immobiliare", portal_listing_id="r3p3-old")
+
+        # Two brand-new listings arrive in the same batch matching old_l -> AT MOST ONE relisting fires!
+        new_1 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r3p3-new-1",
+            url="https://www.immobiliare.it/annunci/r3p3-new-1/",
+            agency_name="Agenzia Alfa",
+            price_eur=445_000.0,
+        )
+        new_2 = _make_listing(
+            portal="idealista",
+            portal_listing_id="r3p3-new-2",
+            url="https://www.idealista.it/immobile/r3p3-new-2/",
+            agency_name="Agenzia Beta",
+            price_eur=445_000.0,
+        )
+        c2 = await engine.ingest_listings([new_1, new_2])
+        assert len(c2) == 1
+        assert c2[0].cluster_id == orig_cid
+        assert c2[0].relisting_cnt == 1
+
+        # Old listing MUST be transitioned to status="relisted" in DB!
+        old_row = await db.get_listing_by_portal_id("immobiliare", "r3p3-old")
+        assert old_row is not None
+        assert old_row["status"] == "relisted"
+
+        # A third new listing arriving in a later batch MUST NOT trigger a phantom 2nd relisting from r3p3-old
+        new_3 = _make_listing(
+            portal="casa",
+            portal_listing_id="r3p3-new-3",
+            url="https://www.casa.it/immobili/r3p3-new-3/",
+            agency_name="Agenzia Gamma",
+            price_eur=445_000.0,
+        )
+        c3 = await engine.ingest_listings([new_3])
+        assert c3[0].relisting_cnt == 1
+
+        # Pass 1 theft guard: relisting tcid actively owned by another group MUST NOT be stolen!
+        s_keep = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r3p3-keep",
+            url="https://www.immobiliare.it/annunci/r3p3-keep/",
+            address_raw="Via Dante 10",
+            lat=45.4660,
+            lon=9.1850,
+            agency_name="Agenzia Uno",
+            price_eur=500_000.0,
+            floor_num=2.0,
+            floor_raw="2° piano",
+        )
+        s_rem = _make_listing(
+            portal="idealista",
+            portal_listing_id="r3p3-rem",
+            url="https://www.idealista.it/immobile/r3p3-rem/",
+            address_raw="Via Dante 10",
+            lat=45.4660,
+            lon=9.1850,
+            agency_name="Agenzia Due",
+            price_eur=500_000.0,
+            floor_num=3.0,
+            floor_raw="3° piano",
+        )
+        c_pair = await engine.ingest_listings([s_keep, s_rem])
+        assert len(c_pair) == 1
+        owned_cid = c_pair[0].cluster_id
+        assert await engine.mark_listing_removed(portal="idealista", portal_listing_id="r3p3-rem")
+
+        # New listing on floor 4 matches s_rem (floor 3, diff=1) as relisting (tcid=owned_cid),
+        # but is vetoed against s_keep (floor 2 vs 4, diff=2) -> distinct groups!
+        s_relist_f4 = _make_listing(
+            portal="casa",
+            portal_listing_id="r3p3-f4",
+            url="https://www.casa.it/immobili/r3p3-f4/",
+            address_raw="Via Dante 10",
+            lat=45.4660,
+            lon=9.1850,
+            agency_name="Agenzia Tre",
+            price_eur=500_000.0,
+            floor_num=4.0,
+            floor_raw="4° piano",
+        )
+        await engine.ingest_listings([s_relist_f4])
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        # s_keep MUST keep owned_cid and s_relist_f4 gets a different cluster_id!
+        assert by_pid["r3p3-keep"].cluster_id == owned_cid
+        assert by_pid["r3p3-f4"].cluster_id != owned_cid
+
+    async def test_r3p14_relisting_blocking_first_and_no_dangling_possible_duplicates(
+        self, db: Database, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        # Ingest 3 far-apart removed listings so none pass blocking with new_l
+        for idx, (lat, lon) in enumerate([(45.70, 9.66), (45.54, 10.21), (45.81, 9.08)]):
+            rem = _make_listing(
+                portal="immobiliare",
+                portal_listing_id=f"far-rem-{idx}",
+                url=f"https://www.immobiliare.it/annunci/far-rem-{idx}/",
+                address_raw=f"Via Lontana {idx + 1}",
+                comune=f"Citta{idx}",
+                lat=lat,
+                lon=lon,
+            )
+            await engine.ingest_listings([rem])
+            await engine.mark_listing_removed(portal="immobiliare", portal_listing_id=f"far-rem-{idx}")
+
+        # Spy on DB get_listing_by_portal_id during Step 2 relisting loop
+        orig_get = db.get_listing_by_portal_id
+        portal_id_lookups: list[str] = []
+
+        async def _spy_get(portal: str, pid: str) -> dict[str, object] | None:
+            portal_id_lookups.append(pid)
+            return await orig_get(portal, pid)
+
+        monkeypatch.setattr(db, "get_listing_by_portal_id", _spy_get)
+        new_mi = _make_listing(
+            portal="idealista",
+            portal_listing_id="mi-fresh-1",
+            url="https://www.idealista.it/immobile/mi-fresh-1/",
+            address_raw="Via Torino 21",
+            comune="Milano",
+            lat=45.4626,
+            lon=9.1871,
+        )
+        await engine.ingest_listings([new_mi])
+        # Zero DB lookups for far-rem-* because passes_blocking ran FIRST!
+        assert not any(pid.startswith("far-rem-") for pid in portal_id_lookups)
+
+        # Dangling possible_duplicates cleanup when a neighbor cluster disappears
+        monkeypatch.setattr(db, "get_listing_by_portal_id", orig_get)
+        d1 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="dup-a",
+            url="https://www.immobiliare.it/annunci/dup-a/",
+            agency_name="Residenza Duomo Srl",
+            address_raw="Via Manzoni 5",
+            lat=45.4680,
+            lon=9.1930,
+        )
+        d2 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="dup-b",
+            url="https://www.immobiliare.it/annunci/dup-b/",
+            agency_name="Residenza Duomo Srl",
+            address_raw="Via Manzoni 5",
+            lat=45.4680,
+            lon=9.1930,
+        )
+        c_dups = await engine.ingest_listings([d1, d2])
+        assert len(c_dups) == 2
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        cid_a = by_pid["dup-a"].cluster_id
+        cid_b = by_pid["dup-b"].cluster_id
+        assert cid_a is not None
+        assert cid_b is not None
+        assert cid_a != cid_b
+        cl_a_before = await db.get_cluster(cid_a, include_listings=False)
+        assert cl_a_before is not None
+        assert any(p.get("other_cluster_id") == cid_b for p in cl_a_before.possible_duplicates)
+
+        # Remove dup-b via re-ingest -> dup-a's persisted possible_duplicates MUST be cleared (no dangling cid_b)!
+        await engine.ingest_listings([d2.model_copy(update={"status": "removed"})])
+        cl_a_after = await db.get_cluster(cid_a, include_listings=False)
+        assert cl_a_after is not None
+        assert cl_a_after.possible_duplicates == []
+
+    def test_r3p4_r3p12_red_flags_abbreviations_decimals_c3_and_feminine_abuso(self) -> None:
+        # R3P-4: Italian abbreviations & decimal commas MUST NOT split mid-phrase
+        for safe_appurtenance in (
+            "Trilocale luminoso con Box auto di 15 mq. cat. C/6",
+            "Appartamento con Cantina n. 4 cat. C/2",
+            "Bilocale con Posto auto di 12,5 mq C/6",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe_appurtenance)}
+            assert "NON_RESIDENTIAL_CAT" not in codes, f"False positive for: {safe_appurtenance}"
+
+        for safe_basement_appurtenance in (
+            "Appartamento al 3 piano con Cantina di 8 mq. al piano seminterrato",
+            "Trilocale con Cantina al p. seminterrato",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe_basement_appurtenance)}
+            assert "SEMINTERRATO_INTERRATO" not in codes, f"False positive for: {safe_basement_appurtenance}"
+
+        # R3P-4: C/3 is NEVER a residential pertinenza -> MUST trigger CRITICAL NON_RESIDENTIAL_CAT
+        for c3_risk in (
+            "Loft C/3 completo di cantina",
+            "Laboratorio C/3 incluso box auto",
+        ):
+            flags = detect_red_flags(description=c3_risk)
+            matched = [f for f in flags if f.code == "NON_RESIDENTIAL_CAT"]
+            assert matched, f"Missed C/3 NON_RESIDENTIAL_CAT for: {c3_risk}"
+            assert matched[0].severity == "CRITICAL"
+
+        # R3P-12: singular feminine difformità urbanistica & priva di agibilità
+        for abuso_text in (
+            "Segnalata lieve difformità urbanistica sul balcone.",
+            "Unità priva di agibilità e di abitabilità.",
+            "Casa priva di conformità catastale.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=abuso_text)}
+            assert "ABUSO_AGIBILITA" in codes, f"Missed ABUSO_AGIBILITA for: {abuso_text}"
+
+    def test_r3p8_r3p9_r3p15_r3d9_financials_buy_vs_rent_luxury_imu_and_validation(self) -> None:
+        # R3P-8: buy_vs_rent excludes condo/energy/TARI (paid identically by tenant & owner)
+        base_bvr = calculate_tco_mortgage(
+            price_eur=350_000.0,
+            prima_casa=True,
+            condo_fees_monthly=0.0,
+            annual_energy_cost_eur=0.0,
+            tari_annual_eur=0.0,
+            maintenance_rate_pct=0.6,
+            comparable_monthly_rent_eur=1_500.0,
+        )
+        high_shared_bvr = calculate_tco_mortgage(
+            price_eur=350_000.0,
+            prima_casa=True,
+            condo_fees_monthly=350.0,
+            annual_energy_cost_eur=2_400.0,
+            tari_annual_eur=450.0,
+            maintenance_rate_pct=0.6,
+            comparable_monthly_rent_eur=1_500.0,
+        )
+        assert base_bvr.buy_vs_rent is not None
+        assert high_shared_bvr.buy_vs_rent is not None
+        assert high_shared_bvr.buy_vs_rent["buy_unrecoverable_5yr_eur"] == pytest.approx(
+            base_bvr.buy_vs_rent["buy_unrecoverable_5yr_eur"], abs=0.01
+        )
+        assert high_shared_bvr.buy_vs_rent["buy_unrecoverable_10yr_eur"] == pytest.approx(
+            base_bvr.buy_vs_rent["buy_unrecoverable_10yr_eur"], abs=0.01
+        )
+        # Meanwhile owner TCO still reflects condo/energy/TARI
+        assert high_shared_bvr.tco_5yr_eur > base_bvr.tco_5yr_eur
+
+        # R3P-9: Luxury prima_casa (A/1, A/8, A/9) caps IMU to 0.6% minus €200 detrazione
+        lux_prima = calculate_tco_mortgage(
+            price_eur=1_200_000.0,
+            prima_casa=True,
+            is_luxury=True,
+            rendita_catastale=3_000.0,
+            imu_rate_pct=1.06,
+        )
+        # 3000 * 1.05 * 160 * 0.006 - 200 = 3024 - 200 = 2824/yr -> 235.33/mo
+        assert lux_prima.monthly_breakdown["imu_monthly"] == pytest.approx(2824.0 / 12.0, abs=0.02)
+        assert any("200" in w and "IMU" in w for w in lux_prima.warnings)
+
+        # R3P-15: Validate term_years (int 1..100) and deposit_months (int 0..24)
+        for bad_term in (25.5, 10_000_000, 101, -5, True):
+            with pytest.raises(ValueError, match="term_years"):
+                calculate_tco_mortgage(price_eur=300_000.0, term_years=bad_term)  # type: ignore[arg-type]
+        for bad_dep in (3.5, float("inf"), 25, -1, True):
+            with pytest.raises(ValueError, match="deposit_months"):
+                calculate_tco_mortgage(
+                    price_eur=1_500.0, contract_type="rent", deposit_months=bad_dep  # type: ignore[arg-type]
+                )
+
+    async def test_r3p15_r3p16_r3d9_scoring_nan_checklist_seismic_and_dead_alias(
+        self, db: Database
+    ) -> None:
+        import case_lombardia_mcp.intelligence as intel_pkg
+        from case_lombardia_mcp.intelligence import normalizer as norm_mod
+        from case_lombardia_mcp.intelligence.scoring import _clamp, _score_seismic_zone
+
+        # R3P-15: _clamp never returns 100.0 for NaN
+        assert _clamp(float("nan"), 0.0, 100.0) == 0.0
+        assert _clamp(float("inf"), 0.0, 100.0) == 0.0
+
+        # R3P-16: _score_seismic_zone strips leading "Zona "
+        assert _score_seismic_zone("Zona 3") == 85.0
+        assert _score_seismic_zone("zona 2") == 60.0
+        assert _score_seismic_zone("ZONA 4") == 100.0
+        assert _score_seismic_zone("3") == 85.0
+
+        # R3P-15: non-finite soft_weights rejected; non-finite subscore inputs safely ignored
+        svc = BuyerIntelligenceService(db)
+        cl = PropertyCluster(cluster_id="clu-r3p15", comune="Milano", min_price_eur=300_000.0)
+        bad_prof = build_default_profile(contract_type="sale")
+        bad_prof.soft_weights = {"price_vs_omi": float("inf")}
+        with pytest.raises(ValueError, match="soft_weights"):
+            svc.evaluate_cluster(cl, bad_prof)
+
+        good_prof = build_default_profile(contract_type="sale")
+        nan_ctx = EvaluationContext(
+            neighborhood_audit=NeighborhoodAudit(
+                lat=45.46, lon=9.18, quietness_score=float("nan"), walkability_score=80.0
+            )
+        )
+        sc = svc.evaluate_cluster(cl, good_prof, nan_ctx)
+        assert "quietness" not in sc.subscores
+        assert sc.subscores["walkability"] == 80.0
+
+        # R3P-15: checklist string note preserves checked=False (or existing True), None -> ""
+        await db.upsert_cluster(cl)
+        sl1 = await svc.save_to_shortlist(
+            "clu-r3p15",
+            checklist_updates={"ape_valido": "Da verificare"},
+        )
+        assert sl1.visit_checklist["ape_valido"]["checked"] is False
+        assert sl1.visit_checklist["ape_valido"]["note"] == "Da verificare"
+
+        # Mark checked=True, then update note with string -> MUST preserve checked=True!
+        await svc.save_to_shortlist("clu-r3p15", checklist_updates={"ape_valido": True})
+        sl2 = await svc.save_to_shortlist(
+            "clu-r3p15",
+            checklist_updates={"ape_valido": "Verificato ok"},
+        )
+        assert sl2.visit_checklist["ape_valido"]["checked"] is True
+        assert sl2.visit_checklist["ape_valido"]["note"] == "Verificato ok"
+
+        # None note writes "" (never literal "None")
+        sl3 = await svc.save_to_shortlist(
+            "clu-r3p15",
+            checklist_updates={"ape_valido": None},
+        )
+        assert sl3.visit_checklist["ape_valido"]["note"] == ""
+        assert sl3.visit_checklist["ape_valido"]["checked"] is True
+
+        # Non-dict corrupt existing checklist entry guarded cleanly
+        sl3.visit_checklist["corrupt_key"] = "not-a-dict"  # type: ignore[assignment]
+        await db.upsert_shortlist_item(sl3)
+        sl4 = await svc.save_to_shortlist(
+            "clu-r3p15",
+            checklist_updates={"corrupt_key": "Nota pulita"},
+        )
+        assert sl4.visit_checklist["corrupt_key"] == {
+            "label": "corrupt_key",
+            "checked": False,
+            "note": "Nota pulita",
+        }
+
+        # R3D-9: dead normalize_street alias removed
+        assert not hasattr(norm_mod, "normalize_street")
+        assert not hasattr(intel_pkg, "normalize_street")
+
+    async def test_r3r2_mark_listing_removed_normalizes_portal_and_clears_possible_duplicates(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        s1 = _make_listing(
+            portal="subito",
+            portal_listing_id="r3r2-sub-1",
+            url="https://www.subito.it/appartamenti/r3r2-sub-1.htm",
+            agency_name="Immobiliare Brera Srl",
+            address_raw="Via Solferino 18",
+            lat=45.4745,
+            lon=9.1865,
+        )
+        s2 = _make_listing(
+            portal="subito",
+            portal_listing_id="r3r2-sub-2",
+            url="https://www.subito.it/appartamenti/r3r2-sub-2.htm",
+            agency_name="Immobiliare Brera Srl",
+            address_raw="Via Solferino 18",
+            lat=45.4745,
+            lon=9.1865,
+        )
+        clusters = await engine.ingest_listings([s1, s2])
+        assert len(clusters) == 2
+
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        cid1 = by_pid["r3r2-sub-1"].cluster_id
+        cid2 = by_pid["r3r2-sub-2"].cluster_id
+        assert cid1 is not None
+        assert cid2 is not None
+        assert cid1 != cid2
+
+        cl1_before = await db.get_cluster(cid1, include_listings=False)
+        cl2_before = await db.get_cluster(cid2, include_listings=False)
+        assert cl1_before is not None
+        assert cl1_before.possible_duplicates
+        assert cl2_before is not None
+        assert cl2_before.possible_duplicates
+
+        # Mixed-case portal + padded listing ID
+        assert await engine.mark_listing_removed(
+            portal="Subito", portal_listing_id=" r3r2-sub-1 "
+        ) is True
+        cl1_after = await db.get_cluster(cid1, include_listings=False)
+        assert cl1_after is not None
+        assert cl1_after.active_listing_cnt == 0
+        assert cl1_after.agency_cnt == 0
+        assert cl1_after.portal_cnt == 0
+        assert cl1_after.possible_duplicates == []
+
+        # Padded uppercase portal
+        assert await engine.mark_listing_removed(
+            portal="  SUBITO  ", portal_listing_id="r3r2-sub-2"
+        ) is True
+        cl2_after = await db.get_cluster(cid2, include_listings=False)
+        assert cl2_after is not None
+        assert cl2_after.active_listing_cnt == 0
+        assert cl2_after.possible_duplicates == []
+
+        # Direct db.get_listing_by_portal_id also normalizes portal and portal_listing_id
+        row = await db.get_listing_by_portal_id("  SuBiTo ", " r3r2-sub-1 ")
+        assert row is not None
+        assert row["status"] == "removed"
+
+
+

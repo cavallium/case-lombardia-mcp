@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -65,6 +66,9 @@ _LEGACY_FAIL_STATUSES: frozenset[str] = frozenset(
 _LEGACY_CACHEABLE_STATUSES: frozenset[str] = frozenset({"OK", "ZERO_RESULTS"})
 _ROUTE_MATRIX_MAX_DESTS_TRAFFIC_AWARE = 100
 _ROUTE_MATRIX_MAX_DESTS_STANDARD = 625
+# gRPC status codes indicating quota/permission/auth/server failure -> trigger Valhalla fallback:
+# 7=PERMISSION_DENIED, 8=RESOURCE_EXHAUSTED, 13=INTERNAL, 14=UNAVAILABLE, 16=UNAUTHENTICATED
+_ROUTE_MATRIX_FATAL_GRPC_CODES: frozenset[int] = frozenset({7, 8, 13, 14, 16})
 
 
 def _is_cacheable_google_legacy(data: Any) -> bool:
@@ -73,6 +77,39 @@ def _is_cacheable_google_legacy(data: Any) -> bool:
 
 def _is_cacheable_google_v1(data: Any) -> bool:
     return isinstance(data, dict) and "error" not in data
+
+
+def _cell_grpc_error_code(cell: Mapping[str, Any]) -> int | None:
+    st = cell.get("status")
+    if not isinstance(st, Mapping):
+        return None
+    raw_code = st.get("code")
+    if raw_code is None or isinstance(raw_code, bool):
+        return None
+    try:
+        code = int(raw_code)
+    except (TypeError, ValueError):
+        return None
+    return code if code != 0 else None
+
+
+def _is_cell_grpc_error(cell: Mapping[str, Any]) -> bool:
+    st = cell.get("status")
+    return isinstance(st, Mapping) and bool(st.get("code"))
+
+
+def _is_cacheable_route_matrix(data: Any) -> bool:
+    if not isinstance(data, list) or not data:
+        return False
+    has_non_error_cell = False
+    for item in data:
+        if not isinstance(item, Mapping):
+            return False
+        if item.get("error"):
+            return False
+        if not _is_cell_grpc_error(item):
+            has_non_error_cell = True
+    return has_non_error_cell
 
 _GEOCODE_CACHE_TTL_S = 90 * 86_400
 _PLACES_CACHE_TTL_S = 14 * 86_400
@@ -116,17 +153,19 @@ def street_view_deep_link(lat: float, lon: float, pano_id: str | None = None) ->
 
 
 def _parse_proto_duration_s(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        return float(raw)
+        val = float(raw)
+        return val if math.isfinite(val) else None
     text = str(raw).strip()
     if text.endswith("s"):
         text = text[:-1]
     try:
-        return float(text)
+        val = float(text)
     except ValueError:
         return None
+    return val if math.isfinite(val) else None
 
 
 def _parse_google_geocode_result(
@@ -267,6 +306,29 @@ class GoogleMapsClient:
             )
         return data
 
+    def _check_v1_error(self, data: Any, op: str) -> Mapping[str, Any]:
+        if not isinstance(data, Mapping):
+            raise GoogleMapsUnavailableError(
+                f"Invalid Google Maps {op} response",
+                reason="invalid_response",
+                extra_secrets=self.settings.secret_values(),
+            )
+        err = data.get("error")
+        if err:
+            if isinstance(err, Mapping):
+                err_status = str(err.get("status") or err.get("code") or "api_error")
+                err_msg = str(err.get("message") or err_status)
+            else:
+                err_status = "api_error"
+                err_msg = str(err)
+            raise GoogleMapsUnavailableError(
+                f"Google Maps {op} returned error ({err_status}): {err_msg}",
+                reason=err_status.lower() or "api_error",
+                google_status=err_status,
+                extra_secrets=self.settings.secret_values(),
+            )
+        return data
+
     # ------------------------------------------------------------------
     # Geocoding & Reverse Geocoding (Legacy ?key=, redacted by HttpClient)
     # ------------------------------------------------------------------
@@ -315,9 +377,17 @@ class GoogleMapsClient:
                 extra_secrets=self.settings.secret_values(),
             )
 
+        results = data.get("results")
+        if results is not None and not isinstance(results, list):
+            raise GoogleMapsUnavailableError(
+                "Google geocode returned non-list results",
+                reason="invalid_response",
+                google_status=status,
+                extra_secrets=self.settings.secret_values(),
+            )
         max_points = max(1, int(limit))
         points: list[GeoPoint] = []
-        for item in data.get("results") or []:
+        for item in results or []:
             if isinstance(item, Mapping):
                 pt = _parse_google_geocode_result(
                     item, allow_border_override=allow_border_override
@@ -354,8 +424,33 @@ class GoogleMapsClient:
             raise self._handle_http_error(exc, "reverse_geocode") from None
 
         data = self._check_legacy_status(raw, "reverse_geocode")
+        status = str(data.get("status") or "").upper()
+        if status == "ZERO_RESULTS":
+            return GeoPoint(
+                lat=lat,
+                lon=lon,
+                precision="approximate",
+                provider="google_maps",
+                degraded_features=["google_reverse_no_result"],
+                attributions=[ATTRIBUTIONS["google_maps"]],
+            )
+        if status != "OK":
+            err_msg = str(data.get("error_message") or status or "unexpected_status")
+            raise GoogleMapsUnavailableError(
+                f"Google Maps reverse_geocode unexpected status {status}: {err_msg}",
+                reason=status.lower() or "unexpected_status",
+                google_status=status or None,
+                extra_secrets=self.settings.secret_values(),
+            )
         results = data.get("results")
-        if str(data.get("status") or "").upper() == "ZERO_RESULTS" or not results:
+        if not isinstance(results, list):
+            raise GoogleMapsUnavailableError(
+                "Google reverse geocode returned non-list results",
+                reason="invalid_response",
+                google_status=status,
+                extra_secrets=self.settings.secret_values(),
+            )
+        if not results:
             return GeoPoint(
                 lat=lat,
                 lon=lon,
@@ -422,12 +517,10 @@ class GoogleMapsClient:
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "places_nearby") from None
 
-        if not isinstance(data, Mapping):
-            raise GoogleMapsUnavailableError(
-                "Invalid Google Places Nearby response",
-                reason="invalid_response",
-            )
+        data = self._check_v1_error(data, "places_nearby")
         places = data.get("places") or []
+        if not isinstance(places, list):
+            return []
         return [dict(p) for p in places if isinstance(p, Mapping)]
 
     # ------------------------------------------------------------------
@@ -534,7 +627,7 @@ class GoogleMapsClient:
                     cache_provider="google_maps",
                     cache_operation=f"route_matrix_{valid_mode}",
                     cache_ttl_seconds=_ROUTES_CACHE_TTL_S,
-                    cache_validator=lambda d: isinstance(d, list),
+                    cache_validator=_is_cacheable_route_matrix,
                 )
             except RedactedHttpError as exc:
                 raise self._handle_http_error(exc, "route_matrix") from None
@@ -543,6 +636,31 @@ class GoogleMapsClient:
                 raise GoogleMapsUnavailableError(
                     "Unexpected Google Routes Matrix response (expected JSON list)",
                     reason="invalid_response",
+                )
+
+            if raw and all(
+                isinstance(item, Mapping)
+                and (
+                    bool(item.get("error"))
+                    or _cell_grpc_error_code(item) in _ROUTE_MATRIX_FATAL_GRPC_CODES
+                )
+                for item in raw
+            ):
+                first_item = raw[0]
+                if isinstance(first_item, Mapping) and first_item.get("error"):
+                    self._check_v1_error(first_item, "route_matrix")
+                first_code = _cell_grpc_error_code(first_item)
+                st_map = (
+                    first_item.get("status")
+                    if isinstance(first_item.get("status"), Mapping)
+                    else {}
+                )
+                err_msg = str(st_map.get("message") or f"grpc_status_{first_code}")
+                raise GoogleMapsUnavailableError(
+                    f"Google Routes Matrix failed for all cells (gRPC code {first_code}): {err_msg}",
+                    reason=f"grpc_{first_code}" if first_code is not None else "grpc_error",
+                    google_status=str(first_code) if first_code is not None else None,
+                    extra_secrets=self.settings.secret_values(),
                 )
 
             by_dest_idx: dict[int, Mapping[str, Any]] = {}
@@ -559,6 +677,27 @@ class GoogleMapsClient:
                 except (TypeError, ValueError):
                     continue
                 by_dest_idx[dest_idx] = item
+
+            batch_cells = [by_dest_idx.get(idx) for idx in range(len(batch_dests))]
+            present_cells = [c for c in batch_cells if c is not None]
+            if present_cells and all(
+                _cell_grpc_error_code(c) in _ROUTE_MATRIX_FATAL_GRPC_CODES
+                for c in present_cells
+            ):
+                first_cell = present_cells[0]
+                first_code = _cell_grpc_error_code(first_cell)
+                st_map = (
+                    first_cell.get("status")
+                    if isinstance(first_cell.get("status"), Mapping)
+                    else {}
+                )
+                err_msg = str(st_map.get("message") or f"grpc_status_{first_code}")
+                raise GoogleMapsUnavailableError(
+                    f"Google Routes Matrix failed for all cells (gRPC code {first_code}): {err_msg}",
+                    reason=f"grpc_{first_code}" if first_code is not None else "grpc_error",
+                    google_status=str(first_code) if first_code is not None else None,
+                    extra_secrets=self.settings.secret_values(),
+                )
 
             for idx, dest in enumerate(batch_dests):
                 cell = by_dest_idx.get(idx)
@@ -608,11 +747,15 @@ class GoogleMapsClient:
 
                 dur_s = _parse_proto_duration_s(cell.get("duration"))
                 static_s = _parse_proto_duration_s(cell.get("staticDuration"))
-                dist_m = (
-                    round(float(cell["distanceMeters"]), 1)
-                    if cell.get("distanceMeters") is not None
-                    else None
-                )
+                dist_m: float | None = None
+                raw_dist = cell.get("distanceMeters")
+                if raw_dist is not None and not isinstance(raw_dist, bool):
+                    try:
+                        dist_val = float(raw_dist)
+                        if math.isfinite(dist_val):
+                            dist_m = round(dist_val, 1)
+                    except (ValueError, TypeError):
+                        dist_m = None
                 delay_min = (
                     round((dur_s - static_s) / 60.0, 2)
                     if dur_s is not None and static_s is not None
@@ -680,11 +823,7 @@ class GoogleMapsClient:
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "air_quality") from None
 
-        if not isinstance(data, Mapping):
-            raise GoogleMapsUnavailableError(
-                "Invalid Google Air Quality response",
-                reason="invalid_response",
-            )
+        data = self._check_v1_error(data, "air_quality")
 
         pollutants: dict[str, Any] = {}
         for p in data.get("pollutants") or []:
@@ -736,11 +875,7 @@ class GoogleMapsClient:
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "solar") from None
 
-        if not isinstance(data, Mapping):
-            raise GoogleMapsUnavailableError(
-                "Invalid Google Solar response",
-                reason="invalid_response",
-            )
+        data = self._check_v1_error(data, "solar")
         pot = data.get("solarPotential") if isinstance(data.get("solarPotential"), Mapping) else {}
         whole_roof = (
             pot.get("wholeRoofStats") if isinstance(pot.get("wholeRoofStats"), Mapping) else {}

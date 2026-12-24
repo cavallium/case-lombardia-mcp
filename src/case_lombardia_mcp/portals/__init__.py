@@ -82,12 +82,6 @@ class PortalRegistry:
             "casa": self.casa,
         }
 
-    def get_adapter(self, portal: str) -> PortalAdapter:
-        key = portal.strip().lower()
-        if key not in self._adapters:
-            raise KeyError(f"Unknown portal: {portal!r}")
-        return self._adapters[key]
-
     def build_all_search_urls(self, query: SearchQuery) -> dict[str, str]:
         """Build canonical pre-filtered web search deep-links for all 4 portals."""
         return {name: adapter.build_search_url(query) for name, adapter in self._adapters.items()}

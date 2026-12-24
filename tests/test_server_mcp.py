@@ -33,7 +33,7 @@ from case_lombardia_mcp.models import (
     SeismicHazard,
 )
 from case_lombardia_mcp.orchestrator import CaseLombardiaOrchestrator
-from case_lombardia_mcp.server import EXPECTED_TOOL_NAMES, create_server
+from case_lombardia_mcp.server import EXPECTED_TOOL_NAMES, _ToolError, create_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -845,13 +845,14 @@ class _FullMockPortals(_StubPortalRegistry):
 
     def __init__(self) -> None:
         self.subito = self._StubSubito()
+        self.resolve_location_calls: list[dict[str, Any]] = []
 
     async def resolve_location(self, **kw: Any) -> dict[str, Any]:
+        self.resolve_location_calls.append(dict(kw))
         return {
             "provincia": {"sigla": "MI", "name": "Milano"},
             "comune": kw.get("comune"),
             "zone": kw.get("zone"),
-            "property_type": kw.get("property_type"),
             "subito": {"istat_code": "015146"},
             "immobiliare_matches": [{"label": "Milano"}],
             "milano_zones": {"centro": "1"},
@@ -926,7 +927,17 @@ async def test_core20_all_18_mcp_tools_callable_via_call_tool(
         {"provincia": "MI", "comune": "Milano", "property_type": "loft"},
     )
     invoked.add("resolve_portal_location")
-    assert r4["property_type"] == "loft"
+    assert set(r4.keys()) == {
+        "provincia",
+        "comune",
+        "zone",
+        "subito",
+        "immobiliare_matches",
+        "milano_zones",
+        "all_provinces",
+        "search_urls",
+    }
+    assert portals.resolve_location_calls[-1]["property_type"] == "loft"
 
     # 5. catasto_lookup_parcel
     r5 = await _call_server_tool(server, "catasto_lookup_parcel", {"lat": 45.46745, "lon": 9.18955})
@@ -1182,7 +1193,7 @@ async def test_core6_tool_errors_for_shortlist_integrity_and_bad_commute_destina
     server, _ = create_server(orch)
 
     # Nonexistent cluster in pro_shortlist -> ToolError (not raw sqlite3.IntegrityError)
-    with pytest.raises(Exception, match="not found"):
+    with pytest.raises(_ToolError, match="not found"):
         await server.call_tool(
             "pro_shortlist",
             {"action": "save", "cluster_id": "nonexistent-cluster-id", "status": "shortlisted"},
@@ -1193,7 +1204,7 @@ async def test_core6_tool_errors_for_shortlist_integrity_and_bad_commute_destina
     async def _boom_integrity() -> None:
         raise sqlite3.IntegrityError("FOREIGN KEY constraint failed on secret_table")
 
-    with pytest.raises(Exception, match="Database integrity error") as exc_info:
+    with pytest.raises(_ToolError, match="Database integrity error") as exc_info:
         await _boom_integrity()
     assert "secret_table" not in str(exc_info.value)
 
@@ -1203,7 +1214,7 @@ async def test_core6_tool_errors_for_shortlist_integrity_and_bad_commute_destina
         [{"name": "Bool", "lat": True, "lon": 9.19}],
         [{"name": "NaN", "lat": float("nan"), "lon": 9.19}],
     ):
-        with pytest.raises(Exception, match="finite numeric"):
+        with pytest.raises(_ToolError, match="finite numeric"):
             await server.call_tool(
                 "maps_commute_matrix",
                 {
@@ -1468,14 +1479,14 @@ async def test_core12_core15_core19_drift5_drift7_drift10_drift13_drift14(
 
     # CORE-12: limit <= 0 rejected
     for bad_limit in (0, -1):
-        with pytest.raises(Exception, match="limit"):
+        with pytest.raises(_ToolError, match="limit"):
             await server.call_tool(
                 "inspect_tracked_properties",
                 {"action": "list_clusters", "limit": bad_limit},
             )
-        with pytest.raises(Exception, match="limit"):
+        with pytest.raises(_ToolError, match="limit"):
             await server.call_tool("pro_score_and_rank", {"limit": bad_limit})
-        with pytest.raises(Exception, match="limit"):
+        with pytest.raises(_ToolError, match="limit"):
             await server.call_tool("maps_geocode", {"query": "Milano", "limit": bad_limit})
 
     # CORE-15: empty query / {} structured falls through to reverse geocoding; blank IDs rejected
@@ -1490,11 +1501,13 @@ async def test_core12_core15_core19_drift5_drift7_drift10_drift13_drift14(
     assert rev2["mode"] == "reverse"
     assert rev2["count"] == 1
 
-    with pytest.raises(Exception, match="Provide at least one"):
+    with pytest.raises(_ToolError, match="Provide at least one"):
+        await server.call_tool("property_full_dossier", {"address": "  "})
+    with pytest.raises(_ToolError, match="cluster_id must not be blank"):
         await server.call_tool("property_full_dossier", {"cluster_id": "   ", "address": "  "})
-    with pytest.raises(Exception, match="profile_id"):
+    with pytest.raises(_ToolError, match="profile_id"):
         await server.call_tool("pro_buyer_profile", {"action": "save", "profile_id": "   "})
-    with pytest.raises(Exception, match="cluster_id"):
+    with pytest.raises(_ToolError, match="cluster_id"):
         await server.call_tool("pro_shortlist", {"action": "save", "cluster_id": "   "})
 
     # DRIFT-5: ephemeral default profile returns found=False, ephemeral_default=True
@@ -1509,7 +1522,7 @@ async def test_core12_core15_core19_drift5_drift7_drift10_drift13_drift14(
     assert persisted["ephemeral_default"] is False
 
     # DRIFT-14: unconditional commute_mode validation even when enrich_live=False
-    with pytest.raises(Exception, match="tpl-lombardia-mcp"):
+    with pytest.raises(_ToolError, match="tpl-lombardia-mcp"):
         await server.call_tool(
             "pro_score_and_rank",
             {"commute_mode": "transit", "enrich_live": False},
@@ -1629,5 +1642,757 @@ def test_core17_server_import_is_lazy_without_env_side_effects() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Eager import failed: {proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 3 Wave 3 Regression Tests (R3C-1..13, R3D-2..11)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3c1_tool_error_scrubs_configured_extra_secrets_literal_and_urlencoded(
+    tmp_path: Path,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-1: ToolError MUST redact configured raw & URL-encoded API keys via extra_secrets."""
+    from urllib.parse import quote
+
+    raw_google_key = "AIzaSySecretKey+With/Chars=99"
+    raw_apify_token = "apify_api_SuperSecretToken+77/X"
+    encoded_google_key = quote(raw_google_key, safe="")
+    encoded_apify_token = quote(raw_apify_token, safe="")
+
+    secret_settings = Settings(
+        db_path=tmp_path / "secret_scrub.db",
+        google_maps_api_key=raw_google_key,
+        apify_token=raw_apify_token,
+    )
+
+    class _LeakyMaps(_FullMockMaps):
+        async def geocode(self, query: str, **_kw: Any) -> list[GeoPoint]:
+            raise ValueError(
+                f"Upstream geocode failure literal={raw_google_key} "
+                f"encoded={encoded_google_key} apify_raw={raw_apify_token} "
+                f"apify_enc={encoded_apify_token}"
+            )
+
+    orch = CaseLombardiaOrchestrator(
+        settings=secret_settings,
+        db=db,
+        http_client=http_client,
+        maps=_LeakyMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    with pytest.raises(_ToolError) as exc_info:
+        await server.call_tool("maps_geocode", {"query": "Via Torino 21, Milano"})
+
+    msg = str(exc_info.value)
+    assert "[REDACTED]" in msg
+    assert raw_google_key not in msg
+    assert encoded_google_key not in msg
+    assert raw_apify_token not in msg
+    assert encoded_apify_token not in msg
+
+
+@pytest.mark.asyncio
+async def test_r3d2_search_listings_coordinate_and_radius_validation(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3D-2: search_listings rejects swapped/out-of-Lombardia coords, one-sided lat, and radius_m <= 0."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # Swapped (lon, lat)
+    with pytest.raises(_ToolError):
+        await server.call_tool("search_listings", {"lat": 9.19, "lon": 45.46})
+    # Out of Lombardia (Roma)
+    with pytest.raises(_ToolError):
+        await server.call_tool("search_listings", {"lat": 41.9028, "lon": 12.4964})
+    # One-sided lat without lon
+    with pytest.raises(_ToolError):
+        await server.call_tool("search_listings", {"lat": 45.4642})
+    # radius_m <= 0
+    for bad_radius in (0, -250):
+        with pytest.raises(_ToolError):
+            await server.call_tool(
+                "search_listings",
+                {"lat": 45.4642, "lon": 9.1900, "radius_m": bad_radius},
+            )
+
+
+@pytest.mark.asyncio
+async def test_r3c6_score_and_rank_empty_cluster_ids_evaluates_zero(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-6 / R3D-3: pro_score_and_rank(cluster_ids=[]) returns total_evaluated=0, ranked=[]."""
+    from case_lombardia_mcp.models import PropertyCluster
+
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-should-not-rank",
+            comune="Milano",
+            provincia="MI",
+            min_price_eur=300_000,
+            max_price_eur=300_000,
+            active_listing_cnt=1,
+        )
+    )
+    server, _ = create_server(orch)
+
+    res = await _call_server_tool(server, "pro_score_and_rank", {"cluster_ids": []})
+    assert res["total_evaluated"] == 0
+    assert res["passed_count"] == 0
+    assert res["returned_count"] == 0
+    assert res["ranked"] == []
+    assert res["truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_r3c7_pagination_past_150_clusters_and_min_spread_pct_guard(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-7 / R3D-4: price_spreads, possible_duplicates, and score_and_rank paginate past 150 clusters."""
+    from case_lombardia_mcp.models import PropertyCluster
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    # Seed 165 active clusters. Put the highest-spread cluster and a possible-duplicate cluster
+    # at the very beginning (earliest updated_at -> falls past offset 150 under ORDER BY updated_at DESC!).
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-old-high-spread",
+            canonical_title="Super Spread Cluster",
+            comune="Milano",
+            provincia="MI",
+            min_price_eur=200_000,
+            max_price_eur=350_000,
+            sqm=80.0,
+            ape_class="A2",
+            lat=45.4642,
+            lon=9.1900,
+            coord_precision="exact",
+            active_listing_cnt=2,
+            agency_cnt=2,
+            portal_cnt=2,
+            possible_duplicates=[{"cluster_id": "clu-old-dup-peer", "confidence": 0.72}],
+        )
+    )
+    for i in range(164):
+        await db.upsert_cluster(
+            PropertyCluster(
+                cluster_id=f"clu-filler-{i:03d}",
+                canonical_title=f"Filler {i}",
+                comune="Milano",
+                provincia="MI",
+                min_price_eur=300_000,
+                max_price_eur=300_000,
+                sqm=70.0,
+                ape_class="D",
+                lat=45.4642,
+                lon=9.1900,
+                coord_precision="exact",
+                active_listing_cnt=1,
+                agency_cnt=1,
+                portal_cnt=1,
+            )
+        )
+
+    server, _ = create_server(orch)
+
+    # 1. price_spreads MUST find clu-old-high-spread beyond offset 150
+    spreads = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "price_spreads", "limit": 5}
+    )
+    assert spreads["count"] == 1
+    assert spreads["clusters"][0]["cluster_id"] == "clu-old-high-spread"
+
+    # 2. possible_duplicates MUST find clu-old-high-spread beyond offset 150
+    dups = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "possible_duplicates", "limit": 5}
+    )
+    assert dups["count"] == 1
+    assert dups["clusters"][0]["cluster_id"] == "clu-old-high-spread"
+
+    # 3. score_and_rank(enrich_live=False) MUST evaluate all 165 clusters with truncated=False
+    ranked_offline = await _call_server_tool(
+        server, "pro_score_and_rank", {"enrich_live": False, "limit": 5}
+    )
+    assert ranked_offline["total_evaluated"] == 165
+    assert ranked_offline["truncated"] is False
+
+    # 4. score_and_rank(enrich_live=True) MUST cap live calls & set truncated=True + warning
+    ranked_live = await _call_server_tool(
+        server, "pro_score_and_rank", {"enrich_live": True, "limit": 5}
+    )
+    assert ranked_live["truncated"] is True
+    assert ranked_live["total_evaluated"] < 165
+    assert any("cap" in w.lower() or "truncat" in w.lower() for w in ranked_live["warnings"])
+
+    # 5. min_spread_pct validation rejects NaN / Inf via MCP ToolError and bool in orchestrator
+    for bad_pct in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(_ToolError, match="min_spread_pct"):
+            await server.call_tool(
+                "inspect_tracked_properties",
+                {"action": "price_spreads", "min_spread_pct": bad_pct},
+            )
+    with pytest.raises(ValueError, match="min_spread_pct"):
+        await orch.inspect_tracked_properties(action="price_spreads", min_spread_pct=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_r3c8_score_and_rank_live_enrichment_logs_and_reports_degraded(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R3C-8: score_and_rank(enrich_live=True) logs and surfaces degraded/warnings on branch failure/timeout."""
+    import logging
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_PartialFailTerritorial(),  # OMI raises RuntimeError, Hydro sleeps 2s -> timeout
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+        branch_timeouts={
+            "omi": 1.0,
+            "hydro": 0.05,
+            "seismic": 1.0,
+            "neighborhood": 1.0,
+            "commute": 1.0,
+        },
+    )
+    await orch.initialize()
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r3c8-1",
+            "url": "https://www.subito.it/appartamenti/r3c8-1.htm",
+            "title": "Trilocale Milano",
+            "price_eur": 350_000,
+            "sqm": 80,
+            "provincia": "MI",
+            "comune": "Milano",
+            "lat": 45.4642,
+            "lon": 9.1900,
+            "coord_precision": "exact",
+        },
+    )
+    cid = imp["clusters"][0]["cluster_id"]
+    server, _ = create_server(orch)
+
+    with caplog.at_level(logging.WARNING):
+        res = await _call_server_tool(
+            server,
+            "pro_score_and_rank",
+            {"cluster_ids": [cid], "enrich_live": True},
+        )
+
+    assert cid in res["degraded"]
+    assert "hydro_timeout" in res["degraded"][cid]
+    assert "omi_failed:RuntimeError" in res["degraded"][cid]
+    assert res["ranked"][0]["degraded_features"] == res["degraded"][cid]
+    assert any(cid in w and "hydro_timeout" in w for w in res["warnings"])
+    assert any("hydro" in rec.message or "omi" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_r3c9_dossier_nonexistent_cluster_skips_fake_100_score(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-9: property_full_dossier(cluster_id='nonexistent') skips scoring with cluster_score=None."""
+    from case_lombardia_mcp.intelligence import build_default_profile
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+    prof = build_default_profile(profile_id="r3c9-prof", name="R3C9", contract_type="sale")
+    await orch.buyer_intel.save_profile(prof)
+    server, _ = create_server(orch)
+
+    res = await _call_server_tool(
+        server,
+        "property_full_dossier",
+        {"cluster_id": "nonexistent-cluster-999", "profile_id": "r3c9-prof"},
+    )
+    assert res["cluster"] is None
+    assert res["cluster_score"] is None
+    assert "cluster_not_found:nonexistent-cluster-999" in res["degraded_features"]
+    assert "scoring_skipped_insufficient_data" in res["degraded_features"]
+
+
+@pytest.mark.asyncio
+async def test_r3c12_buyer_profile_save_validates_commute_pois_before_persisting(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-12: pro_buyer_profile(action='save') validates commute_pois before writing to SQLite."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    server, _ = create_server(orch)
+
+    for bad_pois in (
+        [{"name": "Ufficio", "lat": None, "lon": 9.19}],
+        [{"name": "Ufficio", "lat": True, "lon": 9.19}],
+        [{"name": "Ufficio", "lat": float("nan"), "lon": 9.19}],
+        ["not-a-dict"],
+    ):
+        with pytest.raises(_ToolError):
+            await server.call_tool(
+                "pro_buyer_profile",
+                {
+                    "action": "save",
+                    "profile_id": "bad-commute-prof",
+                    "name": "Bad POIs",
+                    "commute_pois": bad_pois,
+                },
+            )
+
+    # Confirm nothing was persisted
+    assert await orch.buyer_intel.get_profile("bad-commute-prof") is None
+
+
+@pytest.mark.asyncio
+async def test_r3c13_provincia_normalization_sql_price_drops_and_unknown_action(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3C-13: Full province names normalize via resolve_province; unknown action raises ValueError."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+
+    # Ingest two listings in MB (Monza) with agency spread and a price drop, plus one in MI (Milano)
+    await orch.import_listings(
+        source_type="manual",
+        content=[
+            {
+                "portal": "subito",
+                "portal_listing_id": "mb-1",
+                "url": "https://www.subito.it/appartamenti/mb-1.htm",
+                "title": "Trilocale Via Italia 10 Monza",
+                "price_eur": 310_000,
+                "sqm": 85,
+                "rooms": 3,
+                "provincia": "MB",
+                "comune": "Monza",
+                "address_raw": "Via Italia 10",
+                "lat": 45.584,
+                "lon": 9.273,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia Monza 1",
+            },
+            {
+                "portal": "immobiliare",
+                "portal_listing_id": "mb-2",
+                "url": "https://www.immobiliare.it/annunci/mb-2/",
+                "title": "Trilocale Via Italia 10 Monza",
+                "price_eur": 335_000,
+                "sqm": 85,
+                "rooms": 3,
+                "provincia": "MB",
+                "comune": "Monza",
+                "address_raw": "Via Italia 10",
+                "lat": 45.584,
+                "lon": 9.273,
+                "coord_precision": "exact",
+                "agency_name": "Agenzia Monza 2",
+            },
+            {
+                "portal": "casa",
+                "portal_listing_id": "mi-1",
+                "url": "https://www.casa.it/immobili/mi-1/",
+                "title": "Bilocale Via Torino 5 Milano",
+                "price_eur": 290_000,
+                "sqm": 60,
+                "rooms": 2,
+                "provincia": "MI",
+                "comune": "Milano",
+                "address_raw": "Via Torino 5",
+                "lat": 45.464,
+                "lon": 9.189,
+                "coord_precision": "exact",
+            },
+        ],
+    )
+    # Trigger price drop in Monza (MB)
+    await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "mb-1",
+            "url": "https://www.subito.it/appartamenti/mb-1.htm",
+            "title": "Trilocale Via Italia 10 Monza",
+            "price_eur": 295_000,
+            "sqm": 85,
+            "rooms": 3,
+            "provincia": "MB",
+            "comune": "Monza",
+            "address_raw": "Via Italia 10",
+            "lat": 45.584,
+            "lon": 9.273,
+            "coord_precision": "exact",
+            "agency_name": "Agenzia Monza 1",
+        },
+    )
+
+    server, _ = create_server(orch)
+
+    # Full province names work across inspect_tracked_properties and pro_score_and_rank
+    mi_list = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "list_clusters", "provincia": "Milano"}
+    )
+    assert mi_list["count"] == 1
+    assert mi_list["clusters"][0]["provincia"] == "MI"
+
+    mb_drops = await _call_server_tool(
+        server,
+        "inspect_tracked_properties",
+        {"action": "price_drops", "provincia": "Monza e della Brianza", "comune": "   "},
+    )
+    assert mb_drops["count"] == 1
+    assert mb_drops["price_drops"][0]["provincia"] == "MB"
+
+    mb_spreads = await _call_server_tool(
+        server,
+        "inspect_tracked_properties",
+        {"action": "price_spreads", "provincia": "Monza e della Brianza"},
+    )
+    assert mb_spreads["count"] == 1
+    assert mb_spreads["clusters"][0]["provincia"] == "MB"
+
+    mi_rank = await _call_server_tool(
+        server, "pro_score_and_rank", {"provincia": "Milano"}
+    )
+    assert mi_rank["total_evaluated"] == 1
+
+    mb_rank = await _call_server_tool(
+        server, "pro_score_and_rank", {"provincia": "Monza e della Brianza"}
+    )
+    assert mb_rank["total_evaluated"] == 1
+
+    # Unknown action raises ValueError directly on orchestrator (no silent fallthrough!)
+    with pytest.raises(ValueError, match="Unsupported action"):
+        await orch.inspect_tracked_properties(action="nonexistent_action")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_r3d6_import_listings_manual_fallbacks_and_no_ingest_red_flags(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3D-6: import_listings(source_type='manual') applies portal/url fallbacks & populates red_flags_summary when ingest=False."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    server, _ = create_server(orch)
+
+    res = await _call_server_tool(
+        server,
+        "import_listings",
+        {
+            "source_type": "manual",
+            "portal": "immobiliare",
+            "url": "https://www.immobiliare.it/annunci/777888/",
+            "content": {
+                "title": "Bilocale nuda proprietà Milano",
+                "description": "Attualmente locato con contratto 4+4.",
+                "price_eur": 240_000,
+                "sqm": 58,
+                "comune": "Milano",
+                "provincia": "MI",
+            },
+            "ingest": False,
+        },
+    )
+    assert res["imported_count"] == 1
+    assert res["clusters"] == []
+    assert res["listings"][0]["portal"] == "immobiliare"
+    assert res["listings"][0]["url"] == "https://www.immobiliare.it/annunci/777888/"
+    assert len(res["red_flags_summary"]) == 1
+    assert "NUDA_PROPRIETA" in res["red_flags_summary"][0]["codes"]
+    assert "OCCUPATO_A_REDDITO" in res["red_flags_summary"][0]["codes"]
+    assert res["red_flags_summary"][0]["critical_count"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_r3d10_blank_ids_partial_portal_and_nonfinite_dossier_inputs(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3D-10: Blank IDs, partial portal XOR portal_listing_id, and invalid asking_price_eur/sqm raise ToolError."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # Blank cluster_id rejected even when valid coords are provided
+    with pytest.raises(_ToolError, match="cluster_id must not be blank"):
+        await server.call_tool(
+            "property_full_dossier",
+            {"cluster_id": "   ", "lat": 45.4642, "lon": 9.1900},
+        )
+
+    # Non-finite / <= 0 asking_price_eur & sqm rejected via MCP ToolError; bool rejected in orchestrator
+    for bad_price in (float("nan"), float("inf"), 0, -100):
+        with pytest.raises(_ToolError, match="asking_price_eur"):
+            await server.call_tool(
+                "property_full_dossier",
+                {"lat": 45.4642, "lon": 9.1900, "asking_price_eur": bad_price},
+            )
+    with pytest.raises(ValueError, match="asking_price_eur"):
+        await orch.property_full_dossier(lat=45.4642, lon=9.1900, asking_price_eur=True)  # type: ignore[arg-type]
+
+    for bad_sqm in (float("nan"), float("-inf"), 0, -50):
+        with pytest.raises(_ToolError, match="sqm"):
+            await server.call_tool(
+                "property_full_dossier",
+                {"lat": 45.4642, "lon": 9.1900, "sqm": bad_sqm},
+            )
+    with pytest.raises(ValueError, match="sqm"):
+        await orch.property_full_dossier(lat=45.4642, lon=9.1900, sqm=True)  # type: ignore[arg-type]
+
+    # inspect_tracked_properties(action='inspect') rejects blank subito_urn / cluster_id and portal XOR portal_listing_id
+    with pytest.raises(_ToolError, match="subito_urn"):
+        await server.call_tool(
+            "inspect_tracked_properties",
+            {"action": "inspect", "subito_urn": "   "},
+        )
+    with pytest.raises(_ToolError, match="cluster_id"):
+        await server.call_tool(
+            "inspect_tracked_properties",
+            {"action": "inspect", "cluster_id": "   "},
+        )
+    with pytest.raises(_ToolError, match="portal"):
+        await server.call_tool(
+            "inspect_tracked_properties",
+            {"action": "inspect", "portal": "subito"},
+        )
+    with pytest.raises(_ToolError, match="portal"):
+        await server.call_tool(
+            "inspect_tracked_properties",
+            {"action": "inspect", "portal_listing_id": "12345"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_r3d11_remaining_subactions_and_sync_flags_via_call_tool(
+    tmp_path: Path,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R3D-11: Cover sync flags, profile list/delete, shortlist get/list/remove, inspect modes, and import modes."""
+    import_dir = tmp_path / "imports"
+    import_dir.mkdir(exist_ok=True)
+    sample_json_file = import_dir / "saved_export.json"
+    sample_json_file.write_text(
+        json.dumps(
+            [
+                {
+                    "portal": "casa",
+                    "portal_listing_id": "file-1",
+                    "url": "https://www.casa.it/immobili/file-1/",
+                    "title": "Trilocale File Import",
+                    "price_eur": 330_000,
+                    "sqm": 78,
+                    "comune": "Milano",
+                    "provincia": "MI",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    settings = Settings(db_path=tmp_path / "r3d11.db", import_dir=import_dir)
+
+    class _SyncTerritorial(_FullMockTerritorial):
+        class _StubSeismic:
+            def __init__(self) -> None:
+                self.refresh_calls = 0
+
+            async def refresh_from_live(self) -> dict[str, Any]:
+                self.refresh_calls += 1
+                return {"refreshed": True, "rows": 1502}
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.seismic = self._StubSeismic()
+            self.omi_sync_forces: list[bool] = []
+
+        async def sync_all_lombardia_omi(self, *, force: bool = False) -> dict[str, Any]:
+            self.omi_sync_forces.append(force)
+            return {"synced": True, "force": force}
+
+    territorial = _SyncTerritorial()
+    orch = CaseLombardiaOrchestrator(
+        settings=settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+        territorial=territorial,  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # 1. system_status_and_sync with sync flags
+    sync_res = await _call_server_tool(
+        server,
+        "system_status_and_sync",
+        {"sync_omi_all": True, "refresh_seismic": True, "force_sync": True},
+    )
+    assert territorial.omi_sync_forces == [True]
+    assert territorial.seismic.refresh_calls == 1
+    assert sync_res["sync_results"]["omi_all_lombardia"]["force"] is True
+    assert sync_res["sync_results"]["seismic"]["refreshed"] is True
+
+    # 2. import_listings modes: html, json, file, subito_urn, ingest=False
+    html_payload = """
+    <html><head><script type="application/ld+json">
+    {"@context":"https://schema.org","@type":"Apartment","name":"Trilocale HTML Import",
+     "url":"https://www.immobiliare.it/annunci/555111/",
+     "offers":{"@type":"Offer","price":"340000","priceCurrency":"EUR"},
+     "floorSize":{"@type":"QuantitativeValue","value":80}}
+    </script></head><body></body></html>
+    """
+    r_html = await _call_server_tool(
+        server,
+        "import_listings",
+        {"source_type": "html", "portal": "immobiliare", "content": html_payload, "ingest": False},
+    )
+    assert r_html["imported_count"] == 1
+    assert r_html["clusters"] == []
+
+    r_json = await _call_server_tool(
+        server,
+        "import_listings",
+        {
+            "source_type": "json",
+            "content": [
+                {
+                    "portal": "immobiliare",
+                    "portal_listing_id": "json-1",
+                    "url": "https://www.immobiliare.it/annunci/json-1/",
+                    "title": "Bilocale JSON Import",
+                    "price_eur": 260_000,
+                    "sqm": 60,
+                    "comune": "Milano",
+                    "provincia": "MI",
+                }
+            ],
+            "ingest": True,
+        },
+    )
+    assert r_json["imported_count"] == 1
+    json_lid = r_json["listings"][0]["listing_id"]
+    json_cid = r_json["clusters"][0]["cluster_id"]
+
+    r_file = await _call_server_tool(
+        server,
+        "import_listings",
+        {"source_type": "file", "file_path": "saved_export.json", "ingest": True},
+    )
+    assert r_file["imported_count"] == 1
+
+    r_urn = await _call_server_tool(
+        server,
+        "import_listings",
+        {"source_type": "subito_urn", "content": "id:ad:123456:list:654321", "ingest": True},
+    )
+    assert r_urn["imported_count"] == 1
+
+    # 3. inspect_tracked_properties sub-actions: list_clusters, possible_duplicates, listing_id, portal+portal_listing_id
+    r_list_cl = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "list_clusters"}
+    )
+    assert r_list_cl["action"] == "list_clusters"
+    assert r_list_cl["count"] >= 3
+
+    r_dups = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "possible_duplicates"}
+    )
+    assert r_dups["action"] == "possible_duplicates"
+
+    r_by_lid = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "inspect", "listing_id": json_lid}
+    )
+    assert r_by_lid["found"] is True
+    assert r_by_lid["mode"] == "listing"
+    assert r_by_lid["listing"]["listing_id"] == json_lid
+
+    r_by_pid = await _call_server_tool(
+        server,
+        "inspect_tracked_properties",
+        {"action": "inspect", "portal": "immobiliare", "portal_listing_id": "json-1"},
+    )
+    assert r_by_pid["found"] is True
+    assert r_by_pid["mode"] == "listing"
+    assert r_by_pid["listing"]["portal_listing_id"] == "json-1"
+
+    # 4. pro_buyer_profile list & delete
+    await _call_server_tool(
+        server, "pro_buyer_profile", {"action": "save", "profile_id": "r3d11-p", "name": "Temp"}
+    )
+    p_list = await _call_server_tool(server, "pro_buyer_profile", {"action": "list"})
+    assert p_list["action"] == "list"
+    assert any(p["profile_id"] == "r3d11-p" for p in p_list["profiles"])
+
+    p_del = await _call_server_tool(
+        server, "pro_buyer_profile", {"action": "delete", "profile_id": "r3d11-p"}
+    )
+    assert p_del["deleted"] is True
+
+    # 5. pro_shortlist get, list, remove
+    await _call_server_tool(
+        server, "pro_shortlist", {"action": "save", "cluster_id": json_cid, "status": "contacted"}
+    )
+    sl_get = await _call_server_tool(
+        server, "pro_shortlist", {"action": "get", "cluster_id": json_cid}
+    )
+    assert sl_get["found"] is True
+    assert sl_get["item"]["status"] == "contacted"
+
+    sl_list = await _call_server_tool(server, "pro_shortlist", {"action": "list"})
+    assert sl_list["count"] == 1
+
+    sl_rem = await _call_server_tool(
+        server, "pro_shortlist", {"action": "remove", "cluster_id": json_cid}
+    )
+    assert sl_rem["removed"] is True
+
 
 

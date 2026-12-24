@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import Any
 from urllib.parse import urlencode
@@ -52,21 +53,56 @@ def _norm_sezione(value: Any) -> str:
 
 
 def _safe_int(value: Any) -> int | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        return int(value)
+    s = str(value).strip()
+    if not s:
         return None
     try:
-        return int(str(value).strip())
-    except (ValueError, TypeError):
-        return None
+        return int(s)
+    except ValueError:
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(f) or not f.is_integer():
+            return None
+        return int(f)
+
+
+def _norm_particella(raw: Any) -> str:
+    """Normalize cadastral particella (strip integral '.0' and leading zeros on numeric IDs)."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return ""
+        s = str(int(raw)) if raw.is_integer() else str(raw).strip().upper()
+    else:
+        s = str(raw).strip().upper()
+        if re.fullmatch(r"\d+\.0+", s):
+            s = s.split(".", 1)[0]
+    if not s:
+        return ""
+    if s.isascii() and s.isdigit():
+        return s.lstrip("0") or "0"
+    return s
 
 
 def _safe_float(value: Any) -> float | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
+        f = float(value)
     except (ValueError, TypeError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _norm_provincia(raw: Any) -> str | None:
@@ -269,9 +305,31 @@ def _choose_rl_layers(lat: float, lon: float, provincia: str | None) -> tuple[in
     return (16, 17)
 
 
-def _valid_arcgis_json(payload: Any) -> bool:
-    """Reject HTTP 200 ArcGIS JSON error envelopes from api_cache."""
-    return isinstance(payload, dict) and not payload.get("error")
+def _sanitize_ring(raw_ring: Any) -> list[list[float]] | None:
+    """Sanitize ring vertices to finite [lon, lat] floats and enforce GeoJSON ring closure."""
+    if not isinstance(raw_ring, list):
+        return None
+    pts: list[list[float]] = []
+    for pt in raw_ring:
+        if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+            continue
+        x_raw, y_raw = pt[0], pt[1]
+        if isinstance(x_raw, bool) or isinstance(y_raw, bool):
+            continue
+        try:
+            x, y = float(x_raw), float(y_raw)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        pts.append([x, y])
+    if len(pts) < 3:
+        return None
+    if pts[0] != pts[-1]:
+        pts.append([pts[0][0], pts[0][1]])
+    if len(pts) < 4:
+        return None
+    return pts
 
 
 def _ring_signed_area(ring: list[Any]) -> float:
@@ -305,35 +363,46 @@ def _arcgis_rings_to_geojson(geometry: dict[str, Any] | None) -> dict[str, Any] 
     rings = geometry.get("rings")
     if not rings or not isinstance(rings, list):
         return None
-    valid_rings = [r for r in rings if isinstance(r, list) and len(r) >= 3]
+
+    valid_rings: list[tuple[list[list[float]], float]] = []
+    for r in rings:
+        sanitized = _sanitize_ring(r)
+        if sanitized is None:
+            continue
+        area = _ring_signed_area(sanitized)
+        if abs(area) <= 1e-15:
+            continue
+        valid_rings.append((sanitized, area))
+
     if not valid_rings:
         return None
     if len(valid_rings) == 1:
-        return {"type": "Polygon", "coordinates": [valid_rings[0]]}
+        return {"type": "Polygon", "coordinates": [valid_rings[0][0]]}
 
-    exteriors: list[list[Any]] = []
-    holes: list[list[Any]] = []
-    for ring in valid_rings:
-        if _ring_signed_area(ring) < 0:
-            exteriors.append(ring)
+    exteriors: list[tuple[list[list[float]], float]] = []
+    holes: list[list[list[float]]] = []
+    for ring, area in valid_rings:
+        if area < 0:
+            exteriors.append((ring, abs(area)))
         else:
             holes.append(ring)
 
     if not exteriors:
-        # Fallback if all rings have non-negative signed area (non-ArcGIS CCW orientation)
-        return {"type": "Polygon", "coordinates": valid_rings}
+        # Fallback if all rings have positive signed area (non-ArcGIS CCW orientation)
+        return {"type": "Polygon", "coordinates": [r for r, _ in valid_rings]}
 
-    polygons: list[list[list[Any]]] = [[ext] for ext in exteriors]
+    # Sort exteriors by ascending area so island-in-hole topologies attach holes to the smallest containing exterior.
+    exteriors.sort(key=lambda item: item[1])
+
+    polygons: list[list[list[list[float]]]] = [[ext] for ext, _ in exteriors]
     for hole in holes:
         assigned = False
-        first_pt = hole[0]
-        if isinstance(first_pt, (list, tuple)) and len(first_pt) >= 2:
-            h_lon, h_lat = float(first_pt[0]), float(first_pt[1])
-            for poly in polygons:
-                if point_in_geojson(h_lat, h_lon, {"type": "Polygon", "coordinates": [poly[0]]}):
-                    poly.append(hole)
-                    assigned = True
-                    break
+        h_lon, h_lat = hole[0][0], hole[0][1]
+        for poly in polygons:
+            if point_in_geojson(h_lat, h_lon, {"type": "Polygon", "coordinates": [poly[0]]}):
+                poly.append(hole)
+                assigned = True
+                break
         if not assigned:
             polygons[0].append(hole)
 
@@ -505,7 +574,6 @@ class CatastoService:
                         url,
                         params=variant_params,
                         allow_text_plain_json=True,
-                        cache_validator=_valid_arcgis_json,
                     )
                 except RedactedHttpError as exc:
                     logger.warning(
@@ -617,7 +685,11 @@ class CatastoService:
         )
 
         # Enrich with RL CatastoRL vector polygon/area/qualita unless point was strictly zoning-only
-        if not zoning_only:
+        # or AdE already confirmed zoning-without-parcel (road point) and offset retries hit transient errors.
+        ade_zoning_without_parcel = bool(
+            not ade_failed and ade.get("has_zoning") and not ade.get("has_parcel")
+        )
+        if not zoning_only and not ade_zoning_without_parcel:
             features, rl_layer, rl_failed = await self._query_rl_catasto(
                 query_lat,
                 query_lon,
@@ -629,7 +701,7 @@ class CatastoService:
                     (info.codice_belfiore or "").upper(),
                     _norm_sezione(info.sezione),
                     info.foglio,
-                    (info.particella or "").strip().upper(),
+                    _norm_particella(info.particella),
                 )
 
                 selected_feat: dict[str, Any] | None = None
@@ -642,7 +714,7 @@ class CatastoService:
                             str(attrs.get("CODICE_BELFIORE") or "").strip().upper(),
                             _norm_sezione(attrs.get("SEZIONE")),
                             _safe_int(attrs.get("FOGLIO")),
-                            str(attrs.get("NUMERO") or "").strip().upper(),
+                            _norm_particella(attrs.get("NUMERO")),
                         )
                         if rl_key == ade_key:
                             selected_feat = feat
@@ -665,6 +737,8 @@ class CatastoService:
                     if rl_belfiore and rl_belfiore == (info.codice_belfiore or "").upper():
                         info.comune = attrs.get("NOME_COMUNE") or None
                         info.provincia = _norm_provincia(attrs.get("PROVINCIA"))
+                    if ATTRIBUTIONS["rl_catasto"] not in info.attributions:
+                        info.attributions.append(ATTRIBUTIONS["rl_catasto"])
                     if "rl_parcel_geometry_mismatch" not in info.degraded_features:
                         info.degraded_features.append("rl_parcel_geometry_mismatch")
                 else:
@@ -673,7 +747,7 @@ class CatastoService:
                         sez_rl = _norm_sezione(attrs.get("SEZIONE"))
                         info.sezione = sez_rl or None
                         info.foglio = _safe_int(attrs.get("FOGLIO"))
-                        num_rl = str(attrs.get("NUMERO") or "").strip()
+                        num_rl = _norm_particella(attrs.get("NUMERO"))
                         info.particella = num_rl or None
                     info.comune = attrs.get("NOME_COMUNE") or None
                     info.provincia = _norm_provincia(attrs.get("PROVINCIA"))

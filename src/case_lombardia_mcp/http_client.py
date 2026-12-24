@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -45,12 +46,12 @@ SENSITIVE_HEADERS: frozenset[str] = frozenset(
     }
 )
 
-_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s]+)@")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@?#\s]+)@")
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&;\s]|^)(key|token|api_key|apikey|access_token|client_secret|secret)=([^&\s'\"\)\}\]]+)"
 )
 _HEADER_SECRET_RE = re.compile(
-    r"(?i)((?:authorization|x-goog-api-key|x-api-key|proxy-authorization)\s*[:=]\s*)"
+    r"(?i)(['\"]?(?:authorization|x-goog-api-key|x-api-key|proxy-authorization)['\"]?\s*[:=]\s*['\"]?)"
     r"(?:(?:bearer|basic)\s+)?([^\s,'\"\}\)\]]+)"
 )
 
@@ -138,6 +139,10 @@ def make_cache_key(
     url: str,
     params: Mapping[str, Any] | None = None,
     body: Any = None,
+    *,
+    method: str | None = None,
+    response_format: str | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> str:
     """Build a deterministic SHA-256 api_cache key with all sensitive params and userinfo stripped."""
     parts = urlsplit(url)
@@ -155,14 +160,28 @@ def make_cache_key(
             if str(k).lower() not in SENSITIVE_QUERY_PARAMS:
                 clean_params[str(k)] = v
 
+    payload: dict[str, Any] = {
+        "provider": provider,
+        "operation": operation,
+        "url": clean_url,
+        "params": clean_params,
+        "body": body,
+    }
+    if method is not None:
+        payload["method"] = method.strip().upper()
+    if response_format is not None:
+        payload["response_format"] = response_format.strip().lower()
+    if headers:
+        norm_headers: dict[str, str] = {}
+        for k, v in headers.items():
+            lk = str(k).strip().lower()
+            if lk and lk not in SENSITIVE_HEADERS:
+                norm_headers[lk] = str(v)
+        if norm_headers:
+            payload["headers"] = {k: norm_headers[k] for k in sorted(norm_headers)}
+
     canonical = json.dumps(
-        {
-            "provider": provider,
-            "operation": operation,
-            "url": clean_url,
-            "params": clean_params,
-            "body": body,
-        },
+        payload,
         sort_keys=True,
         ensure_ascii=False,
         default=str,
@@ -233,10 +252,15 @@ class HttpClient:
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.db = db
-        self._default_timeout = (
-            float(timeout_s) if timeout_s is not None else self.settings.http_timeout_s
-        )
-        self._timeout_s = self._default_timeout
+        if timeout_s is not None:
+            if isinstance(timeout_s, bool):
+                raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+            t_val = float(timeout_s)
+            if not math.isfinite(t_val) or t_val <= 0:
+                raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+            self._default_timeout = t_val
+        else:
+            self._default_timeout = self.settings.http_timeout_s
         limits = HOST_RATE_LIMITS_S if host_rate_limits is None else host_rate_limits
         self._rate_limiter = HostRateLimiter(limits)
         self._transport = transport
@@ -328,16 +352,24 @@ class HttpClient:
         raise_for_status: bool = True,
     ) -> Any:
         """GET JSON with optional api_cache, secret redaction, and strict Content-Type validation."""
-        cache_key: str | None = None
-        if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:
-            cache_key = make_cache_key(cache_provider, cache_operation, url, params=params)
-            cached = await self.db.get_cache(cache_key)
-            if cached is not None:
-                return cached
-
         req_headers = {"Accept": "application/json"}
         if headers:
             req_headers.update(headers)
+
+        cache_key: str | None = None
+        if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:
+            cache_key = make_cache_key(
+                cache_provider,
+                cache_operation,
+                url,
+                params=params,
+                method="GET",
+                response_format="json",
+                headers=req_headers,
+            )
+            cached = await self.db.get_cache(cache_key)
+            if cached is not None:
+                return cached
 
         resp = await self.request(
             "GET",
@@ -386,6 +418,10 @@ class HttpClient:
         raise_for_status: bool = True,
     ) -> Any:
         """POST and parse JSON with optional api_cache, secret redaction, and Content-Type guard."""
+        req_headers = {"Accept": "application/json"}
+        if headers:
+            req_headers.update(headers)
+
         cache_key: str | None = None
         if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:
             cache_key = make_cache_key(
@@ -394,14 +430,13 @@ class HttpClient:
                 url,
                 params=params,
                 body=json_body if json_body is not None else data,
+                method="POST",
+                response_format="json",
+                headers=req_headers,
             )
             cached = await self.db.get_cache(cache_key)
             if cached is not None:
                 return cached
-
-        req_headers = {"Accept": "application/json"}
-        if headers:
-            req_headers.update(headers)
 
         resp = await self.request(
             "POST",
@@ -488,14 +523,23 @@ class HttpClient:
         raise_for_status: bool = True,
     ) -> str:
         """GET text (e.g., HTML WMS GetFeatureInfo or CSV) with optional api_cache."""
+        req_headers = dict(headers) if headers else None
         cache_key: str | None = None
         if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:
-            cache_key = make_cache_key(cache_provider, cache_operation, url, params=params)
+            cache_key = make_cache_key(
+                cache_provider,
+                cache_operation,
+                url,
+                params=params,
+                method="GET",
+                response_format="text",
+                headers=req_headers,
+            )
             cached = await self.db.get_cache(cache_key)
             if isinstance(cached, dict) and "text" in cached:
                 return str(cached["text"])
 
-        resp = await self.request("GET", url, params=params, headers=headers, timeout=timeout)
+        resp = await self.request("GET", url, params=params, headers=req_headers, timeout=timeout)
         extra_secrets = self._extra_secrets()
         safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
         if raise_for_status and resp.status_code >= 400:

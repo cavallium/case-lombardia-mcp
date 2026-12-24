@@ -40,6 +40,11 @@ _CIVIC_STREET_RE = re.compile(
 _NUM_TOKEN_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
 _THOUSANDS_DOT_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+$")
 _THOUSANDS_COMMA_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+$")
+_NON_PRICE_PHRASE_RE = re.compile(
+    r"(?i)\b(?:trattativa\s+riservata|prezzo\s+su\s+richiesta|su\s+richiesta)\b"
+    r"|\brif\.(?:\s|$)"
+    r"|\brif\s*[:#]\s*\w+"
+)
 
 _BOOL_UNKNOWN_TOKENS: frozenset[str] = frozenset(
     {
@@ -64,6 +69,12 @@ _BOOL_UNKNOWN_TOKENS: frozenset[str] = frozenset(
         "da definire",
     }
 )
+_BOOL_UNKNOWN_SUBSTRINGS: tuple[str, ...] = (
+    "non indicat",
+    "non specificat",
+    "non dichiarat",
+    "non disponibil",
+)
 _BOOL_FALSE_TOKENS: frozenset[str] = frozenset(
     {
         "0",
@@ -80,6 +91,9 @@ _BOOL_FALSE_TOKENS: frozenset[str] = frozenset(
         "non arredata",
         "senza",
     }
+)
+_BOOL_NEGATION_RE = re.compile(
+    r"\b(?:non|senza|no|nessun[oa]?|assent[ei]|mancant[ei]|priv[oa])\b|(?:^\s*|[:=]\s*)0\b"
 )
 _BOOL_TRUE_TOKENS: frozenset[str] = frozenset(
     {
@@ -112,9 +126,20 @@ _BOOL_POSITIVE_AMENITY_RE = re.compile(
     r")\b"
 )
 
+_CONTRACT_ITALIAN_SALE_RE = re.compile(r"(?<![a-z])(?:vendit\w*|vendesi|acquist\w*)(?![a-z])")
+_CONTRACT_ITALIAN_RENT_RE = re.compile(r"(?<![a-z])(?:affitt\w*|locaz\w*)(?![a-z])")
+_CONTRACT_SALE_RE = re.compile(r"(?<![a-z])(?:vendit\w*|vendesi|acquist\w*|sale)(?![a-z])")
+_CONTRACT_RENT_RE = re.compile(r"(?<![a-z])(?:affitt\w*|locaz\w*|rent)(?![a-z])")
+
 _VILLA_PROP_RE = re.compile(
     r"\b(?:vill[ae]|villett[ae]|chalet|casal[ei]|casa\s+indipendente|"
     r"a\s+schiera|bifamiliar[ei]|trifamiliar[ei]|unifamiliar[ei]|singlefamilyresidence)\b"
+)
+_LOCALI_PROP_RE = re.compile(r"\b\d+\s*local[ei]\b")
+_CASA_RESIDENTIAL_RE = re.compile(r"\b(?:casa|home|residenzial\w*|residence|house)\b")
+_ACCESSORY_PREFIX_RE = re.compile(
+    r"\b(?:con|inclus[oaie]|comprensiv[oa]|dotat[oa]\s+di|provvist[oa]\s+di|munit[oa]\s+di)\s+"
+    r"(?:un['’]?\s+|una\s+|il\s+|la\s+|lo\s+|i\s+|le\s+|\d+\s+)?$"
 )
 _ROOM_PROP_RE = re.compile(
     r"\b(?:stanz[ae]|camer[ae]|post[oi]\s+letto|bedrooms?|rooms?)\b"
@@ -178,20 +203,30 @@ def slugify_location(name: str) -> str:
     return slug.strip("-")
 
 
-def parse_italian_number(raw: Any) -> float | None:
+def parse_italian_number(raw: Any, *, allow_negative: bool = False) -> float | None:
     """Parse an Italian-formatted numeric value (e.g. '345.000 €', '92,5 mq', 250000)."""
-    if raw is None or isinstance(raw, bool):
+    if raw is None or isinstance(raw, (bool, dict, list, tuple, set)):
         return None
     if isinstance(raw, (int, float)):
         val = float(raw)
-        return val if math.isfinite(val) else None
+        if not math.isfinite(val):
+            return None
+        if not allow_negative and val < 0:
+            return None
+        return val
     text = str(raw).strip()
-    if not text:
+    if not text or _NON_PRICE_PHRASE_RE.search(text):
         return None
     match = _NUM_TOKEN_RE.search(text)
     if not match:
         return None
     token = match.group(0)
+    if token.startswith("-"):
+        # Distinguish a word-separator hyphen ('Bilocale-250.000€') from a minus sign ('-1', '-250 €')
+        if match.start() > 0 and text[match.start() - 1].isalpha():
+            token = token[1:]
+        elif not allow_negative:
+            return None
     if "." in token and "," in token:
         if token.rfind(",") > token.rfind("."):
             token = token.replace(".", "").replace(",", ".")
@@ -207,9 +242,19 @@ def parse_italian_number(raw: Any) -> float | None:
             token = token.replace(",", ".")
     try:
         val = float(token)
-        return val if math.isfinite(val) else None
+        if not math.isfinite(val):
+            return None
+        if not allow_negative and val < 0:
+            return None
+        return val
     except ValueError:
         return None
+
+
+def parse_positive_number(raw: Any) -> float | None:
+    """Parse an Italian numeric value, returning None if missing, invalid, or <= 0."""
+    val = parse_italian_number(raw, allow_negative=False)
+    return val if (val is not None and val > 0) else None
 
 
 def parse_italian_int(raw: Any) -> int | None:
@@ -264,9 +309,9 @@ def parse_bool_flag(raw: Any) -> bool | None:
             return True
         return None
     s = fold_italian(str(raw))
-    if s in _BOOL_UNKNOWN_TOKENS:
+    if s in _BOOL_UNKNOWN_TOKENS or any(sub in s for sub in _BOOL_UNKNOWN_SUBSTRINGS):
         return None
-    if s in _BOOL_FALSE_TOKENS or s.startswith(("non ", "senza ", "no ", "nessun", "assent")):
+    if s in _BOOL_FALSE_TOKENS or _BOOL_NEGATION_RE.search(s):
         return False
     if s in _BOOL_TRUE_TOKENS or s.startswith(("si,", "si ", "yes,", "yes ")):
         return True
@@ -294,11 +339,24 @@ def normalize_contract_type(raw: Any, default: ContractType = "sale") -> Contrac
         return "rent"
     if low in {"sale", "vendita", "s", "acquisto", "in vendita", "vendite"}:
         return "sale"
-    if "affitt" in low or "rent" in low or "locaz" in low:
+    # Check explicit Italian contract tokens (bounded) BEFORE English 'rent'/'sale'
+    if _CONTRACT_ITALIAN_SALE_RE.search(low) and not _CONTRACT_ITALIAN_RENT_RE.search(low):
+        return "sale"
+    if _CONTRACT_ITALIAN_RENT_RE.search(low):
         return "rent"
-    if "vendit" in low or "sale" in low:
+    if _CONTRACT_RENT_RE.search(low):
+        return "rent"
+    if _CONTRACT_SALE_RE.search(low):
         return "sale"
     return default
+
+
+def _has_standalone_prop_match(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - 28) : match.start()]
+        if not _ACCESSORY_PREFIX_RE.search(prefix):
+            return True
+    return False
 
 
 def normalize_property_type(raw: Any, default: PropertyType = "apartment") -> PropertyType:
@@ -330,16 +388,16 @@ def normalize_property_type(raw: Any, default: PropertyType = "apartment") -> Pr
         return "villa"
     if any(k in low for k in ("loft", "mansard", "open space")):
         return "loft"
-    if _ROOM_PROP_RE.search(low):
+    if _LOCALI_PROP_RE.search(low) or _CASA_RESIDENTIAL_RE.search(low):
+        return "apartment"
+    if _has_standalone_prop_match(low, _ROOM_PROP_RE):
         return "room"
-    if _GARAGE_PROP_RE.search(low):
+    if _has_standalone_prop_match(low, _GARAGE_PROP_RE):
         return "garage"
     if any(k in low for k in ("uffici", "negoz", "commercial", "capannon", "magazzin", "office", "premise")):
         return "commercial"
     if any(k in low for k in ("terren", "rustic", "agricol", "land")):
         return "land"
-    if any(k in low for k in ("home", "residenzial", "casa", "residence", "house")):
-        return "apartment"
     return "other"
 
 
@@ -431,15 +489,16 @@ def _first_present(data: dict[str, Any], *keys: str) -> Any:
     return None
 
 
-def _extract_nested_price(raw: Any) -> float | None:
+def _extract_nested_price(raw: Any, *, positive_only: bool = False) -> float | None:
+    parser = parse_positive_number if positive_only else parse_italian_number
     if isinstance(raw, dict):
         for key in ("value", "amount", "price", "raw", "formattedValue"):
             if key in raw and raw[key] is not None:
-                parsed = parse_italian_number(raw[key])
+                parsed = parser(raw[key])
                 if parsed is not None:
                     return parsed
         return None
-    return parse_italian_number(raw)
+    return parser(raw)
 
 
 def _extract_photos(item: dict[str, Any]) -> list[str]:
@@ -578,11 +637,14 @@ class ApifyActorClient:
 
         title = str(_first_present(item, "title", "subject", "name", "headline") or "").strip()
         description = str(_first_present(item, "description", "body", "comment", "text") or "").strip()
-        price_eur = _extract_nested_price(_first_present(item, "price_eur", "price", "amount"))
-        condo_fees = _extract_nested_price(
-            _first_present(item, "condo_fees_monthly", "condoFees", "condominiumFees", "speseCondominiali")
+        price_eur = _extract_nested_price(
+            _first_present(item, "price_eur", "price", "amount"), positive_only=True
         )
-        sqm = parse_italian_number(_first_present(item, "sqm", "size", "surface", "area", "mq", "squareMeters"))
+        condo_fees = _extract_nested_price(
+            _first_present(item, "condo_fees_monthly", "condoFees", "condominiumFees", "speseCondominiali"),
+            positive_only=False,
+        )
+        sqm = parse_positive_number(_first_present(item, "sqm", "size", "surface", "area", "mq", "squareMeters"))
         rooms = parse_italian_int(_first_present(item, "rooms", "locali", "numRooms"))
         bathrooms = parse_italian_int(_first_present(item, "bathrooms", "bagni", "numBathrooms"))
 
@@ -726,7 +788,13 @@ def parse_json_ld_payload(
             ):
                 continue
 
-            offers = node.get("offers") if isinstance(node.get("offers"), dict) else {}
+            raw_offers = node.get("offers")
+            if isinstance(raw_offers, dict):
+                offers = raw_offers
+            elif isinstance(raw_offers, list):
+                offers = next((o for o in raw_offers if isinstance(o, dict)), {})
+            else:
+                offers = {}
             addr = node.get("address") if isinstance(node.get("address"), dict) else {}
             geo = node.get("geo") if isinstance(node.get("geo"), dict) else {}
             floor_size = node.get("floorSize") if isinstance(node.get("floorSize"), dict) else {}
@@ -793,10 +861,10 @@ def parse_json_ld_payload(
                     status="active",
                     title=str(node.get("name") or "").strip(),
                     description=str(node.get("description") or "").strip(),
-                    price_eur=parse_italian_number(
+                    price_eur=parse_positive_number(
                         first_present(offers.get("price"), node.get("price"))
                     ),
-                    sqm=parse_italian_number(
+                    sqm=parse_positive_number(
                         floor_size.get("value") if floor_size else node.get("floorSize")
                     ),
                     rooms=parse_italian_int(node.get("numberOfRooms")),
