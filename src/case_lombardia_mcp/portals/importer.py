@@ -243,7 +243,7 @@ def _parse_subito_html_fallback(html: str, *, default_url: str | None = None) ->
                     page_props = props.get("pageProps") if isinstance(props, dict) else None
                     ad = page_props.get("ad") if isinstance(page_props, dict) else None
                     if isinstance(ad, dict):
-                        return parse_subito_json(ad)
+                        return parse_subito_json(ad, default_url=default_url)
             except ValueError:
                 pass
     return parse_json_ld_listings(
@@ -303,12 +303,27 @@ def _detect_portal_from_json(data: Any, url: str | None = None) -> PortalName | 
             return "subito"
         if "elementList" in data or "propertyCode" in data:
             return "idealista"
-        if "realEstate" in data or "props" in data:
+        props = data.get("props")
+        if isinstance(props, dict):
+            page_props = props.get("pageProps")
+            if isinstance(page_props, dict) and isinstance(page_props.get("ad"), dict):
+                return "subito"
+            return "immobiliare"
+        if "realEstate" in data:
             return "immobiliare"
         if any(k in data for k in ("pdp", "srp", "geoInfos")):
             return "casa"
-    elif isinstance(data, list) and data and isinstance(data[0], dict):
-        return _detect_portal_from_json(data[0], url=url)
+        raw_item_url = data.get("url") or data.get("link") or data.get("detailUrl")
+        if isinstance(raw_item_url, str):
+            from_item_url = _detect_portal_from_url(raw_item_url)
+            if from_item_url is not None:
+                return from_item_url
+    elif isinstance(data, list) and data:
+        for entry in data:
+            if isinstance(entry, dict):
+                detected = _detect_portal_from_json(entry, url=url)
+                if detected is not None:
+                    return detected
     return None
 
 

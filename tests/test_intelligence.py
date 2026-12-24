@@ -361,15 +361,20 @@ class TestDeduplication:
         assert id_a is not None
         assert id_b is not None
         await engine.set_user_match_override(id_a, id_b, "user_split")
-        match_before = await db.get_match_between(id_a, id_b)
-        assert match_before is not None
-        assert match_before["match_type"] == "user_split"
+        pair = (min(id_a, id_b), max(id_a, id_b))
+        overrides_before = {
+            (r["listing_id_a"], r["listing_id_b"]): r["match_type"]
+            for r in await db.list_user_match_overrides()
+        }
+        assert overrides_before.get(pair) == "user_split"
 
         # Re-ingest both listings: user_split MUST be preserved and listings split into 2 clusters!
         clusters_split = await engine.ingest_listings([l1_drop, l2])
-        match_after = await db.get_match_between(id_a, id_b)
-        assert match_after is not None
-        assert match_after["match_type"] == "user_split"
+        overrides_after = {
+            (r["listing_id_a"], r["listing_id_b"]): r["match_type"]
+            for r in await db.list_user_match_overrides()
+        }
+        assert overrides_after.get(pair) == "user_split"
         assert len(clusters_split) == 2
 
     async def test_mark_removed_and_relisting_detection(self, db: Database) -> None:
@@ -472,7 +477,11 @@ class TestDeduplication:
 
         merged = await engine.ingest_listings([a, b])
         assert len(merged) == 1
-        match_row = await db.get_match_between(id_a, id_b)
+        matches = await db.get_cluster_matches(merged[0].cluster_id)
+        match_row = next(
+            (m for m in matches if {m["listing_id_a"], m["listing_id_b"]} == {id_a, id_b}),
+            None,
+        )
         assert match_row is not None
         assert match_row["match_type"] == "user_confirmed"
 
@@ -921,13 +930,7 @@ class TestPhase5IntelligenceRegressions:
         await engine.set_user_match_override(by_pid["ov-1"], by_pid["ov-2"], "user_split")  # type: ignore[arg-type]
         await engine.set_user_match_override(by_pid["ov-3"], by_pid["ov-4"], "user_confirmed")  # type: ignore[arg-type]
 
-        get_match_calls = 0
-        orig_get_match = db.get_match_between
-
-        async def _spy_get_match(id1: int, id2: int) -> dict[str, object] | None:
-            nonlocal get_match_calls
-            get_match_calls += 1
-            return await orig_get_match(id1, id2)
+        assert not hasattr(db, "get_match_between")
 
         list_ov_calls = 0
         orig_list_ov = db.list_user_match_overrides
@@ -937,11 +940,9 @@ class TestPhase5IntelligenceRegressions:
             list_ov_calls += 1
             return await orig_list_ov()
 
-        monkeypatch.setattr(db, "get_match_between", _spy_get_match)
         monkeypatch.setattr(db, "list_user_match_overrides", _spy_list_ov)
 
         clusters = await engine.ingest_listings([a, b, c, d])
-        assert get_match_calls == 0
         assert list_ov_calls == 1
         # ov-1 and ov-2 split (2 clusters), ov-3 and ov-4 confirmed merged (1 cluster) -> 3 total
         assert len(clusters) == 3
@@ -1350,6 +1351,7 @@ class TestDeepAuditWave2Intelligence:
             maintenance_rate_pct=0.0,
             tari_annual_eur=0.0,
             comparable_monthly_rent_eur=1_200.0,
+            equity_opportunity_rate_pct=0.0,
         )
         # Years 6..10 have zero ongoing non-mortgage costs, zero mortgage, and MUST have zero IRPEF rebate!
         assert res_5yr.tco_10yr_eur == pytest.approx(res_5yr.tco_5yr_eur, abs=0.01)
@@ -1456,7 +1458,7 @@ class TestDeepAuditWave2Intelligence:
         assert newer_cid != older_cid
         assert old_clusters[0].initial_min_price == pytest.approx(480_000.0)
 
-        old_ts = "2026-01-01T00:00:00+00:00"
+        old_ts = "2026-01-01T00:00:00.000000+00:00"
         conn = sqlite3.connect(db.db_path)
         try:
             conn.execute(
@@ -1486,7 +1488,7 @@ class TestDeepAuditWave2Intelligence:
 
         reloaded = await db.get_cluster(newer_cid, include_listings=False)
         assert reloaded is not None
-        assert reloaded.earliest_seen_at == old_ts
+        assert reloaded.earliest_seen_at == "2026-01-01T00:00:00.000000+00:00"
         assert reloaded.initial_min_price == pytest.approx(480_000.0)
 
         # 4. Subsequent price drop on the surviving cluster must preserve 480_000 initial_min_price
@@ -2550,6 +2552,453 @@ class TestRound4Hardening:
         assert cl_a_after.active_listing_cnt == 0
         assert cl_a_after.possible_duplicates == []
         assert cl_b_after.possible_duplicates == []
+
+
+# =====================================================================
+# 10. Round 5 Wave 2A regression tests (R5P-1..3, R5P-7, R5P-12..13, R5P-16, R5D-2..4)
+# =====================================================================
+
+
+class TestRound5Wave2AIntelligence:
+    async def test_r5p1_sparse_reingest_preserves_red_flags_and_avoids_spurious_snapshots(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        rich = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r5p1-1",
+            title="Trilocale in nuda proprietà",
+            description="Vendita nuda proprietà 4° piano senza ascensore, riscaldamento centralizzato.",
+            price_eur=350_000.0,
+            floor_num=4.0,
+            has_elevator=False,
+            heating_type="Centralizzato",
+        )
+        clusters_1 = await engine.ingest_listings([rich])
+        assert len(clusters_1) == 1
+        codes_1 = {rf.code for rf in clusters_1[0].red_flags}
+        assert {"NUDA_PROPRIETA", "NO_ELEVATOR_HIGH_FLOOR", "CENTRAL_HEATING"} <= codes_1
+
+        stored_1 = await db.list_listings()
+        lid = stored_1[0].listing_id
+        assert lid is not None
+        snaps_before = await db.get_listing_snapshots(lid)
+        assert len(snaps_before) == 1
+
+        # Sparse re-ingest (empty title/description, None floor/elevator/heating, identical price)
+        sparse = Listing(
+            portal="immobiliare",
+            portal_listing_id="r5p1-1",
+            url=rich.url,
+            contract_type="sale",
+            property_type="apartment",
+            title="",
+            description="",
+            price_eur=350_000.0,
+        )
+        clusters_2 = await engine.ingest_listings([sparse])
+        assert len(clusters_2) == 1
+        codes_2 = {rf.code for rf in clusters_2[0].red_flags}
+        assert {"NUDA_PROPRIETA", "NO_ELEVATOR_HIGH_FLOOR", "CENTRAL_HEATING"} <= codes_2
+
+        # Persisted DB red_flags_json MUST NOT be wiped
+        reloaded_listing = await db.get_listing(lid)
+        assert reloaded_listing is not None
+        assert "NUDA_PROPRIETA" in {rf.code for rf in reloaded_listing.red_flags}
+
+        # No spurious content-hash snapshot emitted on sparse re-ingest
+        snaps_after = await db.get_listing_snapshots(lid)
+        assert len(snaps_after) == 1
+
+    def test_r5p2_red_flags_evidence_gating_and_missing_dimension_shrinkage(
+        self, db: Database
+    ) -> None:
+        svc = BuyerIntelligenceService(db)
+        prof = build_default_profile(contract_type="sale")
+
+        # 1. Completely opaque cluster with 0 metadata -> no red_flags subscore, neutral 50.0
+        opaque_empty = PropertyCluster(cluster_id="clu-opaque-empty", comune="Milano")
+        sc_empty = svc.evaluate_cluster(opaque_empty, prof)
+        assert "red_flags" not in sc_empty.subscores
+        assert sc_empty.composite_score == 50.0
+
+        # 2. Opaque listing with ONLY title (red_flags=100, weight 7%) -> shrunk toward 50.0
+        opaque_title_only = PropertyCluster(
+            cluster_id="clu-opaque-title",
+            comune="Milano",
+            canonical_title="Appartamento Milano",
+        )
+        sc_title_only = svc.evaluate_cluster(opaque_title_only, prof)
+        assert sc_title_only.subscores == {"red_flags": 100.0}
+        assert 50.0 < sc_title_only.composite_score < 65.0
+
+        # 3. Verified fair-priced, Class-B, quiet, walkable apartment MUST outscore opaque listing!
+        verified = PropertyCluster(
+            cluster_id="clu-verified",
+            comune="Milano",
+            canonical_title="Trilocale luminoso Classe B",
+            ape_class="B",
+            floor_num=3.0,
+            has_elevator=True,
+            heating_type="autonomo",
+        )
+        verified_ctx = EvaluationContext(
+            omi_valuation=OmiValuation(semestre="2026/1", fair_price_ratio=0.98),
+            neighborhood_audit=NeighborhoodAudit(
+                lat=45.46, lon=9.18, quietness_score=80.0, walkability_score=85.0
+            ),
+        )
+        sc_verified = svc.evaluate_cluster(verified, prof, verified_ctx)
+        assert sc_verified.composite_score > sc_title_only.composite_score
+        assert sc_verified.composite_score > sc_empty.composite_score
+
+    def test_r5p3_asta_giudiziaria_triggers_and_street_non_false_positives(self) -> None:
+        for positive in (
+            "Immobile all'asta il 15 maggio",
+            "Prezzo base d'asta 180.000 €",
+            "Base d'asta € 120.000",
+            "Asta immobiliare Milano centro",
+            "Asta telematica asincrona lotto 1",
+            "Asta senza incanto 20/06/2026",
+            "Data dell'asta: 10 giugno",
+            "Data asta fissata per luglio",
+        ):
+            codes = {f.code for f in detect_red_flags(description=positive)}
+            assert "ASTA_GIUDIZIARIA" in codes, f"Missed ASTA_GIUDIZIARIA for: {positive!r}"
+
+        for benign in (
+            "Appartamento luminoso in Via Asta 12",
+            "Bilocale ristrutturato vicino Piazza Asta",
+            "Basta chiamare per fissare una visita",
+            "Non è all'asta, vendita diretta da privato",
+        ):
+            codes = {f.code for f in detect_red_flags(description=benign)}
+            assert "ASTA_GIUDIZIARIA" not in codes, f"False positive for: {benign!r}"
+
+    def test_r5p7_normalizer_hamlet_roman_numerals_ss_guard_and_city_dash(self) -> None:
+        # Primary street toponym beats hamlet prefix
+        assert normalize_address("Frazione San Pietro, Via Roma 12") == ("via roma", "12")
+        assert normalize_address("Loc. Cascina Nuova, Viale Italia 5") == ("viale italia", "5")
+        # Hamlet fallback still works when no primary street toponym exists
+        assert normalize_address("Frazione San Pietro 5, Milano") == ("frazione san pietro", "5")
+
+        # Italian street Roman numerals -> Arabic
+        assert normalize_address("Corso XXII Marzo 4") == normalize_address("Corso 22 Marzo 4")
+        assert normalize_address("Corso XXII Marzo 4") == ("corso 22 marzo", "4")
+        assert normalize_address("Via IV Novembre 10") == normalize_address("Via 4 Novembre 10")
+        assert normalize_address("Via XX Settembre 18") == ("via 20 settembre", "18")
+        assert normalize_address("Piazza V Giornate 1") == ("piazza 5 giornate", "1")
+
+        # s.s. guard against s. -> san corruption
+        ss_street, ss_civic = normalize_address("S.S. 36 n. 12")
+        assert ss_civic == "12"
+        assert ss_street is not None
+        assert "san" not in ss_street
+
+        # Leading <city> - before street toponyms
+        assert normalize_address("Milano - Via Roma 12") == ("via roma", "12")
+        assert normalize_address("Sesto San Giovanni - Viale Matteotti 10") == (
+            "viale matteotti",
+            "10",
+        )
+
+    def test_r5p12_hard_rules_seminterrato_and_no_elevator_unknown_floor(
+        self, db: Database
+    ) -> None:
+        svc = BuyerIntelligenceService(db)
+        prof = build_default_profile(contract_type="sale")
+        prof.hard_rules["forbid_ground_or_basement"] = True
+        prof.hard_rules["require_elevator_above_floor"] = 2
+
+        # 1. SEMINTERRATO_INTERRATO fails forbid_ground_or_basement when floor_num is None
+        cl_semi_unknown = PropertyCluster(
+            cluster_id="clu-r5p12-semi",
+            comune="Milano",
+            floor_num=None,
+            red_flags=detect_red_flags(description="Ampio appartamento seminterrato ristrutturato"),
+        )
+        sc_semi = svc.evaluate_cluster(cl_semi_unknown, prof)
+        assert sc_semi.passed_hard_rules is False
+        assert any("forbid_ground_or_basement" in r for r in sc_semi.failed_rules)
+
+        # Unless explicit positive floor_num > 0 overrides
+        cl_semi_upper = cl_semi_unknown.model_copy(update={"floor_num": 2.0})
+        sc_semi_upper = svc.evaluate_cluster(cl_semi_upper, prof)
+        assert not any("forbid_ground_or_basement" in r for r in sc_semi_upper.failed_rules)
+
+        # 2. require_elevator_above_floor with floor_num=None, has_elevator=None, MEDIUM flag & req_floor <= 2 -> FAILS
+        cl_no_elev_med = PropertyCluster(
+            cluster_id="clu-r5p12-elev-med",
+            comune="Milano",
+            floor_num=None,
+            has_elevator=None,
+            red_flags=detect_red_flags(description="Appartamento senza ascensore"),
+        )
+        sc_elev_med = svc.evaluate_cluster(cl_no_elev_med, prof)
+        assert sc_elev_med.passed_hard_rules is False
+        assert any("require_elevator_above_floor" in r for r in sc_elev_med.failed_rules)
+
+        # 3. req_floor = 3 with floor_num=None, MEDIUM flag, and "quarto piano" in listing text -> FAILS
+        prof_f3 = build_default_profile(contract_type="sale")
+        prof_f3.hard_rules["require_elevator_above_floor"] = 3
+        cl_text_f4 = PropertyCluster(
+            cluster_id="clu-r5p12-text-f4",
+            comune="Milano",
+            floor_num=None,
+            has_elevator=None,
+            listings=[
+                _make_listing(
+                    portal="subito",
+                    portal_listing_id="r5p12-l1",
+                    floor_num=None,
+                    has_elevator=None,
+                    description="Trilocale al quarto piano senza ascensore",
+                    red_flags=detect_red_flags(description="Trilocale al quarto piano senza ascensore"),
+                )
+            ],
+        )
+        sc_text_f4 = svc.evaluate_cluster(cl_text_f4, prof_f3)
+        assert sc_text_f4.passed_hard_rules is False
+        assert any("require_elevator_above_floor" in r for r in sc_text_f4.failed_rules)
+
+    def test_r5p13_red_flags_elevator_non_central_condo_works_and_inquilini(
+        self, db: Database
+    ) -> None:
+        # Broadened NO_ELEVATOR_HIGH_FLOOR triggers (incl. feminine & "non dotato di ascensore")
+        for text in (
+            "Palazzina priva di ascensore",
+            "Stabile non dotato di ascensore",
+            "Palazzina non munita di ascensore",
+            "Appartamento non servito da ascensore",
+            "Ascensore assente",
+            "Ascensore non presente",
+            "Ascensore mancante",
+        ):
+            codes = {f.code for f in detect_red_flags(description=text)}
+            assert "NO_ELEVATOR_HIGH_FLOOR" in codes, f"Missed NO_ELEVATOR_HIGH_FLOOR for: {text!r}"
+
+        assert "NO_ELEVATOR_HIGH_FLOOR" not in {
+            f.code for f in detect_red_flags(description="Stabile dotato di ascensore")
+        }
+
+        # "Non centralizzato" must NOT trigger CENTRAL_HEATING or subtract building_features points
+        assert "CENTRAL_HEATING" not in {
+            f.code for f in detect_red_flags(heating_type="Non centralizzato")
+        }
+        svc = BuyerIntelligenceService(db)
+        prof = build_default_profile(contract_type="sale")
+        cl_non_cent = PropertyCluster(
+            cluster_id="clu-r5p13-nc",
+            comune="Milano",
+            heating_type="Non centralizzato",
+        )
+        cl_cent = PropertyCluster(
+            cluster_id="clu-r5p13-c",
+            comune="Milano",
+            heating_type="Centralizzato",
+        )
+        sc_nc = svc.evaluate_cluster(cl_non_cent, prof)
+        sc_c = svc.evaluate_cluster(cl_cent, prof)
+        assert sc_nc.subscores["building_features"] == 50.0
+        assert sc_c.subscores["building_features"] == 47.0
+
+        # "ci sono" immediate negation & "lavori straordinari non previsti/deliberati"
+        for negated_works in (
+            "Non ci sono lavori straordinari",
+            "Lavori straordinari non previsti",
+            "Lavori straordinari non deliberati",
+            "Non ci sono abusi edilizi",
+        ):
+            codes = {f.code for f in detect_red_flags(description=negated_works)}
+            assert "CONDO_WORKS_RISK" not in codes
+            assert "ABUSO_AGIBILITA" not in codes
+
+        # Broadened OCCUPATO_A_REDDITO: "con inquilino" triggers on sale, skipped on rent, negated by libero al rogito
+        assert "OCCUPATO_A_REDDITO" in {
+            f.code for f in detect_red_flags(description="Trilocale con inquilino 4+4", contract_type="sale")
+        }
+        assert "OCCUPATO_A_REDDITO" not in {
+            f.code for f in detect_red_flags(description="Trilocale con inquilino", contract_type="rent")
+        }
+        assert "OCCUPATO_A_REDDITO" not in {
+            f.code
+            for f in detect_red_flags(
+                description="Attualmente con inquilini e libero al rogito", contract_type="sale"
+            )
+        }
+        assert "OCCUPATO_A_REDDITO" not in {
+            f.code
+            for f in detect_red_flags(
+                description="Appartamento senza inquilini", contract_type="sale"
+            )
+        }
+
+    def test_r5p16_r5d4_financials_enum_validation_and_equity_opportunity_cost(self) -> None:
+        # Runtime enum validation
+        with pytest.raises(ValueError, match="contract_type"):
+            calculate_tco_mortgage(price_eur=300_000.0, contract_type="lease")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="seller_type"):
+            calculate_tco_mortgage(price_eur=300_000.0, seller_type="agency")  # type: ignore[arg-type]
+        for bad_opp in (-1.0, 31.0, float("nan"), True):
+            with pytest.raises(ValueError, match="equity_opportunity_rate_pct"):
+                calculate_tco_mortgage(
+                    price_eur=300_000.0, equity_opportunity_rate_pct=bad_opp  # type: ignore[arg-type]
+                )
+
+        # Equity opportunity cost models foregone return on down payment + upfront cash
+        no_opp = calculate_tco_mortgage(
+            price_eur=350_000.0,
+            down_payment_pct=20.0,
+            comparable_monthly_rent_eur=1_500.0,
+            equity_opportunity_rate_pct=0.0,
+        )
+        with_opp = calculate_tco_mortgage(
+            price_eur=350_000.0,
+            down_payment_pct=20.0,
+            comparable_monthly_rent_eur=1_500.0,
+            equity_opportunity_rate_pct=3.0,
+        )
+        assert no_opp.buy_vs_rent is not None
+        assert with_opp.buy_vs_rent is not None
+        assert with_opp.buy_vs_rent["equity_opportunity_rate_pct"] == 3.0
+        assert with_opp.buy_vs_rent["opportunity_cost_5yr_eur"] > 0.0
+        assert with_opp.buy_vs_rent["opportunity_cost_10yr_eur"] > with_opp.buy_vs_rent["opportunity_cost_5yr_eur"]
+        assert with_opp.buy_vs_rent["buy_unrecoverable_5yr_eur"] > no_opp.buy_vs_rent["buy_unrecoverable_5yr_eur"]
+        assert with_opp.buy_vs_rent["buy_unrecoverable_10yr_eur"] > no_opp.buy_vs_rent["buy_unrecoverable_10yr_eur"]
+        assert "assumptions" in with_opp.buy_vs_rent
+        assert "3%/yr" in with_opp.buy_vs_rent["assumptions"]
+
+    async def test_r5d2_r5d3_ape_rf_validation_and_profile_hard_rules_financial_ctx_validation(
+        self, db: Database
+    ) -> None:
+        from case_lombardia_mcp.intelligence import validate_financial_ctx, validate_hard_rules
+
+        # R5D-2: assess_ape_epbd validates sqm (> 0 finite non-bool); detect_red_flags validates floor_num
+        for bad_sqm in (0.0, -50.0, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError, match="sqm"):
+                assess_ape_epbd("C", sqm=bad_sqm)  # type: ignore[arg-type]
+        for bad_floor in (float("nan"), float("inf"), True, "3"):
+            with pytest.raises(ValueError, match="floor_num"):
+                detect_red_flags(title="Test", floor_num=bad_floor)  # type: ignore[arg-type]
+
+        # R5D-3: validate_hard_rules rejects bools, strings, negative caps, non-list forbid_red_flags, bad max_hydro_risk
+        for bad_rules in (
+            {"max_price_eur": True},
+            {"max_price_eur": -100},
+            {"max_price_eur": "500000"},
+            {"min_sqm": float("nan")},
+            {"min_rooms": True},
+            {"min_rooms": 2.5},
+            {"forbid_auction": "yes"},
+            {"forbid_red_flags": "ASTA_GIUDIZIARIA"},
+            {"max_hydro_risk": "extreme"},
+            {"min_ape_class": "Z"},
+        ):
+            with pytest.raises(ValueError, match="hard_rules"):
+                validate_hard_rules(bad_rules)
+
+        # R5D-3: validate_financial_ctx rejects malformed types/ranges
+        for bad_fctx in (
+            {"prima_casa": "not-a-bool"},
+            {"seller_type": "agency"},
+            {"down_payment_pct": 120.0},
+            {"base_tan_pct": -1.0},
+            {"term_years": True},
+            {"term_years": 0},
+            {"net_monthly_income": "N/A"},
+            {"max_dti_pct": float("inf")},
+        ):
+            with pytest.raises(ValueError, match="financial_ctx"):
+                validate_financial_ctx(bad_fctx)
+
+        # save_profile enforces validate_hard_rules & validate_financial_ctx
+        svc = BuyerIntelligenceService(db)
+        bad_prof = build_default_profile(profile_id="r5d3-bad", contract_type="sale")
+        bad_prof.hard_rules["max_price_eur"] = -1000.0
+        with pytest.raises(ValueError, match="max_price_eur"):
+            await svc.save_profile(bad_prof)
+
+        # evaluate_cluster defensively guards against malformed rules/financial_ctx without crashing
+        corrupt_prof = build_default_profile(profile_id="r5d3-corrupt", contract_type="sale")
+        corrupt_prof.hard_rules = {
+            "max_price_eur": "oops",
+            "min_sqm": True,
+            "min_rooms": "3",
+            "forbid_red_flags": "ASTA_GIUDIZIARIA",
+            "max_hydro_risk": 123,
+            "require_elevator_above_floor": "high",
+            "forbid_ground_or_basement": "false",
+        }
+        corrupt_prof.financial_ctx = {"max_dti_pct": "invalid"}
+        corrupt_prof.commute_pois = [{"name": "Duomo", "max_min": "bad"}]
+        cl = PropertyCluster(cluster_id="clu-r5d3", comune="Milano", min_price_eur=350_000.0, sqm=80.0)
+        sc = svc.evaluate_cluster(cl, corrupt_prof)
+        assert sc.passed_hard_rules is True
+
+    async def test_r5r1_elevator_rule_respects_extracted_text_floor(self, db: Database) -> None:
+        """R5R-1: Explicit text floor (1°/piano terra/3°) governs require_elevator_above_floor when floor_num is None."""
+        svc = BuyerIntelligenceService(db)
+        prof_req2 = build_default_profile(profile_id="r5r1-req2", contract_type="sale")
+        prof_req2.hard_rules["require_elevator_above_floor"] = 2
+        prof_req4 = build_default_profile(profile_id="r5r1-req4", contract_type="sale")
+        prof_req4.hard_rules["require_elevator_above_floor"] = 4
+
+        def _make_cluster(cid: str, title: str) -> PropertyCluster:
+            flags = detect_red_flags(title=title, description="")
+            return PropertyCluster(
+                cluster_id=cid,
+                canonical_title=title,
+                comune="Milano",
+                min_price_eur=280_000.0,
+                sqm=70.0,
+                floor_num=None,
+                has_elevator=None,
+                red_flags=flags,
+            )
+
+        cl_first = _make_cluster("clu-r5r1-1", "Bilocale al 1° piano senza ascensore")
+        sc_first = svc.evaluate_cluster(cl_first, prof_req2)
+        assert not any(r.startswith("require_elevator_above_floor") for r in sc_first.failed_rules)
+
+        cl_ground = _make_cluster("clu-r5r1-0", "Appartamento al piano terra senza ascensore")
+        sc_ground = svc.evaluate_cluster(cl_ground, prof_req2)
+        assert not any(r.startswith("require_elevator_above_floor") for r in sc_ground.failed_rules)
+
+        cl_rialz = _make_cluster("clu-r5r1-r", "Trilocale al piano rialzato senza ascensore")
+        sc_rialz = svc.evaluate_cluster(cl_rialz, prof_req2)
+        assert not any(r.startswith("require_elevator_above_floor") for r in sc_rialz.failed_rules)
+
+        cl_third = _make_cluster("clu-r5r1-3", "3° piano senza ascensore")
+        sc_third_req4 = svc.evaluate_cluster(cl_third, prof_req4)
+        assert not any(
+            r.startswith("require_elevator_above_floor") for r in sc_third_req4.failed_rules
+        )
+        sc_third_req2 = svc.evaluate_cluster(cl_third, prof_req2)
+        assert any(
+            r.startswith("require_elevator_above_floor") for r in sc_third_req2.failed_rules
+        )
+
+    def test_r5r2_rge_abbreviation_triggers_asta_giudiziaria_and_r5dr3_dead_helper_removed(
+        self,
+    ) -> None:
+        """R5R-2: Protected R.G.E. stays in one clause with Tribunale; R5DR-3: _content_hash removed."""
+        from case_lombardia_mcp.intelligence import deduplicator as dedup_mod
+
+        flags = detect_red_flags(
+            title="Appartamento Milano",
+            description="Tribunale di Milano R.G.E. 123/2025",
+        )
+        assert any(rf.code == "ASTA_GIUDIZIARIA" for rf in flags)
+
+        flags_rev = detect_red_flags(
+            title="Procedura R.G.E. 123/2025 Tribunale di Milano",
+            description="",
+        )
+        assert any(rf.code == "ASTA_GIUDIZIARIA" for rf in flags_rev)
+
+        assert not hasattr(dedup_mod, "_content_hash")
+
+
 
 
 

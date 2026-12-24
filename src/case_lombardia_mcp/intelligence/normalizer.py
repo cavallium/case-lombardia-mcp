@@ -142,7 +142,48 @@ _TOPONYM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bloc\.(?=\s|$)"), "localita"),
     (re.compile(r"\bfraz\.(?=\s|$)"), "frazione"),
     (re.compile(r"\bs\.ta\.?(?=\s|$)"), "santa"),
-    (re.compile(r"\bs\.(?=\s|$)"), "san"),
+    (re.compile(r"(?<!s\.)\bs\.(?=\s|$)"), "san"),
+)
+
+_ROMAN_DAY_MAP: dict[str, str] = {
+    "i": "1",
+    "ii": "2",
+    "iii": "3",
+    "iv": "4",
+    "v": "5",
+    "vi": "6",
+    "vii": "7",
+    "viii": "8",
+    "ix": "9",
+    "x": "10",
+    "xi": "11",
+    "xii": "12",
+    "xiii": "13",
+    "xiv": "14",
+    "xv": "15",
+    "xvi": "16",
+    "xvii": "17",
+    "xviii": "18",
+    "xix": "19",
+    "xx": "20",
+    "xxi": "21",
+    "xxii": "22",
+    "xxiii": "23",
+    "xxiv": "24",
+    "xxv": "25",
+    "xxvi": "26",
+    "xxvii": "27",
+    "xxviii": "28",
+    "xxix": "29",
+    "xxx": "30",
+    "xxxi": "31",
+}
+_ROMAN_STREET_DATE_RE = re.compile(
+    r"\b(xxxi|xxx|xxix|xxviii|xxvii|xxvi|xxv|xxiv|xxiii|xxii|xxi|xx|"
+    r"xix|xviii|xvii|xvi|xv|xiv|xiii|xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i)\b"
+    r"(?=\s+(?:gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|"
+    r"settembre|ottobre|novembre|dicembre|giornat[ae])\b)",
+    re.IGNORECASE,
 )
 
 _SNC_RE = re.compile(r"(?:^|[\s,])s\.?\s*n\.?\s*c\.?(?=$|[\s,])", re.IGNORECASE)
@@ -151,7 +192,7 @@ _CAP_CITY_TAIL_RE = re.compile(
     re.IGNORECASE,
 )
 _PROV_TAIL_RE = re.compile(r"\s*\([a-z]{2}\)\s*$")
-_STREET_TOPONYM_WORDS = (
+_PRIMARY_STREET_TOPONYM_WORDS = (
     r"via|viale|v\.le\.?|vle\.?|v\.|"
     r"corso|c\.so\.?|cso\.?|"
     r"piazza|p\.zza\.?|p\.za\.?|pzza\.?|pza\.?|"
@@ -161,12 +202,27 @@ _STREET_TOPONYM_WORDS = (
     r"strada|str\.|stradone|"
     r"ripa|alzaia|bastioni|foro|galleria|passaggio|salita|"
     r"traversa|trav\.|borgo|contrada|"
-    r"localit[aà]|loc\.|frazione|fraz\.|"
     r"circonvallazione|lungo\w*|"
     r"s\.s\.|s\.p\."
 )
-_STREET_TOPONYM_START_RE = re.compile(
-    rf"^(?:{_STREET_TOPONYM_WORDS})(?=\s|$)",
+_HAMLET_TOPONYM_WORDS = r"localit[aà]|loc\.|frazione|fraz\."
+_STREET_TOPONYM_WORDS = rf"{_PRIMARY_STREET_TOPONYM_WORDS}|{_HAMLET_TOPONYM_WORDS}"
+_PRIMARY_STREET_TOPONYM_START_RE = re.compile(
+    rf"^(?:{_PRIMARY_STREET_TOPONYM_WORDS})(?=\s|$)",
+    re.IGNORECASE,
+)
+_HAMLET_TOPONYM_START_RE = re.compile(
+    rf"^(?:{_HAMLET_TOPONYM_WORDS})(?=\s|$)",
+    re.IGNORECASE,
+)
+_LEADING_PREFIX_BEFORE_PRIMARY_RE = re.compile(
+    rf"^(?!(?:{_PRIMARY_STREET_TOPONYM_WORDS})(?:\s|$))[^-–—]+?\s+[-–—]\s+"
+    rf"(?=(?:{_PRIMARY_STREET_TOPONYM_WORDS})(?:\s|$))",
+    re.IGNORECASE,
+)
+_LEADING_CITY_BEFORE_TOPONYM_RE = re.compile(
+    rf"^(?!(?:{_STREET_TOPONYM_WORDS})(?:\s|$))[^-–—]+?\s+[-–—]\s+"
+    rf"(?=(?:{_STREET_TOPONYM_WORDS})(?:\s|$))",
     re.IGNORECASE,
 )
 _DASH_CITY_TAIL_RE = re.compile(
@@ -215,8 +271,15 @@ def _clean_civic(raw_civic: str) -> str:
     return re.sub(r"[\s/]+", "", s)
 
 
+def _strip_leading_city_dash(segment: str) -> str:
+    cleaned = _LEADING_PREFIX_BEFORE_PRIMARY_RE.sub("", segment).strip()
+    cleaned = _LEADING_CITY_BEFORE_TOPONYM_RE.sub("", cleaned).strip()
+    return cleaned
+
+
 def _strip_addr_tails(segment: str) -> str:
-    cleaned = _CAP_CITY_TAIL_RE.sub("", segment)
+    cleaned = _strip_leading_city_dash(segment)
+    cleaned = _CAP_CITY_TAIL_RE.sub("", cleaned)
     cleaned = _PROV_TAIL_RE.sub("", cleaned).strip(" ,;-–—")
     cleaned = _DASH_CITY_TAIL_RE.sub("", cleaned).strip(" ,;-–—")
     return cleaned
@@ -227,8 +290,9 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
 
     Handles NFD accent stripping, Italian toponym abbreviations (`v.`/`v.le`->`viale`,
     `c.so`->`corso`, `p.za`/`p.zza`->`piazza`, `p.le`->`piazzale`, `l.go`->`largo`,
-    `str.`->`strada`, `s.`/`s.ta`->`san`/`santa`), CAP/city tail stripping, and clean
-    street vs. civic splitting without breaking numbered street names like `Corso 22 Marzo`.
+    `str.`->`strada`, `s.`/`s.ta`->`san`/`santa`), Italian street Roman numerals (`XXII Marzo`->`22 marzo`),
+    CAP/city tail stripping, and clean street vs. civic splitting without breaking numbered
+    street names like `Corso 22 Marzo`.
     """
     if not raw:
         return None, None
@@ -237,14 +301,19 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     if not text:
         return None, None
 
-    # Handle comma-separated parts: prefer the segment starting with an Italian street toponym
-    # (e.g. "Isola, Via Borsieri 12", "20127 Milano, Via Padova 124") + any immediate civic-only part
-    parts = [p.strip() for p in text.split(",") if p.strip()]
+    # Handle comma-separated parts: prefer primary street toponyms over fallback hamlet prefixes
+    # (e.g. "Frazione San Pietro, Via Roma 12" -> "via roma 12"), plus any immediate civic-only part
+    parts = [_strip_leading_city_dash(p.strip()) for p in text.split(",") if p.strip()]
     if len(parts) >= 2:
         street_idx = next(
-            (i for i, seg in enumerate(parts) if _STREET_TOPONYM_START_RE.search(seg)),
-            0,
+            (i for i, seg in enumerate(parts) if _PRIMARY_STREET_TOPONYM_START_RE.search(seg)),
+            None,
         )
+        if street_idx is None:
+            street_idx = next(
+                (i for i, seg in enumerate(parts) if _HAMLET_TOPONYM_START_RE.search(seg)),
+                0,
+            )
         selected = _strip_addr_tails(parts[street_idx])
         if (
             street_idx + 1 < len(parts)
@@ -266,6 +335,12 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     # Expand Italian street toponyms
     for pattern, replacement in _TOPONYM_PATTERNS:
         text = pattern.sub(replacement, text)
+
+    # Normalize Roman numerals in Italian street dates (e.g. "Corso XXII Marzo" -> "corso 22 marzo")
+    text = _ROMAN_STREET_DATE_RE.sub(
+        lambda m: _ROMAN_DAY_MAP[m.group(1).lower()],
+        text,
+    )
 
     text = re.sub(r"\s+", " ", text).strip(" ,;-")
     if not text:

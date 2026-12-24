@@ -15,6 +15,7 @@ from case_lombardia_mcp.lombardia import ATTRIBUTIONS
 from case_lombardia_mcp.models import HazardRiskTier, HydroHazard
 from case_lombardia_mcp.shared_utils import (
     clean_arcgis_value,
+    fold_italian,
     normalize_istat_code,
     pick_arcgis_attr,
 )
@@ -78,10 +79,117 @@ _WMS_FLOOD_KEY_RE = re.compile(
     r"(?:peric|hazard|class|livell|liv_|grado|scenar|alluvion|idraul|flood|probab|sigla)",
     re.IGNORECASE,
 )
+_WMS_AVALANCHE_KEY_RE = re.compile(
+    r"(?:peric|hazard|class|livell|liv_|grado|scenar|valang|zona|stato|present|attiv|sigla)",
+    re.IGNORECASE,
+)
+
+_PGRA_FLOOD_ATTR_KEYS: tuple[str, ...] = (
+    "scenario di rischio",
+    "scenario rischio",
+    "codscenar",
+    "cod scenar",
+    "scenario",
+    "pericolosita idraulica",
+    "pericolosita",
+    "classe di pericolosita",
+    "classe pericolosita",
+    "classe",
+    "livello di pericolosita",
+    "livello pericolosita",
+    "livello",
+    "probabilita",
+    "codice scenario",
+    "descrizione scenario",
+    "descrizione",
+)
+
+_WMS_FALSY_VALUES: frozenset[str] = frozenset(
+    {
+        "",
+        "0",
+        "0.0",
+        "0,0",
+        "false",
+        "null",
+        "none",
+        "no",
+        "n",
+        "assente",
+        "nessuna",
+        "nessuno",
+        "non presente",
+        "non classificata",
+        "non classificato",
+        "non applicabile",
+        "n/a",
+        "n.d.",
+        "nd",
+        "-",
+        "--",
+    }
+)
+_WMS_ZERO_NUM_RE = re.compile(r"^[+-]?0+(?:[.,]0+)?$")
+_WMS_AFFIRMATIVE_VALUES: frozenset[str] = frozenset(
+    {
+        "1",
+        "si",
+        "s",
+        "yes",
+        "y",
+        "true",
+        "presente",
+        "attiva",
+        "attivo",
+        "pericolo",
+    }
+)
+_WMS_HAZARD_VALUE_RE = re.compile(
+    r"\b(?:p[1-4]|aa|h|m|l|elevat[ao]|molto\s+elevat[ao]|alt[ao]|medi[ao]|bass[ao]|scars[ao]|moderat[ao]|alluvion\w*|idraulic\w*|valang\w*|pericol\w*|rischi\w*|zona\s*[a-z0-9]+)\b",
+    re.IGNORECASE,
+)
 
 _FLOOD_P_TOKEN_RE = re.compile(r"\b(P[1-3])\b", re.IGNORECASE)
 _FLOOD_WORD_TOKEN_RE = re.compile(r"\b(elevat[ao]|alt[ao]|medi[ao]|bass[ao]|scars[ao])\b", re.IGNORECASE)
-_FLOOD_HML_TOKEN_RE = re.compile(r"(?<!\d)(?<!\d\s)(?<!['’])\b([HML])\b(?!['’])", re.IGNORECASE)
+_FLOOD_HML_TOKEN_RE = re.compile(
+    r"(?<!\d)(?<!\d\s)(?<!['’])(?<!\.)\b([HML])\b(?!['’])(?!\.)",
+    re.IGNORECASE,
+)
+
+
+def _is_wms_falsy(v: Any) -> bool:
+    if v is None or v is False:
+        return True
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return (not math.isfinite(v)) or v == 0
+    if isinstance(v, str):
+        s = fold_italian(v)
+        if not s or s in _WMS_FALSY_VALUES or _WMS_ZERO_NUM_RE.fullmatch(s):
+            return True
+    return False
+
+
+def _is_wms_positive_hazard_value(v: Any) -> bool:
+    """Return True iff a non-falsy WMS property value is affirmative, positive numeric, or names a hazard."""
+    if _is_wms_falsy(v):
+        return False
+    if v is True:
+        return True
+    if isinstance(v, (int, float)):
+        return math.isfinite(v) and v > 0
+    s = fold_italian(str(v))
+    if not s or s in _WMS_FALSY_VALUES or _WMS_ZERO_NUM_RE.fullmatch(s):
+        return False
+    if s.startswith(("non ", "nessun", "assent", "esclus")):
+        return False
+    if s in _WMS_AFFIRMATIVE_VALUES:
+        return True
+    try:
+        num = float(s.replace(",", "."))
+        return math.isfinite(num) and num > 0
+    except ValueError:
+        pass
+    return bool(_WMS_HAZARD_VALUE_RE.search(s))
 
 
 def _parse_feasibility_class_rank(raw: Any) -> int:
@@ -348,7 +456,7 @@ class HydroService:
                 "ISPRA WMS fallback response missing 'features' list",
                 url=IDROGEO_WMS_URL,
             )
-        return features
+        return [feat for feat in features if isinstance(feat, dict)]
 
     async def assess_hydro(
         self,
@@ -457,21 +565,17 @@ class HydroService:
                 attrs = item.get("attributes") or {}
 
                 if layer_id in (4, 5, 6, 7):
-                    scenar = pick_arcgis_attr(
-                        attrs,
-                        "scenario di rischio",
-                        "scenario rischio",
-                        "codscenar",
-                        "cod scenar",
-                        "scenario",
-                        "pericolosita idraulica",
-                        "pericolosita",
-                    )
-                    mapped = _map_flood_code(scenar) or _map_flood_code(
-                        clean_arcgis_value(item.get("value"))
-                    )
-                    if mapped:
-                        flood_levels.add(mapped)
+                    mapped_pgra: str | None = None
+                    for key in _PGRA_FLOOD_ATTR_KEYS:
+                        attr_val = pick_arcgis_attr(attrs, key)
+                        if attr_val is not None:
+                            mapped_pgra = _map_flood_code(attr_val)
+                            if mapped_pgra:
+                                break
+                    if not mapped_pgra:
+                        mapped_pgra = _map_flood_code(clean_arcgis_value(item.get("value")))
+                    if mapped_pgra:
+                        flood_levels.add(mapped_pgra)
                 elif layer_id == 10:
                     cf = pick_arcgis_attr(
                         attrs,
@@ -558,25 +662,24 @@ class HydroService:
                     attributions.append(ATTRIBUTIONS["ispra_idrogeo"])
 
                 for feat in wms_features:
-                    if not isinstance(feat, dict):
-                        continue
                     props = feat.get("properties")
                     if not isinstance(props, dict):
                         continue
                     feat_id = str(feat.get("id") or "").lower()
                     for k, v in props.items():
-                        if v in (None, "", 0, "0", False):
-                            continue
-                        if isinstance(v, str) and v.strip().lower() in ("", "0", "false", "null", "none"):
+                        if _is_wms_falsy(v):
                             continue
                         kl = str(k).lower()
                         vl = str(v).lower()
                         if "scenariop3" in kl or ("idraulica" in vl and "p3" in vl):
-                            flood_levels.add("P3")
+                            if _is_wms_positive_hazard_value(v):
+                                flood_levels.add("P3")
                         elif "scenariop2" in kl or ("idraulica" in vl and "p2" in vl):
-                            flood_levels.add("P2")
+                            if _is_wms_positive_hazard_value(v):
+                                flood_levels.add("P2")
                         elif "scenariop1" in kl or ("idraulica" in vl and "p1" in vl):
-                            flood_levels.add("P1")
+                            if _is_wms_positive_hazard_value(v):
+                                flood_levels.add("P1")
                         elif ("frane" in feat_id or "frana" in kl) and _WMS_LANDSLIDE_KEY_RE.search(kl):
                             matched_ls = False
                             for match in _WMS_LANDSLIDE_LEVEL_RE.finditer(str(v)):
@@ -586,10 +689,14 @@ class HydroService:
                                 mapped_ls = _map_landslide_code(v)
                                 if mapped_ls:
                                     landslide_levels.add(mapped_ls)
-                        elif "valang" in feat_id or "valang" in kl:
-                            has_avalanche = True
-                            if "Pericolo valanghe" not in vincoli:
-                                vincoli.append("Pericolo valanghe")
+                        elif (
+                            ("valang" in feat_id and _WMS_AVALANCHE_KEY_RE.search(kl))
+                            or "valang" in kl
+                        ):
+                            if _is_wms_positive_hazard_value(v):
+                                has_avalanche = True
+                                if "Pericolo valanghe" not in vincoli:
+                                    vincoli.append("Pericolo valanghe")
                         elif (
                             ("alluvion" in feat_id and _WMS_FLOOD_KEY_RE.search(kl))
                             or "alluvion" in kl

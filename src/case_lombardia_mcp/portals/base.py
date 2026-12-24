@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import math
 import re
 import unicodedata
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote as url_quote
 
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field
@@ -39,8 +41,9 @@ DEFAULT_APIFY_TIMEOUT_S = 60.0
 _CIVIC_STREET_RE = re.compile(
     r"(?i)\b(?:via|viale|v\.le|corso|c\.so|piazza|p\.zza|piazzale|largo|vicolo|strada|"
     r"localit[aà]|borgo|bastioni|lungo|ripa|alzaia|galleria|passaggio)\s+"
-    r"[a-zàèéìòù'\-\.\s]{2,50}?(?:,|\s+n\.?\s*|\s+)\d{1,4}[a-z]?\b"
+    r"[a-z0-9àèéìòù'\-\.\s]{2,50}?(?:,\s*(?:n(?:[°º]|\.)?\s*)?|\s+n(?:[°º]|\.)?\s*|\s+)\d{1,4}[a-z]?\b"
 )
+_THOUSANDS_SPACE_RE = re.compile(r"(?<![\d.,])(-?\d{1,3}(?:[ \u00a0\u202f]\d{3})+)(?!\d)")
 _NUM_TOKEN_RE = re.compile(r"-?\d+(?:[.,]\d+)*")
 _THOUSANDS_DOT_RE = re.compile(r"^-?\d{1,3}(?:\.\d{3})+$")
 _THOUSANDS_COMMA_RE = re.compile(r"^-?\d{1,3}(?:,\d{3})+$")
@@ -115,6 +118,16 @@ _ANNUAL_FEE_MARKER_RE = re.compile(
     r"/\s*anno|all['’]\s*anno|\bannu[oaie]\b|\bannual[ei]\b|\bper\s+anno\b|\byear(?:ly)?\b",
     re.IGNORECASE,
 )
+_MONTHLY_FEE_MARKER_RE = re.compile(
+    r"/\s*mes[ei]|al\s+mese|\bmensil[ei]\b|\bper\s+month\b|\bmonthly\b|/\s*mo\b",
+    re.IGNORECASE,
+)
+_ZERO_FEE_PHRASE_RE = re.compile(
+    r"\b(?:nessun[ae]\s+spes[ae]|zero\s+spes[ae]|senza\s+spes[ae]|"
+    r"esenti?(?:\s+da)?\s+spes[ae]|spes[ae](?:\s+condominial[ei])?\s+inclus[ae]|"
+    r"inclus[ae]\s+nel\s+canone)\b",
+    re.IGNORECASE,
+)
 _BOOL_TRUE_TOKENS: frozenset[str] = frozenset(
     {
         "1",
@@ -138,7 +151,7 @@ _BOOL_TRUE_TOKENS: frozenset[str] = frozenset(
 )
 _BOOL_POSITIVE_AMENITY_RE = re.compile(
     r"\b(?:"
-    r"box|garage|post[oi]\s+auto|autorimess[ae]|parcheggi\w*|"
+    r"box(?!\s+doccia)|garage|post[oi]\s+auto|autorimess[ae]|parcheggi\w*|"
     r"balcon\w*|terrazz\w*|giardin\w*|ascensor\w*|arredat\w*|"
     r"climatizz\w*|condizionat\w*|aria\s+condizion\w*|"
     r"autonomo|centralizzato|privato|comune|condominiale|condiviso|"
@@ -150,6 +163,16 @@ _CONTRACT_ITALIAN_SALE_RE = re.compile(r"(?<![a-z])(?:vendit\w*|vendesi|acquist\
 _CONTRACT_ITALIAN_ACTIVE_RENT_RE = re.compile(
     r"(?<![a-z])(?:affitt(?!at[oaie](?![a-z]))\w*|locaz\w*)(?![a-z])"
 )
+_CONTRACT_EXPLICIT_RENT_OFFER_RE = re.compile(
+    r"(?<![a-z])affittasi(?![a-z])"
+    r"|(?<![a-z])in\s+affitto(?![a-z])"
+    r"|/affitto-"
+    r"|/affitto/"
+    r"|(?<![a-z])affitto-case(?![a-z])"
+)
+_CONTRACT_INCIDENTAL_LEASE_RE = re.compile(
+    r"\b(?:contratto\s+di\s+locazione|in\s+locazione|per\s+affitto|a\s+reddito)\b"
+)
 _CONTRACT_SALE_RE = re.compile(r"(?<![a-z])(?:vendit\w*|vendesi|acquist\w*|sale|sell)(?![a-z])")
 _CONTRACT_RENT_RE = re.compile(
     r"(?<![a-z])(?:affitt(?!at[oaie](?![a-z]))\w*|locaz\w*|rent|leaseout|lease)(?![a-z])"
@@ -158,8 +181,11 @@ _LAND_WORD_RE = re.compile(r"\bland\b")
 
 _VILLA_PROP_RE = re.compile(
     r"\b(?:vill[ae]|villett[ae]|chalet|casal[ei]|casa\s+indipendente|"
-    r"a\s+schiera|bifamiliar[ei]|trifamiliar[ei]|unifamiliar[ei]|singlefamilyresidence)\b"
+    r"a\s+schiera|bifamiliar[ei]|trifamiliar[ei]|unifamiliar[ei]|singlefamilyresidence|"
+    r"terraced\s*house|semi[-\s]*detached\s*house|detached\s*house|"
+    r"independ[ae]nt\s*house|country\s*house)\b"
 )
+_STUDIO_PROP_RE = re.compile(r"\bstudio\b")
 _LOCALI_PROP_RE = re.compile(r"\b\d+\s*local[ei]\b")
 _CASA_RESIDENTIAL_RE = re.compile(r"\b(?:casa|home|residenzial\w*|residence|house)\b")
 _ACCESSORY_PREFIX_RE = re.compile(
@@ -170,7 +196,7 @@ _ROOM_PROP_RE = re.compile(
     r"\b(?:stanz[ae]|camer[ae]|post[oi]\s+letto|bedrooms?|rooms?)\b"
 )
 _GARAGE_PROP_RE = re.compile(
-    r"\b(?:garages?|box|post[oi]\s+auto|parcheggi\w*|autorimess[ae])\b"
+    r"\b(?:garages?|box(?!\s+doccia)|post[oi]\s+auto|parcheggi\w*|autorimess[ae])\b"
 )
 _GENERIC_SCHEMA_TYPES: frozenset[str] = frozenset(
     {"realestatelisting", "product", "offer", "place"}
@@ -195,6 +221,19 @@ def as_dict(val: Any) -> dict[str, Any]:
     return val if isinstance(val, dict) else {}
 
 
+def unescape_text(val: Any) -> str:
+    """Decode HTML entities (e.g. '&agrave;', '&#39;') and strip outer whitespace."""
+    if val is None:
+        return ""
+    return html_lib.unescape(str(val)).strip()
+
+
+def unescape_opt_text(val: Any) -> str | None:
+    """Decode HTML entities and strip outer whitespace, returning None when empty."""
+    cleaned = unescape_text(val)
+    return cleaned or None
+
+
 def dedup_listings_by_id(listings: list[Listing]) -> list[Listing]:
     """Deduplicate listings by portal_listing_id while preserving first-seen order."""
     seen: set[str] = set()
@@ -210,7 +249,7 @@ def is_unknown_bool_marker(raw: Any) -> bool:
     """Return True if raw text is an Italian/English unknown/placeholder boolean marker."""
     if raw is None:
         return True
-    s = fold_italian(str(raw))
+    s = fold_italian(unescape_text(raw))
     return s in _BOOL_UNKNOWN_TOKENS or any(sub in s for sub in _BOOL_UNKNOWN_SUBSTRINGS)
 
 
@@ -270,6 +309,8 @@ def parse_italian_number(raw: Any, *, allow_negative: bool = False) -> float | N
     text = str(raw).strip()
     if not text or _NON_PRICE_PHRASE_RE.search(text):
         return None
+    # Normalize space/NBSP thousands groupings (e.g. '345 000 €', '1\u00a0250\u00a0000,50')
+    text = _THOUSANDS_SPACE_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f]+", "", m.group(1)), text)
     match = _NUM_TOKEN_RE.search(text)
     if not match:
         return None
@@ -310,29 +351,96 @@ def parse_positive_number(raw: Any) -> float | None:
     return val if (val is not None and val > 0) else None
 
 
+def _is_annual_fee_text(text: str) -> bool:
+    """Return True when condo fee text expresses an annual (not monthly) amount.
+
+    When both monthly and annual markers appear (e.g. '€ 150/mese (1.800 €/anno)' or
+    'Spese condominiali annue: € 1.800 (150 €/mese)'), checks which marker qualifies
+    the extracted leading number.
+    """
+    if not _ANNUAL_FEE_MARKER_RE.search(text):
+        return False
+    if not _MONTHLY_FEE_MARKER_RE.search(text):
+        return True
+    norm_text = _THOUSANDS_SPACE_RE.sub(lambda m: re.sub(r"[ \u00a0\u202f]+", "", m.group(1)), text)
+    num_m = _NUM_TOKEN_RE.search(norm_text)
+    if num_m is None:
+        return False
+    head = norm_text[: num_m.start()]
+    tail = norm_text[num_m.end() :]
+    head_month = _MONTHLY_FEE_MARKER_RE.search(head)
+    head_year = _ANNUAL_FEE_MARKER_RE.search(head)
+    next_num = _NUM_TOKEN_RE.search(tail)
+    immediate_tail = tail[: next_num.start()] if next_num is not None else tail
+    if (
+        head_year is not None
+        and head_month is None
+        and _MONTHLY_FEE_MARKER_RE.search(immediate_tail) is None
+    ):
+        return True
+    if (
+        head_month is not None
+        and head_year is None
+        and _ANNUAL_FEE_MARKER_RE.search(immediate_tail) is None
+    ):
+        return False
+    m_month = _MONTHLY_FEE_MARKER_RE.search(tail)
+    m_year = _ANNUAL_FEE_MARKER_RE.search(tail)
+    if m_month is not None and (m_year is None or m_month.start() <= m_year.start()):
+        return False
+    return m_year is not None
+
+
 def parse_monthly_condo_fees(raw: Any) -> float | None:
     """Parse condo fees (scalar or nested dict), dividing annual fees by 12.0 (rounded to 2dp)."""
     if raw is None or isinstance(raw, (bool, list, tuple, set)):
         return None
     if isinstance(raw, dict):
-        text_hints = " ".join(
-            str(v)
+        period_hints = " ".join(
+            unescape_text(v)
+            for k in ("period", "unit")
+            if isinstance((v := raw.get(k)), str)
+        )
+        formatted_hints = " ".join(
+            unescape_text(v)
+            for k in ("formattedValue", "label")
+            if isinstance((v := raw.get(k)), str)
+        )
+        all_hints = " ".join(
+            unescape_text(v)
             for k in ("formattedValue", "label", "period", "unit", "value", "amount")
             if isinstance((v := raw.get(k)), str)
         )
-        is_annual = bool(_ANNUAL_FEE_MARKER_RE.search(text_hints))
+        if period_hints and _MONTHLY_FEE_MARKER_RE.search(period_hints):
+            is_annual = False
+        elif period_hints and _ANNUAL_FEE_MARKER_RE.search(period_hints):
+            is_annual = True
+        else:
+            is_annual = _is_annual_fee_text(formatted_hints or all_hints)
+
         for key in ("value", "amount", "formattedValue", "label"):
             if key in raw and raw[key] is not None:
                 val = parse_italian_number(raw[key], allow_negative=False)
                 if val is not None:
                     return round(val / 12.0, 2) if is_annual else round(val, 2)
+        if all_hints and _ZERO_FEE_PHRASE_RE.search(all_hints):
+            return 0.0
         return None
+
+    if isinstance(raw, str):
+        raw_clean = unescape_text(raw)
+        val = parse_italian_number(raw_clean, allow_negative=False)
+        if val is None:
+            if _ZERO_FEE_PHRASE_RE.search(raw_clean):
+                return 0.0
+            return None
+        if _is_annual_fee_text(raw_clean):
+            return round(val / 12.0, 2)
+        return round(val, 2)
 
     val = parse_italian_number(raw, allow_negative=False)
     if val is None:
         return None
-    if isinstance(raw, str) and _ANNUAL_FEE_MARKER_RE.search(raw):
-        return round(val / 12.0, 2)
     return round(val, 2)
 
 
@@ -387,7 +495,7 @@ def parse_bool_flag(raw: Any) -> bool | None:
         if raw == 1:
             return True
         return None
-    s = fold_italian(str(raw))
+    s = fold_italian(unescape_text(raw))
     if s in _BOOL_UNKNOWN_TOKENS:
         return None
     if s.startswith(("si,", "si ", "yes,", "yes ")):
@@ -424,9 +532,16 @@ def normalize_contract_type(raw: Any, default: ContractType = "sale") -> Contrac
     if low in {"sale", "vendita", "s", "acquisto", "in vendita", "vendite"}:
         return "sale"
     # Check explicit Italian contract tokens (bounded) BEFORE English 'rent'/'sale'.
-    # Past-participle 'affittat[oaie]' (e.g. "vendita-bilocale-affittato-a-reddito") must NOT override explicit sale markers.
-    if _CONTRACT_ITALIAN_SALE_RE.search(low) and not _CONTRACT_ITALIAN_ACTIVE_RENT_RE.search(low):
-        return "sale"
+    # Past-participle 'affittat[oaie]' or incidental lease phrases ('contratto di locazione',
+    # 'in locazione', 'per affitto', 'a reddito') must NOT override explicit sale markers
+    # unless an explicit rental-offer marker ('affittasi', 'in affitto', '/affitto-', ...) is present.
+    if _CONTRACT_ITALIAN_SALE_RE.search(low):
+        if not _CONTRACT_ITALIAN_ACTIVE_RENT_RE.search(low):
+            return "sale"
+        if not _CONTRACT_EXPLICIT_RENT_OFFER_RE.search(low):
+            low_no_incidental = _CONTRACT_INCIDENTAL_LEASE_RE.sub(" ", low)
+            if not _CONTRACT_ITALIAN_ACTIVE_RENT_RE.search(low_no_incidental):
+                return "sale"
     if _CONTRACT_ITALIAN_ACTIVE_RENT_RE.search(low):
         return "rent"
     if _CONTRACT_RENT_RE.search(low):
@@ -473,14 +588,14 @@ def normalize_property_type(raw: Any, default: PropertyType = "apartment") -> Pr
         return "villa"
     if any(k in low for k in ("loft", "mansard", "open space")):
         return "loft"
-    if _LOCALI_PROP_RE.search(low) or _CASA_RESIDENTIAL_RE.search(low):
+    if any(k in low for k in ("uffici", "negoz", "commercial", "capannon", "magazzin", "office", "premise")):
+        return "commercial"
+    if _STUDIO_PROP_RE.search(low) or _LOCALI_PROP_RE.search(low) or _CASA_RESIDENTIAL_RE.search(low):
         return "apartment"
     if _has_standalone_prop_match(low, _ROOM_PROP_RE):
         return "room"
     if _has_standalone_prop_match(low, _GARAGE_PROP_RE):
         return "garage"
-    if any(k in low for k in ("uffici", "negoz", "commercial", "capannon", "magazzin", "office", "premise")):
-        return "commercial"
     if any(k in low for k in ("terren", "rustic", "agricol")) or _LAND_WORD_RE.search(low):
         return "land"
     return "other"
@@ -681,7 +796,10 @@ class ApifyActorClient:
         if not math.isfinite(effective_charge) or effective_charge <= 0:
             raise ValueError("max_charge_usd must be finite and positive")
 
-        url = f"{APIFY_BASE_URL}/actors/{actor_id}/run-sync-get-dataset-items"
+        norm_actor_id = url_quote(actor_id.strip().replace("/", "~"), safe="~")
+        if not norm_actor_id:
+            raise ValueError("actor_id must be a non-empty string")
+        url = f"{APIFY_BASE_URL}/actors/{norm_actor_id}/run-sync-get-dataset-items"
         params = {"maxTotalChargeUsd": f"{effective_charge:.4f}".rstrip("0").rstrip(".")}
         headers = {"Authorization": f"Bearer {token}"}
         effective_timeout = float(timeout_s if timeout_s is not None else self.timeout_s)
@@ -721,8 +839,8 @@ class ApifyActorClient:
         if raw_id is None:
             return None
 
-        title = str(_first_dict_value(item, "title", "subject", "name", "headline") or "").strip()
-        description = str(_first_dict_value(item, "description", "body", "comment", "text") or "").strip()
+        title = unescape_text(_first_dict_value(item, "title", "subject", "name", "headline"))
+        description = unescape_text(_first_dict_value(item, "description", "body", "comment", "text"))
         price_eur = _extract_nested_price(
             _first_dict_value(item, "price_eur", "price", "amount"), positive_only=True
         )
@@ -740,7 +858,7 @@ class ApifyActorClient:
         floor_val = _first_dict_value(item, "floor_raw", "floor", "piano")
         if isinstance(floor_val, dict):
             floor_val = _first_dict_value(floor_val, "value", "label", "abbreviation")
-        floor_raw = str(floor_val) if floor_val is not None else None
+        floor_raw = unescape_opt_text(floor_val)
         floor_num, is_top_floor = parse_floor_info(floor_raw)
         if item.get("is_top_floor") is True or item.get("isTopFloor") is True:
             is_top_floor = True
@@ -754,14 +872,14 @@ class ApifyActorClient:
             or _first_dict_value(loc, "address", "street")
             or _first_dict_value(geo, "address", "street")
         )
-        address_raw = str(address_raw_val) if address_raw_val is not None else None
+        address_raw = unescape_opt_text(address_raw_val)
 
         comune_val = (
             _first_dict_value(item, "comune", "municipality", "city", "town")
             or _first_dict_value(loc, "city", "municipality", "town")
             or _first_dict_value(geo, "town", "city")
         )
-        comune = str(comune_val) if comune_val is not None else None
+        comune = unescape_opt_text(comune_val)
 
         prov_val = (
             _first_dict_value(item, "provincia", "province", "province_code")
@@ -775,14 +893,14 @@ class ApifyActorClient:
             or _first_dict_value(loc, "macrozone", "district", "zone")
             or _first_dict_value(geo, "zone", "district")
         )
-        quartiere = str(quartiere_val) if quartiere_val is not None else None
+        quartiere = unescape_opt_text(quartiere_val)
 
         cap_val = (
             _first_dict_value(item, "cap", "postalCode", "zipCode")
             or _first_dict_value(loc, "postalCode", "cap")
             or _first_dict_value(geo, "postalCode", "cap")
         )
-        cap = str(cap_val).strip() if cap_val is not None else None
+        cap = unescape_opt_text(cap_val)
 
         coord_precision: CoordPrecision = "none"
         if lat is not None and lon is not None:
@@ -794,10 +912,10 @@ class ApifyActorClient:
         agency_raw = _first_dict_value(item, "agency_name", "agencyName", "agency", "advertiser")
         agency_name: str | None = None
         if isinstance(agency_raw, str):
-            agency_name = agency_raw.strip() or None
+            agency_name = unescape_opt_text(agency_raw)
         elif isinstance(agency_raw, dict):
             n = _first_dict_value(agency_raw, "displayName", "name", "shop_name")
-            agency_name = str(n).strip() if n else None
+            agency_name = unescape_opt_text(n)
 
         is_private_raw = _first_dict_value(item, "is_private_seller", "isPrivate", "private")
         is_private = bool(parse_bool_flag(is_private_raw)) if is_private_raw is not None else (agency_name is None)
@@ -836,11 +954,10 @@ class ApifyActorClient:
                     item, "ape_class", "energyClass", "energy_class", "ape", "classeEnergetica"
                 )
             ),
-            condition=str(_first_dict_value(item, "condition", "stato") or "") or None,
-            heating_type=str(
-                _first_dict_value(item, "heating_type", "heating", "heatingType", "riscaldamento") or ""
-            )
-            or None,
+            condition=unescape_opt_text(_first_dict_value(item, "condition", "stato")),
+            heating_type=unescape_opt_text(
+                _first_dict_value(item, "heating_type", "heating", "heatingType", "riscaldamento")
+            ),
             has_balcony=parse_bool_flag(_first_dict_value(item, "has_balcony", "balcony", "hasBalcony")),
             has_terrace=parse_bool_flag(_first_dict_value(item, "has_terrace", "terrace", "hasTerrace")),
             has_garden=parse_bool_flag(_first_dict_value(item, "has_garden", "garden", "hasGarden")),
@@ -933,8 +1050,8 @@ def parse_json_ld_payload(
 
             lat = parse_coord(geo.get("latitude"), is_lat=True)
             lon = parse_coord(geo.get("longitude"), is_lat=False)
-            address_raw = str(addr.get("streetAddress") or "").strip() or None
-            postal_code = str(addr.get("postalCode") or "").strip() or None
+            address_raw = unescape_opt_text(addr.get("streetAddress"))
+            postal_code = unescape_opt_text(addr.get("postalCode"))
             coord_precision: CoordPrecision = "none"
             if lat is not None and lon is not None:
                 coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
@@ -952,12 +1069,15 @@ def parse_json_ld_payload(
             elif isinstance(images_raw, str) and images_raw.startswith("http"):
                 photos = [images_raw]
 
-            comune = str(addr.get("addressLocality") or "").strip() or None
-            provincia = normalize_provincia(addr.get("addressRegion")) or normalize_provincia(comune)
+            comune = unescape_opt_text(addr.get("addressLocality"))
+            provincia = normalize_provincia(unescape_opt_text(addr.get("addressRegion"))) or normalize_provincia(comune)
             if provincia is None and comune:
                 found_com = lookup_lombardia_comune(comune)
                 if found_com is not None:
                     provincia = found_com[0]
+
+            title_clean = unescape_text(node.get("name"))
+            desc_clean = unescape_text(node.get("description"))
 
             specific_type = next(
                 (t for t in ld_types if t not in _GENERIC_SCHEMA_TYPES and t != "residence"),
@@ -966,7 +1086,7 @@ def parse_json_ld_payload(
             if specific_type:
                 prop_type = normalize_property_type(specific_type, default="apartment")
             else:
-                from_name = normalize_property_type(node.get("name"), default="apartment")
+                from_name = normalize_property_type(title_clean, default="apartment")
                 prop_type = "apartment" if from_name == "other" else from_name
 
             bf = offers.get("businessFunction")
@@ -976,8 +1096,8 @@ def parse_json_ld_payload(
                 contract_type = normalize_contract_type(bf, default="sale")
             else:
                 contract_hint = " ".join(
-                    str(x).strip()
-                    for x in (bf, node.get("name"), url)
+                    unescape_text(x)
+                    for x in (bf, title_clean, url)
                     if x
                 )
                 contract_type = normalize_contract_type(contract_hint, default="sale")
@@ -990,8 +1110,8 @@ def parse_json_ld_payload(
                     contract_type=contract_type,
                     property_type=prop_type,
                     status="active",
-                    title=str(node.get("name") or "").strip(),
-                    description=str(node.get("description") or "").strip(),
+                    title=title_clean,
+                    description=desc_clean,
                     price_eur=parse_positive_number(
                         first_present(offers.get("price"), node.get("price"))
                     ),

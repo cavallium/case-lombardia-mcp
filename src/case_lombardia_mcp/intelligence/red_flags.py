@@ -16,10 +16,11 @@ from case_lombardia_mcp.models import (
     RiskAnalysisResult,
     merge_red_flags,
 )
+from case_lombardia_mcp.shared_utils import validate_finite_float, validate_positive_float
 
 # Clause delimiters: strictly bound negation scope to the current clause (DC-11)
 # Protect decimal commas/thousands dots and common Italian abbreviations (mq., m2., n., nr., p.,
-# ca., c.a., cat., p.zza., s.r.l., art., rif.) so phrases never split mid-expression.
+# ca., c.a., cat., p.zza., s.r.l., r.g.e., art., rif.) so phrases never split mid-expression.
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?:"
     r"[;:\n!?]"
@@ -28,10 +29,12 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"(?!(?<=\bc)\.a\b)"
     r"(?!(?<=\bs)\.r\.l\b)"
     r"(?!(?<=\bs\.r)\.l\b)"
+    r"(?!(?<=\br)\.g\.e\b)"
+    r"(?!(?<=\br\.g)\.e\b)"
     r"(?<!\b[np])"
     r"(?<!\b(?:mq|m2|nr|ca))"
     r"(?<!\b(?:cat|art|rif|c\.a))"
-    r"(?<!\b(?:p\.zza|s\.r\.l))"
+    r"(?<!\b(?:p\.zza|s\.r\.l|r\.g\.e))"
     r"\."
     r")+|\b(?:ma|per[oò]|tuttavia|mentre|bens[iì])\b",
     re.IGNORECASE,
@@ -39,7 +42,7 @@ _CLAUSE_SPLIT_RE = re.compile(
 
 # Tight immediate prefix negation right before the matched trigger inside the SAME clause
 _IMMEDIATE_NEGATION_RE = re.compile(
-    r"(?:^|\s)(?:non(?:\s+(?:e|è|sono|risulta|risultano|piu|più|ha|presenta|e'|è'))?"
+    r"(?:^|\s)(?:non(?:\s+(?:e|è|sono|ci\s+sono|risulta|risultano|piu|più|ha|presenta|e'|è'))?"
     r"|no|senza|mai|nessun[oa]?|privo\s+di|priva\s+di|esclus[oaie])\s+(?:un['’]?\s+|una\s+|il\s+|la\s+|lo\s+)?$",
     re.IGNORECASE,
 )
@@ -97,7 +100,11 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bofferta\s+minima\b",
             r"\bsaldo\s+e\s+stralcio\b",
             r"\bprezzo\s+base\s+d['’]asta\b",
+            r"\bbase\s+d['’]asta\b",
             r"\bvendita\s+all['’]asta\b",
+            r"\ball['’]asta\b",
+            r"\basta\s+(?:immobiliare|telematica|sincrona|asincrona|senza\s+incanto|con\s+incanto)\b",
+            r"\bdata\s+(?:dell['’])?asta\b",
             r"\bin\s+asta\b",
         ),
         clause_negations=_compile(
@@ -150,6 +157,7 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bottimo\s+investimento.{0,40}\binquilin\w*",
             r"\boccupat[oa]\b",
             r"\bcon\s+contratto\s+di\s+locazione\b",
+            r"\bcon\s+inquilin\w*\b",
         ),
         clause_negations=_compile(
             r"\bnon\s+(?:e\s+|è\s+)?(?:piu\s+|più\s+)?(?:locat[oa]|affittat[oa]|occupat[oa])\b",
@@ -251,14 +259,17 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
         ),
         triggers=_compile(
             r"\bsenza\s+ascensore\b",
-            r"\bprivo\s+di\s+ascensore\b",
+            r"\bpriv[oa]\s+di\s+ascensore\b",
             r"\bno\s+ascensore\b",
             r"\bmancanza\s+di\s+ascensore\b",
+            r"\bnon\s+(?:(?:e|è)\s+)?(?:dotat[oa]|munit[oa]|servit[oa])\s+(?:di|da)\s+ascensore\b",
+            r"\bascensore\s+(?:assente|non\s+presente|mancante)\b",
         ),
         clause_negations=_compile(
             r"\bcon\s+ascensore\b",
-            r"\bdotato\s+di\s+ascensore\b",
-            r"\bmunito\s+di\s+ascensore\b",
+            r"(?<!non\s)(?<!non\sè\s)(?<!non\se\s)\bdotat[oa]\s+di\s+ascensore\b",
+            r"(?<!non\s)(?<!non\sè\s)(?<!non\se\s)\bmunit[oa]\s+di\s+ascensore\b",
+            r"(?<!non\s)(?<!non\sè\s)(?<!non\se\s)\bservit[oa]\s+(?:di|da)\s+ascensore\b",
             r"\bnon\s+senza\s+ascensore\b",
         ),
         allow_immediate_negation=False,
@@ -382,7 +393,8 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
         ),
         clause_negations=_compile(
             r"\bnessun[oi]?\s+lavor[oi]\s+straordinari[oi]?\b",
-            r"\bnon\s+(?:ci\s+sono|sono\s+previsti)\s+lavori\s+straordinari\b",
+            r"\bnon\s+(?:ci\s+sono|sono\s+(?:previsti|deliberati))\s+lavori\s+straordinari\b",
+            r"\blavori\s+straordinari\s+non\s+(?:previsti|deliberati)\b",
             r"\blavori\s+straordinari\s+(?:gia|già)\s+(?:eseguiti|completati|pagati|saldati|a\s+carico\s+del\s+venditore)\b",
             r"\bfacciata\s+(?:appena|gia|già)\s+rifatta\b",
         ),
@@ -592,6 +604,8 @@ def detect_red_flags(
     contract_type: ContractType | None = None,
 ) -> list[RedFlag]:
     """Run deterministic clause-bounded Italian red-flag & euphemism detection."""
+    if floor_num is not None:
+        floor_num = validate_finite_float("floor_num", floor_num)
     combined = " . ".join(part.strip() for part in (title, description) if part and part.strip())
     clauses = _split_clauses_with_spans(combined) if combined else []
     sentences = _split_sentences_with_spans(combined) if combined else []
@@ -700,8 +714,10 @@ def detect_red_flags(
         )
 
     if "CENTRAL_HEATING" not in findings and heating_type:
-        h_low = heating_type.lower()
-        if "central" in h_low or "teleriscald" in h_low:
+        h_low = re.sub(r"\s+", " ", heating_type.strip().lower())
+        if ("central" in h_low and "non central" not in h_low) or (
+            "teleriscald" in h_low and "non teleriscald" not in h_low
+        ):
             findings["CENTRAL_HEATING"] = RedFlag(
                 code="CENTRAL_HEATING",
                 category="running_costs",
@@ -755,6 +771,8 @@ def assess_ape_epbd(
     sqm: float | None = None,
 ) -> ApeAssessment:
     """Assess Italian APE class & EU EPBD 2024/1275 compliance for Lombardia Zone E or F."""
+    if sqm is not None:
+        sqm = validate_positive_float("sqm", sqm)
     climatic_zone = get_climatic_zone(provincia)
     norm_ape = normalize_ape_class(ape_class)
 

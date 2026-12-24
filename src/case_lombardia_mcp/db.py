@@ -277,7 +277,23 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _normalize_utc_iso(ts: str | None) -> str | None:
+    """Normalize an ISO-8601 timestamp to fixed-width UTC microseconds for SQLite lexicographic ordering."""
+    if ts is None:
+        return None
+    cleaned = ts.strip()
+    if not cleaned:
+        return None
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return cleaned
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 def _bool_to_int(value: bool | None) -> int | None:
@@ -502,7 +518,12 @@ class Database:
         def _exec() -> T:
             conn = self._connect_op()
             try:
-                return fn(conn)
+                conn.execute("BEGIN;")
+                try:
+                    return fn(conn)
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
             finally:
                 conn.close()
 
@@ -559,8 +580,8 @@ class Database:
         """Store JSON payload in api_cache, pruning expired rows and enforcing FIFO row cap."""
         _validate_pagination(max_rows)
         now = datetime.now(UTC)
-        created_at = now.isoformat()
-        expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
+        created_at = now.isoformat(timespec="microseconds")
+        expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat(timespec="microseconds")
         payload = json.dumps(response_data, ensure_ascii=False, separators=(",", ":"))
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -641,8 +662,9 @@ class Database:
 
     async def upsert_cluster(self, cluster: PropertyCluster) -> str:
         now_iso = _utc_now_iso()
-        earliest = cluster.earliest_seen_at or now_iso
-        last_seen = cluster.last_seen_at or now_iso
+        earliest = _normalize_utc_iso(cluster.earliest_seen_at) or now_iso
+        last_seen = _normalize_utc_iso(cluster.last_seen_at) or now_iso
+        prov_norm = normalize_province_code(cluster.provincia)
         initial_min = (
             cluster.initial_min_price
             if cluster.initial_min_price is not None
@@ -722,7 +744,7 @@ class Database:
                     cluster.property_type,
                     cluster.canonical_title,
                     cluster.comune,
-                    cluster.provincia,
+                    prov_norm,
                     cluster.quartiere,
                     cluster.cap,
                     cluster.canonical_address,
@@ -860,6 +882,8 @@ class Database:
         red_flags: list[RedFlag] | None = None,
     ) -> int:
         now_iso = _utc_now_iso()
+        prov_norm = normalize_province_code(listing.provincia)
+        published_at = _normalize_utc_iso(listing.portal_published_at)
         photos_json = json.dumps(listing.photos, ensure_ascii=False)
         raw_json = json.dumps(listing.raw_payload, ensure_ascii=False)
         effective_rf = (
@@ -996,7 +1020,7 @@ class Database:
                     _bool_to_int(listing.has_parking),
                     _bool_to_int(listing.has_ac),
                     _bool_to_int(listing.is_furnished),
-                    listing.provincia,
+                    prov_norm,
                     listing.comune,
                     listing.istat_code,
                     listing.quartiere,
@@ -1009,7 +1033,7 @@ class Database:
                     listing.coord_precision,
                     1 if listing.is_private_seller else 0,
                     listing.agency_name,
-                    listing.portal_published_at,
+                    published_at,
                     photos_json,
                     final_rf_json,
                     raw_json,
@@ -1330,22 +1354,6 @@ class Database:
                 item["signals"] = json.loads(item.pop("signals_json") or "{}")
                 out.append(item)
             return out
-
-        return await self._run_read(_read)
-
-    async def get_match_between(self, listing_id_1: int, listing_id_2: int) -> dict[str, Any] | None:
-        id_a, id_b = (listing_id_1, listing_id_2) if listing_id_1 < listing_id_2 else (listing_id_2, listing_id_1)
-
-        def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = conn.execute(
-                "SELECT * FROM cluster_matches WHERE listing_id_a = ? AND listing_id_b = ?",
-                (id_a, id_b),
-            ).fetchone()
-            if row is None:
-                return None
-            item = dict(row)
-            item["signals"] = json.loads(item.pop("signals_json") or "{}")
-            return item
 
         return await self._run_read(_read)
 
@@ -2032,6 +2040,9 @@ class Database:
                         ELSE omi_quotations.comune
                     END,
                     provincia = CASE
+                        WHEN upper(omi_quotations.provincia) = 'MB'
+                             AND upper(excluded.provincia) = 'MI'
+                        THEN omi_quotations.provincia
                         WHEN excluded.provincia != '' THEN excluded.provincia
                         ELSE omi_quotations.provincia
                     END,
@@ -2100,12 +2111,16 @@ class Database:
     # ------------------------------------------------------------------
 
     async def get_db_stats(self) -> dict[str, Any]:
-        provs = await self.list_loaded_omi_provinces()
-
         def _read(conn: sqlite3.Connection) -> dict[str, Any]:
             counts: dict[str, int] = {}
             for tbl in EXPECTED_TABLES:
                 counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+            provs = [
+                str(r["prov_omi"])
+                for r in conn.execute(
+                    "SELECT DISTINCT prov_omi FROM omi_zones ORDER BY prov_omi ASC"
+                ).fetchall()
+            ]
             meta = {
                 str(r["key"]): {"value": str(r["value"]), "updated_at": str(r["updated_at"])}
                 for r in conn.execute("SELECT key, value, updated_at FROM dataset_meta").fetchall()

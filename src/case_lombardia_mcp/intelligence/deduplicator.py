@@ -90,9 +90,15 @@ def _agencies_match(agency_a: str | None, agency_b: str | None) -> bool:
     return fuzz.token_sort_ratio(na, nb) >= 88.0
 
 
-def _content_hash(listing: Listing) -> str:
-    payload = f"{normalize_text(listing.title)}|{normalize_text(listing.description)}"
+def _content_hash_text(title: str, description: str) -> str:
+    payload = f"{normalize_text(title)}|{normalize_text(description)}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _row_to_opt_bool(val: Any) -> bool | None:
+    if val is None:
+        return None
+    return bool(val)
 
 
 def _parse_iso_utc(ts: str | None) -> datetime | None:
@@ -644,15 +650,51 @@ class DeduplicationEngine:
             existing_row = await db.get_listing_by_portal_id(
                 listing.portal, listing.portal_listing_id
             )
-            chash = _content_hash(listing)
+            if existing_row is not None:
+                eff_title = (
+                    listing.title
+                    if listing.title != ""
+                    else str(existing_row.get("title") or "")
+                )
+                eff_description = (
+                    listing.description
+                    if listing.description != ""
+                    else str(existing_row.get("description") or "")
+                )
+                raw_ex_floor = existing_row.get("floor_num")
+                eff_floor_num = (
+                    listing.floor_num
+                    if listing.floor_num is not None
+                    else (float(raw_ex_floor) if raw_ex_floor is not None else None)
+                )
+                eff_has_elevator = (
+                    listing.has_elevator
+                    if listing.has_elevator is not None
+                    else _row_to_opt_bool(existing_row.get("has_elevator"))
+                )
+                raw_ex_heating = existing_row.get("heating_type")
+                eff_heating_type = (
+                    listing.heating_type
+                    if listing.heating_type is not None
+                    else (str(raw_ex_heating) if raw_ex_heating is not None else None)
+                )
+            else:
+                eff_title = listing.title
+                eff_description = listing.description
+                eff_floor_num = listing.floor_num
+                eff_has_elevator = listing.has_elevator
+                eff_heating_type = listing.heating_type
+            eff_contract_type = listing.contract_type
+
+            chash = _content_hash_text(eff_title, eff_description)
             rflags = (
                 detect_red_flags(
-                    title=listing.title,
-                    description=listing.description,
-                    floor_num=listing.floor_num,
-                    has_elevator=listing.has_elevator,
-                    heating_type=listing.heating_type,
-                    contract_type=listing.contract_type,
+                    title=eff_title,
+                    description=eff_description,
+                    floor_num=eff_floor_num,
+                    has_elevator=eff_has_elevator,
+                    heating_type=eff_heating_type,
+                    contract_type=eff_contract_type,
                 )
                 if run_red_flags
                 else None
@@ -1131,15 +1173,18 @@ class DeduplicationEngine:
                     if item.status != "active":
                         continue
                     rfs = listing_red_flags.get(item.listing_id or -1)
-                    if rfs is None and run_red_flags:
-                        rfs = detect_red_flags(
-                            title=item.title,
-                            description=item.description,
-                            floor_num=item.floor_num,
-                            has_elevator=item.has_elevator,
-                            heating_type=item.heating_type,
-                            contract_type=item.contract_type,
-                        )
+                    if rfs is None:
+                        if item.red_flags:
+                            rfs = item.red_flags
+                        elif run_red_flags:
+                            rfs = detect_red_flags(
+                                title=item.title,
+                                description=item.description,
+                                floor_num=item.floor_num,
+                                has_elevator=item.has_elevator,
+                                heating_type=item.heating_type,
+                                contract_type=item.contract_type,
+                            )
                     if rfs:
                         collected_rfs.extend(rfs)
                 hydrated.red_flags = merge_red_flags(collected_rfs)

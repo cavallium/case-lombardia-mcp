@@ -115,21 +115,27 @@ def _compute_buy_vs_rent(
     *,
     price_eur: float,
     upfront_sunk_eur: float,
+    down_payment_eur: float,
     annual_interests: list[float],
     eff_prima: bool,
     ongoing_non_mortgage_yr: float,
     comparable_monthly_rent_eur: float,
     annual_rent_growth_pct: float = 2.0,
+    equity_opportunity_rate_pct: float = 3.0,
 ) -> dict[str, Any]:
-    """Compare cumulative unrecoverable buy cost vs cumulative rent cost over 1..30 years."""
+    """Compare cumulative unrecoverable buy cost (incl. equity opportunity cost) vs rent over 1..30 yrs."""
     annual_rent_y1 = comparable_monthly_rent_eur * 12.0
     gross_yield = (annual_rent_y1 / price_eur) * 100.0
     price_to_rent = price_eur / annual_rent_y1
+    initial_equity_cash_eur = max(0.0, down_payment_eur + upfront_sunk_eur)
+    r_opp = equity_opportunity_rate_pct / 100.0
 
     breakeven_year: int | None = None
     buy_unrec_5 = 0.0
+    opp_5 = 0.0
     rent_tot_5 = 0.0
     buy_unrec_10 = 0.0
+    opp_10 = 0.0
     rent_tot_10 = 0.0
 
     cum_rent = 0.0
@@ -142,14 +148,21 @@ def _compute_buy_vs_rent(
         cum_interest += yr_interest
         if eff_prima and yr <= len(annual_interests):
             cum_rebate += min(IRPEF_INTEREST_CAP_EUR, yr_interest) * IRPEF_DEDUCTION_RATE
+        cum_opp = initial_equity_cash_eur * (((1.0 + r_opp) ** yr) - 1.0)
         cum_buy_unrec = (
-            upfront_sunk_eur + cum_interest - cum_rebate + ongoing_non_mortgage_yr * yr
+            upfront_sunk_eur
+            + cum_interest
+            - cum_rebate
+            + ongoing_non_mortgage_yr * yr
+            + cum_opp
         )
         if yr == 5:
             buy_unrec_5 = cum_buy_unrec
+            opp_5 = cum_opp
             rent_tot_5 = cum_rent
         if yr == 10:
             buy_unrec_10 = cum_buy_unrec
+            opp_10 = cum_opp
             rent_tot_10 = cum_rent
         if breakeven_year is None and cum_buy_unrec <= cum_rent:
             breakeven_year = yr
@@ -157,13 +170,24 @@ def _compute_buy_vs_rent(
     return {
         "comparable_monthly_rent_eur": round(comparable_monthly_rent_eur, 2),
         "annual_rent_growth_pct": annual_rent_growth_pct,
+        "equity_opportunity_rate_pct": equity_opportunity_rate_pct,
+        "initial_cash_deployed_eur": round(initial_equity_cash_eur, 2),
         "gross_rental_yield_pct": round(gross_yield, 2),
         "price_to_rent_ratio": round(price_to_rent, 2),
         "breakeven_year": breakeven_year,
         "buy_unrecoverable_5yr_eur": round(buy_unrec_5, 2),
+        "opportunity_cost_5yr_eur": round(opp_5, 2),
         "rent_total_5yr_eur": round(rent_tot_5, 2),
         "buy_unrecoverable_10yr_eur": round(buy_unrec_10, 2),
+        "opportunity_cost_10yr_eur": round(opp_10, 2),
         "rent_total_10yr_eur": round(rent_tot_10, 2),
+        "assumptions": (
+            f"Models compounded {equity_opportunity_rate_pct:g}%/yr foregone net return on "
+            f"€{initial_equity_cash_eur:,.0f} upfront cash (down payment + closing costs), "
+            f"{annual_rent_growth_pct:g}%/yr rent growth, owner-exclusive ongoing costs "
+            "(maintenance + IMU), mortgage interest net of prima-casa IRPEF rebate, "
+            "and flat real property value (0% appreciation)."
+        ),
     }
 
 
@@ -195,11 +219,26 @@ def calculate_tco_mortgage(
     tari_annual_eur: float | None = None,
     imu_rate_pct: float = 1.06,
     comparable_monthly_rent_eur: float | None = None,
+    equity_opportunity_rate_pct: float = 3.0,
     deposit_months: int = 3,
     cedolare_secca: bool = True,
 ) -> TcoMortgageResult:
     """Compute Italian closing costs, French mortgage stress test (+50..+300 bps), and 1/5/10-yr TCO."""
+    raw_contract: Any = contract_type
+    if raw_contract not in ("sale", "rent"):
+        raise ValueError(f"contract_type must be 'sale' or 'rent', got {contract_type!r}")
+    raw_seller: Any = seller_type
+    if raw_seller not in ("private", "builder"):
+        raise ValueError(f"seller_type must be 'private' or 'builder', got {seller_type!r}")
+
     price_eur = validate_positive_float("price_eur", price_eur)
+    equity_opportunity_rate_pct = validate_non_negative_float(
+        "equity_opportunity_rate_pct", equity_opportunity_rate_pct
+    )
+    if equity_opportunity_rate_pct > 30.0:
+        raise ValueError(
+            f"equity_opportunity_rate_pct must be between 0 and 30, got {equity_opportunity_rate_pct!r}"
+        )
     _validate_optional_non_neg("rendita_catastale", rendita_catastale)
     _validate_optional_non_neg("sqm", sqm)
     _validate_optional_non_neg("condo_fees_monthly", condo_fees_monthly)
@@ -507,10 +546,12 @@ def calculate_tco_mortgage(
         buy_vs_rent = _compute_buy_vs_rent(
             price_eur=price_eur,
             upfront_sunk_eur=total_upfront,
+            down_payment_eur=down_pmt,
             annual_interests=annual_interests,
             eff_prima=eff_prima,
             ongoing_non_mortgage_yr=owner_exclusive_ongoing_yr,
             comparable_monthly_rent_eur=comparable_monthly_rent_eur,
+            equity_opportunity_rate_pct=equity_opportunity_rate_pct,
         )
 
     return TcoMortgageResult(

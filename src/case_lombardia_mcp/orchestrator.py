@@ -81,6 +81,8 @@ from case_lombardia_mcp.shared_utils import (
 from case_lombardia_mcp.territorial import TerritorialService
 
 __all__ = [
+    "MAX_DB_LIMIT",
+    "MAX_GEOCODE_LIMIT",
     "TIER_RANK",
     "CaseLombardiaOrchestrator",
     "analyze_cluster_risks",
@@ -95,6 +97,8 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 MAX_LIVE_ENRICH_CLUSTERS = 50
+MAX_DB_LIMIT = 500
+MAX_GEOCODE_LIMIT = 50
 _CLUSTER_PAGE_SIZE = 200
 _VALID_INSPECT_ACTIONS: frozenset[str] = frozenset(
     {
@@ -122,19 +126,58 @@ def _merge_manual_defaults(
     return merged
 
 
-def _validate_limit(limit: int, *, offset: int = 0) -> None:
+def _validate_limit(
+    limit: int,
+    *,
+    offset: int = 0,
+    max_limit: int | None = None,
+) -> None:
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+    if max_limit is not None and limit > max_limit:
+        raise ValueError(f"limit must be <= {max_limit}, got {limit!r}")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
 
 
-def validate_commute_destinations(destinations: Sequence[Mapping[str, Any]]) -> None:
-    """Validate that every commute destination has finite non-bool numeric lat and lon."""
+def _validate_portal_listing_pair(
+    portal: str | None,
+    portal_listing_id: str | None,
+) -> tuple[str | None, str | None]:
+    """Enforce that portal and portal_listing_id are either both non-blank or both omitted."""
+    has_portal = portal is not None
+    has_plid = portal_listing_id is not None
+    if has_portal != has_plid:
+        raise ValueError(
+            "Provide both 'portal' and 'portal_listing_id' together, or omit both."
+        )
+    if not has_portal:
+        return None, None
+    clean_portal = portal.strip().lower() if isinstance(portal, str) else ""
+    clean_plid = portal_listing_id.strip() if isinstance(portal_listing_id, str) else ""
+    if not clean_portal or not clean_plid:
+        raise ValueError(
+            "Both 'portal' and 'portal_listing_id' must be non-empty strings when provided."
+        )
+    return clean_portal, clean_plid
+
+
+def validate_commute_destinations(
+    destinations: Sequence[Mapping[str, Any]],
+    *,
+    allow_border_override: bool = False,
+) -> None:
+    """Validate commute destinations: non-empty name, valid Lombardia coords, optional positive max_min/weight."""
     for idx, dest in enumerate(destinations):
-        if not isinstance(dest, Mapping):
+        raw_dest: Any = dest
+        if not isinstance(raw_dest, Mapping):
             raise ValueError(
                 f"Destination at index {idx} must be a dict with 'name', 'lat', and 'lon'."
+            )
+        name = dest.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Destination at index {idx} must include a non-empty string 'name' (got {name!r})."
             )
         lat = dest.get("lat")
         lon = dest.get("lon")
@@ -146,6 +189,15 @@ def validate_commute_destinations(destinations: Sequence[Mapping[str, Any]]) -> 
             raise ValueError(
                 f"Destination at index {idx} must include a finite numeric 'lon' (got {lon!r})."
             )
+        validate_lombardia_coords(
+            float(lat),
+            float(lon),
+            allow_border_override=allow_border_override,
+        )
+        if "max_min" in dest and dest["max_min"] is not None:
+            validate_positive_float(f"destinations[{idx}]['max_min']", dest["max_min"])
+        if "weight" in dest and dest["weight"] is not None:
+            validate_positive_float(f"destinations[{idx}]['weight']", dest["weight"])
 
 
 def analyze_cluster_risks(
@@ -159,6 +211,7 @@ def analyze_cluster_risks(
     floor_num: float | None = None,
     has_elevator: bool | None = None,
     heating_type: str | None = None,
+    contract_type: ContractType | None = None,
     include_inactive_fallback: bool = True,
 ) -> RiskAnalysisResult:
     """Aggregate deduplicated red flags across ALL active listings in a cluster + APE/EPBD audit."""
@@ -195,7 +248,9 @@ def analyze_cluster_risks(
                     floor_num=eff_floor,
                     has_elevator=eff_elev,
                     heating_type=eff_heat,
-                    contract_type=item.contract_type,
+                    contract_type=(
+                        contract_type if contract_type is not None else item.contract_type
+                    ),
                 )
             )
     elif include_inactive_fallback or (not cluster.listings and cluster.active_listing_cnt > 0):
@@ -206,7 +261,9 @@ def analyze_cluster_risks(
                 floor_num=floor_num if floor_num is not None else cluster.floor_num,
                 has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
                 heating_type=heating_type if heating_type is not None else cluster.heating_type,
-                contract_type=cluster.contract_type,
+                contract_type=(
+                    contract_type if contract_type is not None else cluster.contract_type
+                ),
             )
         )
 
@@ -218,7 +275,9 @@ def analyze_cluster_risks(
                 floor_num=floor_num if floor_num is not None else cluster.floor_num,
                 has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
                 heating_type=heating_type if heating_type is not None else cluster.heating_type,
-                contract_type=cluster.contract_type,
+                contract_type=(
+                    contract_type if contract_type is not None else cluster.contract_type
+                ),
             )
         )
 
@@ -493,8 +552,16 @@ class CaseLombardiaOrchestrator:
         floor_num: float | None = None,
         has_elevator: bool | None = None,
         heating_type: str | None = None,
+        contract_type: ContractType | None = None,
     ) -> RiskAnalysisResult:
         """Analyze risks for a tracked cluster (all active listings) or standalone text."""
+        raw_ct: Any = contract_type
+        if raw_ct is not None and raw_ct not in ("sale", "rent"):
+            raise ValueError(f"contract_type must be 'sale' or 'rent', got {contract_type!r}")
+        if sqm is not None:
+            sqm = validate_positive_float("sqm", sqm)
+        if floor_num is not None:
+            floor_num = validate_finite_float("floor_num", floor_num)
         await self.initialize()
         if cluster_id is not None:
             cid = cluster_id.strip()
@@ -513,6 +580,7 @@ class CaseLombardiaOrchestrator:
                 floor_num=floor_num,
                 has_elevator=has_elevator,
                 heating_type=heating_type,
+                contract_type=contract_type,
             )
         return analyze_listing_risks(
             title=title,
@@ -523,6 +591,7 @@ class CaseLombardiaOrchestrator:
             floor_num=floor_num,
             has_elevator=has_elevator,
             heating_type=heating_type,
+            contract_type=contract_type,
         )
 
     # ------------------------------------------------------------------
@@ -536,7 +605,7 @@ class CaseLombardiaOrchestrator:
         ingest: bool = True,
     ) -> PortalSearchResult:
         """Search requested portals, auto-ingest/deduplicate into SQLite, and attach red flags."""
-        _validate_limit(query.limit, offset=query.offset)
+        _validate_limit(query.limit, offset=query.offset, max_limit=MAX_DB_LIMIT)
         await self.initialize()
         result = await self.portals.search(query)
         if ingest and result.listings:
@@ -583,7 +652,7 @@ class CaseLombardiaOrchestrator:
                 f"Unsupported action {action!r}. Expected one of: "
                 f"{', '.join(sorted(_VALID_INSPECT_ACTIONS))}."
             )
-        _validate_limit(limit)
+        _validate_limit(limit, max_limit=MAX_DB_LIMIT)
         min_spread_pct = validate_finite_float("min_spread_pct", min_spread_pct)
         if min_price is not None:
             min_price = validate_non_negative_float("min_price", min_price)
@@ -602,18 +671,16 @@ class CaseLombardiaOrchestrator:
         await self.initialize()
 
         if action == "mark_removed":
-            if removed_status not in ("removed", "expired"):
+            raw_removed_status: Any = removed_status
+            if raw_removed_status not in ("removed", "expired"):
                 raise ValueError(
                     f"removed_status must be 'removed' or 'expired', got {removed_status!r}"
                 )
-            norm_portal = (
-                portal.strip().lower() if isinstance(portal, str) and portal.strip() else None
-            )
-            norm_plid = (
-                portal_listing_id.strip()
-                if isinstance(portal_listing_id, str) and portal_listing_id.strip()
-                else None
-            )
+            norm_portal, norm_plid = _validate_portal_listing_pair(portal, portal_listing_id)
+            if listing_id is None and norm_portal is None:
+                raise ValueError(
+                    "Provide 'listing_id' or both 'portal' and 'portal_listing_id' when action='mark_removed'."
+                )
             ok = await self.deduplicator.mark_listing_removed(
                 listing_id=listing_id,
                 portal=norm_portal,
@@ -726,18 +793,7 @@ class CaseLombardiaOrchestrator:
             raise ValueError("subito_urn must not be blank when provided.")
         if cluster_id is not None and not cluster_id.strip():
             raise ValueError("cluster_id must not be blank when provided.")
-        has_portal_arg = portal is not None
-        has_plid_arg = portal_listing_id is not None
-        if has_portal_arg != has_plid_arg:
-            raise ValueError(
-                "Provide both 'portal' and 'portal_listing_id' together when inspecting by portal listing ID."
-            )
-        clean_portal = portal.strip().lower() if portal is not None else ""
-        clean_plid = portal_listing_id.strip() if portal_listing_id is not None else ""
-        if has_portal_arg and (not clean_portal or not clean_plid):
-            raise ValueError(
-                "Both 'portal' and 'portal_listing_id' must be non-empty strings when provided."
-            )
+        clean_portal, clean_plid = _validate_portal_listing_pair(portal, portal_listing_id)
 
         clean_subito_urn = subito_urn.strip() if subito_urn else ""
         if clean_subito_urn:
@@ -820,8 +876,8 @@ class CaseLombardiaOrchestrator:
                     "mode": "listing",
                     "found": False,
                     "listing_id": listing_id,
-                    "portal": clean_portal or portal,
-                    "portal_listing_id": clean_plid or portal_listing_id,
+                    "portal": clean_portal,
+                    "portal_listing_id": clean_plid,
                 }
             snapshots = (
                 await self.db.get_listing_snapshots(listing.listing_id)
@@ -884,6 +940,9 @@ class CaseLombardiaOrchestrator:
         ingest: bool = True,
     ) -> dict[str, Any]:
         """Import listings via hardened portals/importer.py (ZERO arbitrary URL fetching)."""
+        raw_source_type: Any = source_type
+        if raw_source_type not in ("html", "json", "file", "manual", "url", "subito_urn"):
+            raise ValueError(f"Unsupported source_type: {source_type!r}")
         await self.initialize()
 
         parsed_url_info: dict[str, Any] | None = None
@@ -954,8 +1013,6 @@ class CaseLombardiaOrchestrator:
                 raise ImportParseError(
                     "Provide a listing dict or list of listing dicts in 'content' for source_type='manual'."
                 )
-        else:
-            raise ValueError(f"Unsupported source_type: {source_type!r}")
 
         clusters: list[PropertyCluster] = []
         if ingest and imported:
@@ -1106,18 +1163,35 @@ class CaseLombardiaOrchestrator:
                     ),
                 ]
                 if profile.commute_pois:
-                    branch_names.append("commute")
-                    tasks.append(
-                        self._run_timed(
-                            self.maps.commute_matrix(
-                                cluster.lat,
-                                cluster.lon,
-                                profile.commute_pois,
-                                mode=valid_mode,
-                            ),
-                            self.branch_timeouts["commute"],
+                    origin_valid = False
+                    try:
+                        validate_lombardia_coords(
+                            cluster.lat,
+                            cluster.lon,
+                            allow_border_override=False,
                         )
-                    )
+                        origin_valid = True
+                    except ValueError as exc:
+                        logger.warning(
+                            "score_and_rank live enrichment branch commute failed for cluster %s: %s",
+                            cluster.cluster_id,
+                            exc,
+                        )
+                        cluster_degraded.append(f"commute_failed:{type(exc).__name__}")
+                    if origin_valid:
+                        branch_names.append("commute")
+                        tasks.append(
+                            self._run_timed(
+                                self.maps.commute_matrix(
+                                    cluster.lat,
+                                    cluster.lon,
+                                    profile.commute_pois,
+                                    mode=valid_mode,
+                                    allow_border_override=True,
+                                ),
+                                self.branch_timeouts["commute"],
+                            )
+                        )
             else:
                 cluster_degraded.append("coordinates_unavailable")
                 if clean_comune:
@@ -1209,7 +1283,7 @@ class CaseLombardiaOrchestrator:
         limit: int = 50,
     ) -> dict[str, Any]:
         """Load BuyerProfile, evaluate tracked clusters on-demand, and return ranked 0-100 scores."""
-        _validate_limit(limit)
+        _validate_limit(limit, max_limit=MAX_DB_LIMIT)
         validate_commute_mode(commute_mode)
         clean_comune = comune.strip() if comune and comune.strip() else None
         norm_provincia = normalize_province_code(provincia)
@@ -1353,6 +1427,12 @@ class CaseLombardiaOrchestrator:
             asking_price_eur = validate_positive_float("asking_price_eur", asking_price_eur)
         if sqm is not None:
             sqm = validate_positive_float("sqm", sqm)
+        if floor_num is not None:
+            floor_num = validate_finite_float("floor_num", floor_num)
+        if condo_fees_monthly is not None:
+            condo_fees_monthly = validate_non_negative_float(
+                "condo_fees_monthly", condo_fees_monthly
+            )
 
         clean_cluster_id = cluster_id.strip() if cluster_id else ""
         clean_address = address.strip() if address else ""
@@ -1369,6 +1449,9 @@ class CaseLombardiaOrchestrator:
         caller_floor_num = floor_num
         caller_has_elevator = has_elevator
         caller_heating_type = heating_type
+        caller_comune = comune
+        caller_provincia = provincia
+        explicit_address_override = bool(clean_address) and lat is None and lon is None
 
         degraded: list[str] = []
         attributions: list[str] = []
@@ -1378,6 +1461,7 @@ class CaseLombardiaOrchestrator:
         # ==================================================================
         cluster: PropertyCluster | None = None
         address_eff: str | None = clean_address or None
+        cluster_fallback_coords: tuple[float, float] | None = None
         if clean_cluster_id:
             loaded = await self.db.get_cluster(clean_cluster_id, include_listings=True)
             if loaded is None:
@@ -1385,8 +1469,11 @@ class CaseLombardiaOrchestrator:
             else:
                 cluster = _hydrate_cluster_red_flags(loaded)
                 if lat is None and lon is None and cluster.lat is not None and cluster.lon is not None:
-                    lat = cluster.lat
-                    lon = cluster.lon
+                    if explicit_address_override:
+                        cluster_fallback_coords = (cluster.lat, cluster.lon)
+                    else:
+                        lat = cluster.lat
+                        lon = cluster.lon
                 if not address_eff and cluster.canonical_address:
                     address_eff = (
                         f"{cluster.canonical_address}, {cluster.comune}"
@@ -1427,7 +1514,10 @@ class CaseLombardiaOrchestrator:
         else:
             active_pois = []
         if active_pois:
-            validate_commute_destinations(active_pois)
+            validate_commute_destinations(
+                active_pois,
+                allow_border_override=(allow_border_override if commute_pois is not None else True),
+            )
 
         geocode: GeoPoint | None = None
         if (lat is None or lon is None) and address_eff:
@@ -1444,8 +1534,12 @@ class CaseLombardiaOrchestrator:
                     geocode = pts[0]
                     lat = geocode.lat
                     lon = geocode.lon
-                    comune = comune or geocode.comune
-                    provincia = provincia or geocode.provincia
+                    if explicit_address_override:
+                        comune = caller_comune or geocode.comune or comune
+                        provincia = caller_provincia or geocode.provincia or provincia
+                    else:
+                        comune = comune or geocode.comune
+                        provincia = provincia or geocode.provincia
                     degraded.extend(geocode.degraded_features)
                     attributions.extend(geocode.attributions)
                 else:
@@ -1455,6 +1549,9 @@ class CaseLombardiaOrchestrator:
             except Exception as exc:
                 logger.warning("Stage 1 geocode failed: %s", exc)
                 degraded.append(f"geocode_failed:{type(exc).__name__}")
+
+        if (lat is None or lon is None) and cluster_fallback_coords is not None:
+            lat, lon = cluster_fallback_coords
 
         if lat is not None and lon is not None:
             lat, lon = validate_lombardia_coords(
@@ -1562,7 +1659,9 @@ class CaseLombardiaOrchestrator:
                                 lon,
                                 active_pois,
                                 mode=valid_commute_mode,
-                                allow_border_override=allow_border_override,
+                                allow_border_override=(
+                                    allow_border_override if commute_pois is not None else True
+                                ),
                             ),
                             self.branch_timeouts["commute"],
                         ),

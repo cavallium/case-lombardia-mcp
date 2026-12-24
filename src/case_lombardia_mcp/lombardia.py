@@ -305,8 +305,6 @@ LOMBARDIA_AIRPORTS: tuple[AirportCorridor, ...] = (
     ),
 )
 
-CLIMATIC_ZONES: dict[str, str] = {sigla: info.climatic_zone for sigla, info in PROVINCES.items()}
-
 ATTRIBUTIONS: dict[str, str] = {
     "ade_catasto": "Agenzia delle Entrate – Cartografia Catastale (CC-BY 4.0)",
     "rl_catasto": "Regione Lombardia – Geoportale (CatastoRL, CC0, geometrie al 30/06/2021)",

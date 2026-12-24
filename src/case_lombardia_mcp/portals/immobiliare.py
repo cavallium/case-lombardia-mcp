@@ -38,6 +38,8 @@ from case_lombardia_mcp.portals.base import (
     parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
+    unescape_opt_text,
+    unescape_text,
 )
 
 IMMOBILIARE_GEO_URL = "https://www.immobiliare.it/api-next/geography/autocomplete/"
@@ -148,15 +150,15 @@ def _eval_feature_list_value(raw_label: Any, raw_compact: Any) -> bool | None:
     return True
 
 
+_BOX_PARKING_RE = re.compile(r"\bbox\b(?!\s+doccia)")
+
+
 def _parse_real_estate_obj(
     re_obj: dict[str, Any],
     *,
     default_url: str | None = None,
 ) -> Listing | None:
     """Parse an Immobiliare.it Next.js `realEstate` object into a canonical Listing."""
-    if not isinstance(re_obj, dict):
-        return None
-
     # Unwrap search-list wrapper `{ "realEstate": {...}, "seo": {"url": ...} }`
     seo_url: str | None = None
     if "realEstate" in re_obj and isinstance(re_obj["realEstate"], dict):
@@ -181,8 +183,8 @@ def _parse_real_estate_obj(
         props_list[0] if isinstance(props_list, list) and props_list and isinstance(props_list[0], dict) else {}
     )
 
-    title = str(re_obj.get("title") or prop.get("caption") or "").strip()
-    description = str(prop.get("description") or re_obj.get("description") or "").strip()
+    title = unescape_text(re_obj.get("title") or prop.get("caption"))
+    description = unescape_text(prop.get("description") or re_obj.get("description"))
 
     price_raw = re_obj.get("price")
     if isinstance(price_raw, dict):
@@ -209,9 +211,9 @@ def _parse_real_estate_obj(
     floor_raw: str | None = None
     if isinstance(floor_obj, dict):
         floor_val = first_present(floor_obj.get("value"), floor_obj.get("abbreviation"))
-        floor_raw = str(floor_val) if floor_val is not None else None
+        floor_raw = unescape_opt_text(floor_val)
     elif floor_obj is not None:
-        floor_raw = str(floor_obj)
+        floor_raw = unescape_opt_text(floor_obj)
     floor_num, is_top_floor = parse_floor_info(floor_raw)
 
     has_elevator = parse_bool_flag(prop.get("elevator"))
@@ -224,8 +226,8 @@ def _parse_real_estate_obj(
         energy_raw = first_present(energy_cls, prop.get("energyClass"))
     ape_class = normalize_energy_class(energy_raw)
 
-    condition = str(prop.get("ga4Condition") or prop.get("condition") or "").strip() or None
-    heating_type = str(prop.get("ga4Heating") or prop.get("heating") or "").strip() or None
+    condition = unescape_opt_text(prop.get("ga4Condition") or prop.get("condition"))
+    heating_type = unescape_opt_text(prop.get("ga4Heating") or prop.get("heating"))
 
     # Features / amenities
     has_balcony = parse_bool_flag(prop.get("balcony"))
@@ -242,11 +244,13 @@ def _parse_real_estate_obj(
         for f in feature_list:
             if not isinstance(f, dict):
                 continue
-            ftype = str(f.get("type") or "").lower()
-            raw_label = f.get("label")
-            raw_compact = f.get("compactLabel")
+            ftype = unescape_text(f.get("type")).lower()
+            raw_label = unescape_opt_text(f.get("label"))
+            raw_compact = unescape_opt_text(f.get("compactLabel"))
             flabel = f"{raw_label or ''} {raw_compact or ''}".lower()
             feat_val = _eval_feature_list_value(raw_label, raw_compact)
+            if "elevat" in ftype or "ascensor" in ftype or "lift" in ftype or "ascensor" in flabel:
+                has_elevator = _merge_feature_flag(has_elevator, feat_val)
             if "balcon" in ftype or "balcon" in flabel:
                 has_balcony = _merge_feature_flag(has_balcony, feat_val)
             if "terrazz" in ftype or "terrace" in ftype or "terrazz" in flabel:
@@ -256,7 +260,7 @@ def _parse_real_estate_obj(
             if (
                 "garage" in ftype
                 or "parking" in ftype
-                or "box" in flabel
+                or _BOX_PARKING_RE.search(flabel)
                 or "posto auto" in flabel
                 or "garage" in flabel
             ):
@@ -274,9 +278,9 @@ def _parse_real_estate_obj(
     loc = as_dict(prop.get("location"))
     lat = parse_coord(loc.get("latitude"), is_lat=True)
     lon = parse_coord(loc.get("longitude"), is_lat=False)
-    address_raw = str(loc.get("address") or "").strip() or None
-    comune = str(loc.get("city") or "").strip() or None
-    quartiere = str(loc.get("macrozone") or loc.get("microzone") or "").strip() or None
+    address_raw = unescape_opt_text(loc.get("address"))
+    comune = unescape_opt_text(loc.get("city"))
+    quartiere = unescape_opt_text(loc.get("macrozone") or loc.get("microzone"))
     provincia = (
         normalize_provincia(loc.get("province"))
         or normalize_provincia(loc.get("region"))
@@ -289,7 +293,7 @@ def _parse_real_estate_obj(
 
     adv = as_dict(re_obj.get("advertiser"))
     agency = as_dict(adv.get("agency"))
-    agency_name = str(agency.get("displayName") or agency.get("name") or "").strip() or None
+    agency_name = unescape_opt_text(agency.get("displayName") or agency.get("name"))
     is_private = agency_name is None
 
     photos: list[str] = []
@@ -306,7 +310,7 @@ def _parse_real_estate_obj(
                 photos.append(p)
 
     typology = re_obj.get("typology")
-    typ_name = typology.get("name") if isinstance(typology, dict) else typology
+    typ_name = unescape_opt_text(typology.get("name") if isinstance(typology, dict) else typology)
     contract_type = normalize_contract_type(re_obj.get("contract") or url, default="sale")
     property_type = normalize_property_type(typ_name or title, default="apartment")
 
@@ -403,8 +407,10 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
         if "results" in payload and isinstance(payload["results"], list):
             for item in payload["results"]:
                 if isinstance(item, dict):
-                    parsed = _parse_real_estate_obj(item, default_url=default_url) or (
-                        ApifyActorClient.normalize_item(item, "immobiliare")
+                    parsed = (
+                        _parse_real_estate_obj(item, default_url=default_url)
+                        if ("realEstate" in item or "properties" in item)
+                        else ApifyActorClient.normalize_item(item, "immobiliare")
                     )
                     if parsed is not None:
                         listings.append(parsed)

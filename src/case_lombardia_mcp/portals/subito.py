@@ -39,6 +39,8 @@ from case_lombardia_mcp.portals.base import (
     parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
+    unescape_opt_text,
+    unescape_text,
 )
 from case_lombardia_mcp.shared_utils import fold_italian
 
@@ -248,8 +250,8 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     cat_key = str(cat_obj.get("key") or "")
     property_type = SUBITO_CAT_TO_PROPERTY_TYPE.get(cat_key, "apartment")
 
-    title = str(ad.get("subject") or "").strip()
-    description = str(ad.get("body") or "").strip()
+    title = unescape_text(ad.get("subject"))
+    description = unescape_text(ad.get("body"))
 
     dates = as_dict(ad.get("dates"))
     published_at = dates.get("display_iso8601") or dates.get("display")
@@ -262,12 +264,12 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     geo_map = as_dict(geo.get("map"))
 
     provincia = normalize_provincia(city.get("short_name") or city.get("value"))
-    comune = str(town.get("value") or "").strip() or None
+    comune = unescape_opt_text(town.get("value"))
     istat_code = str(town.get("istat") or town.get("key") or "").strip() or None
-    quartiere = str(zone.get("value") or "").strip() or None
+    quartiere = unescape_opt_text(zone.get("value"))
 
     address_raw_val = geo_map.get("address") or geo.get("address")
-    address_raw = str(address_raw_val).strip() if address_raw_val else None
+    address_raw = unescape_opt_text(address_raw_val)
 
     lat = parse_coord(geo_map.get("latitude"), is_lat=True)
     lon = parse_coord(geo_map.get("longitude"), is_lat=False)
@@ -281,7 +283,7 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     is_private_seller = not is_company
     agency_name: str | None = None
     if is_company:
-        agency_name = str(advertiser.get("shop_name") or advertiser.get("name") or "").strip() or None
+        agency_name = unescape_opt_text(advertiser.get("shop_name") or advertiser.get("name"))
 
     # Photos
     photos: list[str] = []
@@ -456,8 +458,14 @@ def _parse_subito_item(ad: dict[str, Any], *, default_url: str | None = None) ->
 
 
 def parse_subito_json(payload: Any, *, default_url: str | None = None) -> list[Listing]:
-    """Parse a Subito Hades JSON response (or Apify/generic list/dict) into Listings."""
+    """Parse a Subito Hades JSON response, __NEXT_DATA__ ad payload, or Apify list/dict into Listings."""
     if isinstance(payload, dict):
+        props = payload.get("props")
+        if isinstance(props, dict):
+            page_props = props.get("pageProps")
+            if isinstance(page_props, dict) and isinstance(page_props.get("ad"), dict):
+                parsed = _parse_subito_item(page_props["ad"], default_url=default_url)
+                return [parsed] if parsed is not None else []
         ads = payload.get("ads")
         if isinstance(ads, list):
             return [
@@ -489,20 +497,6 @@ class SubitoAdapter:
     def build_search_url(self, query: SearchQuery) -> str:
         return build_subito_search_url(query)
 
-    async def list_provinces(self) -> list[dict[str, Any]]:
-        """Fetch Lombardia provinces (`ci=1..12`) from Hades `/v1/geo/regions/4/cities`."""
-        data = await self.http_client.get_json(
-            f"{HADES_BASE_URL}/geo/regions/{LOMBARDIA_REGION_ID}/cities",
-            cache_provider="subito",
-            cache_operation="geo_cities",
-            cache_ttl_seconds=GEO_CACHE_TTL_S,
-        )
-        if isinstance(data, dict) and isinstance(data.get("cities"), list):
-            return [c for c in data["cities"] if isinstance(c, dict)]
-        if isinstance(data, list):
-            return [c for c in data if isinstance(c, dict)]
-        return []
-
     async def list_towns(self, ci: int) -> list[dict[str, Any]]:
         """Fetch Lombardia municipalities for province `ci` from Hades `/towns`."""
         data = await self.http_client.get_json(
@@ -515,20 +509,6 @@ class SubitoAdapter:
             return [t for t in data["towns"] if isinstance(t, dict)]
         if isinstance(data, list):
             return [t for t in data if isinstance(t, dict)]
-        return []
-
-    async def list_zones(self, ci: int = 8, istat_code: str = "015146") -> list[dict[str, Any]]:
-        """Fetch municipality sub-zones (e.g. 18 Milano zones) from Hades `/zones`."""
-        data = await self.http_client.get_json(
-            f"{HADES_BASE_URL}/geo/regions/{LOMBARDIA_REGION_ID}/cities/{ci}/towns/{istat_code}/zones",
-            cache_provider="subito",
-            cache_operation="geo_zones",
-            cache_ttl_seconds=GEO_CACHE_TTL_S,
-        )
-        if isinstance(data, dict) and isinstance(data.get("zones"), list):
-            return [z for z in data["zones"] if isinstance(z, dict)]
-        if isinstance(data, list):
-            return [z for z in data if isinstance(z, dict)]
         return []
 
     async def resolve_location(
@@ -685,31 +665,6 @@ class SubitoAdapter:
         )
         listings = parse_subito_json(data)
         return listings[0] if listings else None
-
-    async def check_new_listings(self, query: SearchQuery, last_urn: str) -> dict[str, Any]:
-        """Delta check via `GET /v1/search/items/check?...&last={urn}`."""
-        ci, istat_code, zone_key = await self._resolve_query_geo(query)
-        params = self._build_hades_params(
-            query,
-            ci=ci,
-            istat_code=istat_code,
-            zone_key=zone_key,
-            lim=1,
-            start=0,
-        )
-        params.pop("lim", None)
-        params.pop("start", None)
-        params["last"] = last_urn.strip()
-        data = await self.http_client.get_json(
-            f"{HADES_BASE_URL}/search/items/check",
-            params=params,
-        )
-        if isinstance(data, dict):
-            return {
-                "newads": bool(data.get("newads", False)),
-                "count": int(data.get("count", 0) or 0),
-            }
-        return {"newads": False, "count": 0}
 
     async def search(self, query: SearchQuery) -> PortalSearchOutput:
         """Search Subito Hades API with bounded over-fetch and honest deep-link fallback."""

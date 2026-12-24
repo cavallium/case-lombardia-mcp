@@ -158,13 +158,15 @@ class TerritorialService:
         lat: float | None = None,
         lon: float | None = None,
     ) -> SeismicHazard | None:
-        """Bridge a municipality identity to the offline DPC seismic table when live seismic data is missing or derived."""
+        """Bridge a municipality identity to the offline DPC seismic table when live seismic data is missing, derived, or incomplete."""
         if not (cod_istat or comune):
             return seismic_res
         needs_bridge = (
             seismic_res is None
             or seismic_res.zona_sismica is None
             or "zona_derived_from_point_ag" in seismic_res.degraded_features
+            or seismic_res.ag_max_comune is None
+            or seismic_res.cod_istat is None
         )
         if not needs_bridge:
             return seismic_res
@@ -186,6 +188,20 @@ class TerritorialService:
                 return offline_seismic.model_copy(update={"lat": lat, "lon": lon})
             return offline_seismic
 
+        has_authoritative_live_zona = (
+            seismic_res.zona_sismica is not None
+            and "zona_derived_from_point_ag" not in seismic_res.degraded_features
+        )
+        final_zona = (
+            seismic_res.zona_sismica
+            if has_authoritative_live_zona
+            else offline_seismic.zona_sismica
+        )
+        final_zona_desc = (
+            seismic_res.zona_descrizione or offline_seismic.zona_descrizione
+            if has_authoritative_live_zona
+            else offline_seismic.zona_descrizione
+        )
         merged_degraded = [
             flag
             for flag in dedupe_preserve(
@@ -201,8 +217,8 @@ class TerritorialService:
                 "cod_istat": offline_seismic.cod_istat or seismic_res.cod_istat,
                 "comune": offline_seismic.comune or seismic_res.comune,
                 "provincia": offline_seismic.provincia or seismic_res.provincia,
-                "zona_sismica": offline_seismic.zona_sismica,
-                "zona_descrizione": offline_seismic.zona_descrizione,
+                "zona_sismica": final_zona,
+                "zona_descrizione": final_zona_desc,
                 "ag_max_comune": (
                     offline_seismic.ag_max_comune
                     if offline_seismic.ag_max_comune is not None
@@ -232,7 +248,8 @@ class TerritorialService:
         allow_border_override: bool = False,
     ) -> HazardAssessment:
         """Run unified hydro and/or seismic hazard assessment for Lombardia coordinates."""
-        if scope not in ("all", "hydro", "seismic"):
+        raw_scope: Any = scope
+        if raw_scope not in ("all", "hydro", "seismic"):
             raise ValueError(f"Invalid hazard scope {scope!r}; expected 'all', 'hydro', or 'seismic'")
         lat, lon = validate_lombardia_coords(
             lat, lon, allow_border_override=allow_border_override
@@ -274,10 +291,18 @@ class TerritorialService:
             else:
                 degraded.append("seismic_branch_failed")
 
-            # Bridge hydro-resolved (or input) cod_istat/comune to offline DPC seismic table when live
-            # seismic endpoints failed, lacked zona_sismica, or only derived zona from point ag.
-            bridge_cod_istat = (hydro_res.cod_istat if hydro_res is not None else None) or cod_istat
-            bridge_comune = (hydro_res.comune if hydro_res is not None else None) or comune
+            # Bridge hydro-resolved (or input / seismic-resolved) cod_istat/comune to offline DPC
+            # seismic table when live seismic data is missing, derived, or lacks ag_max_comune/cod_istat.
+            bridge_cod_istat = (
+                (hydro_res.cod_istat if hydro_res is not None else None)
+                or cod_istat
+                or (seismic_res.cod_istat if seismic_res is not None else None)
+            )
+            bridge_comune = (
+                (hydro_res.comune if hydro_res is not None else None)
+                or comune
+                or (seismic_res.comune if seismic_res is not None else None)
+            )
             if bridge_cod_istat or bridge_comune:
                 seismic_res = await self.bridge_offline_seismic(
                     seismic_res,

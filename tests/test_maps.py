@@ -13,8 +13,8 @@ import respx
 
 from case_lombardia_mcp.config import (
     EXCLUDED_TPL_MCP,
+    LOMBARDIA_BORDER_BOUNDS,
     LOMBARDIA_BOUNDS,
-    LOMBARDIA_NOMINATIM_VIEWBOX,
     Settings,
 )
 from case_lombardia_mcp.db import Database
@@ -192,7 +192,8 @@ class TestNominatim:
 
         assert route.call_count == 1
         req = route.calls[0].request
-        assert req.url.params["viewbox"] == LOMBARDIA_NOMINATIM_VIEWBOX
+        min_lat, min_lon, max_lat, max_lon = LOMBARDIA_BOUNDS
+        assert req.url.params["viewbox"] == f"{min_lon},{max_lat},{max_lon},{min_lat}"
         assert req.url.params["bounded"] == "1"
         assert req.url.params["countrycodes"] == "it"
         assert req.url.params["format"] == "jsonv2"
@@ -1122,26 +1123,6 @@ class TestMapsServiceFallback:
             assert env.degraded_features == []
             assert ATTRIBUTIONS["google_maps"] in env.attributions
             assert ATTRIBUTIONS["rl_geoportale"] in env.attributions
-
-    @respx.mock
-    async def test_valhalla_single_route(self, http_client: HttpClient) -> None:
-        respx.post("https://valhalla1.openstreetmap.de/route").mock(
-            return_value=httpx.Response(
-                200,
-                json={"trip": {"summary": {"length": 5.33, "time": 1153.0}}},
-            )
-        )
-        client = OsmClient(http_client)
-        leg = await client.route_single(
-            *MILANO_VIA_TORINO,
-            *MILANO_GAE_AULENTI,
-            dest_name="Gae Aulenti",
-            mode="drive",
-        )
-        assert leg.provider == "valhalla"
-        assert leg.distance_m == pytest.approx(5330.0)
-        assert leg.duration_s == pytest.approx(1153.0)
-        assert leg.status == "ok"
 
     def test_maps_package_strict_boundary_no_banned_endpoints_or_cross_imports(self) -> None:
         from pathlib import Path
@@ -2441,13 +2422,13 @@ class TestMapsRound3Regressions:
         assert elev_route.call_count == 3
         assert elev == pytest.approx(121.5)
 
-        # 4. Valhalla /route {"trip": {}} -> NOT cached
-        valhalla_route = respx.post("https://valhalla1.openstreetmap.de/route").mock(
+        # 4. Valhalla /sources_to_targets {"sources_to_targets": [[]]} -> NOT cached
+        valhalla_route = respx.post("https://valhalla1.openstreetmap.de/sources_to_targets").mock(
             side_effect=[
-                httpx.Response(200, json={"trip": {}}),
+                httpx.Response(200, json={"sources_to_targets": [[]]}),
                 httpx.Response(
                     200,
-                    json={"trip": {"summary": {"length": 4.2, "time": 600.0}}},
+                    json={"sources_to_targets": [[{"distance": 4.2, "time": 600.0}]]},
                 ),
             ]
         )
@@ -2462,16 +2443,15 @@ class TestMapsRound3Regressions:
                 json={"code": "Ok", "durations": [[650.0]], "distances": [[4300.0]]},
             )
         )
-        leg1 = await osm_client.route_single(
-            *MILANO_VIA_TORINO, *MILANO_GAE_AULENTI, dest_name="Gae Aulenti", mode="drive"
-        )
-        assert leg1.provider == "fossgis_osrm"
-        leg2 = await osm_client.route_single(
-            *MILANO_VIA_TORINO, *MILANO_GAE_AULENTI, dest_name="Gae Aulenti", mode="drive"
-        )
+        dests = [
+            {"name": "Gae Aulenti", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]}
+        ]
+        m1 = await osm_client.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+        assert m1.provider == "fossgis_osrm"
+        m2 = await osm_client.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
         assert valhalla_route.call_count == 2
-        assert leg2.provider == "valhalla"
-        assert leg2.distance_m == pytest.approx(4200.0)
+        assert m2.provider == "valhalla"
+        assert m2.legs[0].distance_m == pytest.approx(4200.0)
 
 
 # ---------------------------------------------------------------------------
@@ -2932,5 +2912,368 @@ class TestMapsRound4Regressions:
         assert q_low != q_high
         assert "[bbox:" in q_low
         assert "[bbox:" in q_high
+
+
+# ---------------------------------------------------------------------------
+# 11. Round 5 Hardening Regressions (R5T-6, R5T-7, R5T-8, R5D-7, R5T-10)
+# ---------------------------------------------------------------------------
+
+
+class TestMapsRound5Regressions:
+    # --- R5T-6: Operation-specific Google legacy cache validators + get_elevation finiteness ---
+
+    @respx.mock
+    async def test_google_legacy_validators_prevent_malformed_caching_and_elevation_rejects_bool_nonfinite(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            gclient = GoogleMapsClient(hc, settings=settings)
+
+            # 1. Google Geocode: non-list results, empty OK results, missing geometry.location,
+            #    bool lat, ZERO_RESULTS with non-list results -> NONE cached
+            valid_geocode_payload = {
+                "status": "OK",
+                "results": [
+                    {
+                        "formatted_address": "Via Torino 21, Milano",
+                        "geometry": {
+                            "location": {
+                                "lat": MILANO_VIA_TORINO[0],
+                                "lng": MILANO_VIA_TORINO[1],
+                            },
+                            "location_type": "ROOFTOP",
+                        },
+                        "address_components": [
+                            {"long_name": "Milano", "short_name": "Milano", "types": ["locality"]},
+                        ],
+                    }
+                ],
+            }
+            geocode_route = respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "OK", "results": "not-a-list"}),
+                    httpx.Response(200, json={"status": "OK", "results": []}),
+                    httpx.Response(200, json={"status": "OK", "results": [{}]}),
+                    httpx.Response(
+                        200,
+                        json={
+                            "status": "OK",
+                            "results": [{"geometry": {"location": {"lat": True, "lng": 9.18}}}],
+                        },
+                    ),
+                    httpx.Response(200, json={"status": "ZERO_RESULTS", "results": "bad"}),
+                    httpx.Response(200, json=valid_geocode_payload),
+                ]
+            )
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.geocode("Via Torino 21, Milano")
+            assert await gclient.geocode("Via Torino 21, Milano") == []
+            assert await gclient.geocode("Via Torino 21, Milano") == []
+            assert await gclient.geocode("Via Torino 21, Milano") == []
+            assert await gclient.geocode("Via Torino 21, Milano") == []
+            pts = await gclient.geocode("Via Torino 21, Milano")
+            pts_cached = await gclient.geocode("Via Torino 21, Milano")
+            assert geocode_route.call_count == 6
+            assert len(pts) == 1
+            assert pts_cached[0].comune == "Milano"
+
+            # 2. Google Reverse Geocode: non-list results & unparseable geometry -> NOT cached
+            #    (same geocode/json endpoint, so call_count accumulates 6 + 3 = 9)
+            reverse_route = respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "OK", "results": "bad"}),
+                    httpx.Response(200, json={"status": "OK", "results": [{}]}),
+                    httpx.Response(200, json=valid_geocode_payload),
+                ]
+            )
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.reverse_geocode(*MILANO_VIA_TORINO)
+            with pytest.raises(GoogleMapsUnavailableError):
+                await gclient.reverse_geocode(*MILANO_VIA_TORINO)
+            rev = await gclient.reverse_geocode(*MILANO_VIA_TORINO)
+            rev_cached = await gclient.reverse_geocode(*MILANO_VIA_TORINO)
+            assert reverse_route.call_count == 9
+            assert rev.comune == "Milano"
+            assert rev_cached.comune == "Milano"
+
+            # 2b. Google Geocode valid ZERO_RESULTS with list results IS cached
+            respx.get("https://maps.googleapis.com/maps/api/geocode/json").mock(
+                return_value=httpx.Response(200, json={"status": "ZERO_RESULTS", "results": []})
+            )
+            assert await gclient.geocode("Via Inesistente 99999, Milano") == []
+            assert await gclient.geocode("Via Inesistente 99999, Milano") == []
+            assert reverse_route.call_count == 10
+
+            # 3. Google Elevation: empty results, missing elevation, bool, NaN, Inf, ZERO_RESULTS
+            #    -> ALL rejected as GoogleMapsUnavailableError and NONE cached
+            elev_route = respx.get("https://maps.googleapis.com/maps/api/elevation/json").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "OK", "results": []}),
+                    httpx.Response(200, json={"status": "OK", "results": [{}]}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": True}]}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": False}]}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": "NaN"}]}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": "inf"}]}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": "-inf"}]}),
+                    httpx.Response(200, json={"status": "ZERO_RESULTS", "results": []}),
+                    httpx.Response(200, json={"status": "OK", "results": [{"elevation": 122.4}]}),
+                ]
+            )
+            for _ in range(8):
+                with pytest.raises(GoogleMapsUnavailableError):
+                    await gclient.get_elevation(*MILANO_VIA_TORINO)
+            elev = await gclient.get_elevation(*MILANO_VIA_TORINO)
+            elev_cached = await gclient.get_elevation(*MILANO_VIA_TORINO)
+            assert elev_route.call_count == 9
+            assert elev == pytest.approx(122.4)
+            assert elev_cached == pytest.approx(122.4)
+
+            # 4. Google Street View Metadata: OK without pano_id is NOT cached; valid OK IS cached
+            sv_route = respx.get("https://maps.googleapis.com/maps/api/streetview/metadata").mock(
+                side_effect=[
+                    httpx.Response(200, json={"status": "OK"}),
+                    httpx.Response(200, json={"status": "OK", "pano_id": "PANO_VALID"}),
+                ]
+            )
+            sv1 = await gclient.get_street_view_metadata(*MILANO_VIA_TORINO)
+            sv2 = await gclient.get_street_view_metadata(*MILANO_VIA_TORINO)
+            sv3 = await gclient.get_street_view_metadata(*MILANO_VIA_TORINO)
+            assert sv_route.call_count == 2
+            assert sv1["pano_id"] is None
+            assert sv2["pano_id"] == "PANO_VALID"
+            assert sv3["pano_id"] == "PANO_VALID"
+
+    # --- R5T-7: Nominatim viewbox matches LOMBARDIA_BOUNDS / LOMBARDIA_BORDER_BOUNDS ---
+
+    @respx.mock
+    async def test_nominatim_geocode_viewbox_covers_full_lombardia_and_border_bounds(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        captured_viewboxes: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            captured_viewboxes.append(request.url.params["viewbox"])
+            if request.url.params["q"] == "Verona, Italia":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "place_id": 5001,
+                            "lat": "45.4384",
+                            "lon": "10.9916",
+                            "display_name": "Verona, Veneto, Italia",
+                            "address": {"city": "Verona", "state": "Veneto"},
+                        }
+                    ],
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "place_id": 5002,
+                        "lat": "44.5500",
+                        "lon": "9.2000",
+                        "display_name": "Santa Margherita di Staffora, PV, Lombardia",
+                        "address": {"municipality": "Santa Margherita di Staffora", "ISO3166-2-lvl6": "IT-PV"},
+                    }
+                ],
+            )
+
+        respx.get("https://nominatim.openstreetmap.org/search").mock(side_effect=_handler)
+        client = OsmClient(http_client)
+
+        pts_default = await client.geocode("Santa Margherita di Staffora")
+        pts_border = await client.geocode("Verona, Italia", allow_border_override=True)
+
+        min_lat, min_lon, max_lat, max_lon = LOMBARDIA_BOUNDS
+        b_min_lat, b_min_lon, b_max_lat, b_max_lon = LOMBARDIA_BORDER_BOUNDS
+        assert captured_viewboxes == [
+            f"{min_lon},{max_lat},{max_lon},{min_lat}",
+            f"{b_min_lon},{b_max_lat},{b_max_lon},{b_min_lat}",
+        ]
+        assert captured_viewboxes[0] == "8.3,46.8,11.6,44.5"
+        assert captured_viewboxes[1] == "7.0,47.5,13.0,43.5"
+        assert len(pts_default) == 1
+        assert pts_default[0].provincia == "PV"
+        assert len(pts_border) == 1
+        assert pts_border[0].comune == "Verona"
+
+    # --- R5T-8 & R5D-7: route_single pruned, matrix cache validators & finite non-bool floats ---
+
+    @respx.mock
+    async def test_osm_route_single_pruned_and_matrix_validators_reject_truncated_bool_nonfinite(
+        self,
+        http_client: HttpClient,
+    ) -> None:
+        assert not hasattr(OsmClient, "route_single")
+
+        client = OsmClient(http_client)
+        two_dests = [
+            {"name": "Gae Aulenti", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]},
+            {"name": "Centrale", "lat": 45.4859, "lon": 9.2040},
+        ]
+        osrm_url = (
+            "https://routing.openstreetmap.de/routed-car/table/v1/driving/"
+            f"{MILANO_VIA_TORINO[1]:.6f},{MILANO_VIA_TORINO[0]:.6f};"
+            f"{MILANO_GAE_AULENTI[1]:.6f},{MILANO_GAE_AULENTI[0]:.6f};"
+            f"{9.2040:.6f},{45.4859:.6f}"
+        )
+
+        # 1. Valhalla returns [[]] and truncated 1-item row for 2 destinations -> NOT cached,
+        #    falls back to OSRM; OSRM also rejects [[]] & truncated row from cache!
+        valhalla_route = respx.post("https://valhalla1.openstreetmap.de/sources_to_targets").mock(
+            side_effect=[
+                httpx.Response(200, json={"sources_to_targets": [[]]}),
+                httpx.Response(
+                    200,
+                    json={"sources_to_targets": [[{"distance": 3.0, "time": 400.0}]]},
+                ),
+                httpx.Response(
+                    200,
+                    json={
+                        "sources_to_targets": [
+                            [
+                                {"distance": True, "time": 400.0},
+                                {"distance": "NaN", "time": "inf"},
+                            ]
+                        ]
+                    },
+                ),
+            ]
+        )
+        osrm_route = respx.get(osrm_url).mock(
+            side_effect=[
+                httpx.Response(200, json={"code": "Ok", "durations": [[]], "distances": [[]]}),
+                httpx.Response(
+                    200,
+                    json={"code": "Ok", "durations": [[400.0]], "distances": [[3000.0]]},
+                ),
+            ]
+        )
+
+        r1 = await client.commute_matrix(*MILANO_VIA_TORINO, two_dests, mode="drive")
+        assert r1.provider == "fossgis_osrm"
+        assert all(leg.status == "unreachable" for leg in r1.legs)
+
+        r2 = await client.commute_matrix(*MILANO_VIA_TORINO, two_dests, mode="drive")
+        assert r2.provider == "fossgis_osrm"
+        assert r2.legs[0].status == "ok"
+        assert r2.legs[1].status == "unreachable"
+        assert osrm_route.call_count == 2  # Neither [[]] nor truncated row was cached!
+
+        # 3rd call hits Valhalla (truncated responses were NOT cached) and gets bool/NaN/Inf -> unreachable
+        r3 = await client.commute_matrix(*MILANO_VIA_TORINO, two_dests, mode="drive")
+        assert valhalla_route.call_count == 3
+        assert r3.provider == "valhalla"
+        assert [leg.status for leg in r3.legs] == ["unreachable", "unreachable"]
+        assert all(leg.distance_m is None and leg.duration_s is None for leg in r3.legs)
+
+        # 2. FOSSGIS OSRM also rejects bool/NaN/Inf as unreachable (walk mode -> fresh cache key)
+        osrm_walk_url = (
+            "https://routing.openstreetmap.de/routed-foot/table/v1/foot/"
+            f"{MILANO_VIA_TORINO[1]:.6f},{MILANO_VIA_TORINO[0]:.6f};"
+            f"{MILANO_GAE_AULENTI[1]:.6f},{MILANO_GAE_AULENTI[0]:.6f};"
+            f"{9.2040:.6f},{45.4859:.6f}"
+        )
+        respx.post("https://valhalla1.openstreetmap.de/sources_to_targets").mock(
+            return_value=httpx.Response(503, json={"error": "down"})
+        )
+        respx.get(osrm_walk_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "code": "Ok",
+                    "durations": [[True, "inf"]],
+                    "distances": [[100.0, "NaN"]],
+                },
+            )
+        )
+        r_walk = await client.commute_matrix(*MILANO_VIA_TORINO, two_dests, mode="walk")
+        assert r_walk.provider == "fossgis_osrm"
+        assert [leg.status for leg in r_walk.legs] == ["unreachable", "unreachable"]
+        assert all(leg.distance_m is None and leg.duration_s is None for leg in r_walk.legs)
+
+    # --- R5T-10: Google proto3 zero-distance omission & Open-Meteo solar alignment/finiteness ---
+
+    @respx.mock
+    async def test_google_commute_matrix_zero_distance_omission_and_open_meteo_solar_alignment(
+        self,
+        test_settings: Settings,
+        db: Database,
+    ) -> None:
+        settings = _google_settings(test_settings)
+        async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+            gclient = GoogleMapsClient(hc, settings=settings)
+            respx.post("https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix").mock(
+                return_value=httpx.Response(
+                    200,
+                    json=[
+                        # Dest 0: identical origin==dest; proto3 omits distanceMeters=0
+                        {
+                            "status": {},
+                            "condition": "ROUTE_EXISTS",
+                            "duration": "0s",
+                            "staticDuration": "0s",
+                        },
+                        # Dest 1: non-zero duration with missing distanceMeters -> stays None
+                        {
+                            "destinationIndex": 1,
+                            "status": {},
+                            "condition": "ROUTE_EXISTS",
+                            "duration": "120s",
+                        },
+                        # Dest 2: duration=0s but bogus bool distanceMeters -> stays None
+                        {
+                            "destinationIndex": 2,
+                            "status": {},
+                            "condition": "ROUTE_EXISTS",
+                            "distanceMeters": True,
+                            "duration": "0s",
+                        },
+                    ],
+                )
+            )
+            dests = [
+                {"name": "SamePoint", "lat": MILANO_VIA_TORINO[0], "lon": MILANO_VIA_TORINO[1]},
+                {"name": "Gae", "lat": MILANO_GAE_AULENTI[0], "lon": MILANO_GAE_AULENTI[1]},
+                {"name": "BogusDist", "lat": 45.4859, "lon": 9.2040},
+            ]
+            matrix = await gclient.commute_matrix(*MILANO_VIA_TORINO, dests, mode="drive")
+            assert len(matrix.legs) == 3
+            assert matrix.legs[0].status == "ok"
+            assert matrix.legs[0].duration_s == pytest.approx(0.0)
+            assert matrix.legs[0].distance_m == pytest.approx(0.0)
+            assert matrix.legs[1].status == "ok"
+            assert matrix.legs[1].distance_m is None
+            assert matrix.legs[2].status == "ok"
+            assert matrix.legs[2].distance_m is None
+
+            # Open-Meteo get_solar: rejects bool/NaN/Inf and preserves None placeholders aligned with dates
+            om_client = OpenMeteoClient(hc)
+            respx.get("https://api.open-meteo.com/v1/forecast").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "daily": {
+                            "time": ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"],
+                            "sunshine_duration": [14400.0, None, True, "NaN"],
+                            "shortwave_radiation_sum": [10.0, "inf", False, 14.0],
+                        }
+                    },
+                )
+            )
+            solar = await om_client.get_solar(*MILANO_VIA_TORINO, forecast_days=4)
+            assert solar["dates"] == ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"]
+            assert solar["daily_sunshine_hours"] == [4.0, None, None, None]
+            assert solar["daily_shortwave_radiation_mj_m2"] == [10.0, None, None, 14.0]
+            assert len(solar["daily_sunshine_hours"]) == len(solar["dates"])
+            assert len(solar["daily_shortwave_radiation_mj_m2"]) == len(solar["dates"])
+            assert solar["avg_sunshine_hours_day"] == pytest.approx(4.0)
+            assert solar["avg_shortwave_radiation_mj_m2_day"] == pytest.approx(12.0)
+
 
 

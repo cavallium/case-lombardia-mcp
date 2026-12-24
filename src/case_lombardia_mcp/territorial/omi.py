@@ -10,8 +10,10 @@ import logging
 import math
 import re
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from bs4 import BeautifulSoup
 
@@ -27,11 +29,16 @@ from case_lombardia_mcp.lombardia import (
     LOMBARDIA_PROVINCE_CODES,
     OMI_PROVINCE_CODES,
     candidate_omi_provinces,
+    lookup_lombardia_comune,
     normalize_province_code,
     to_omi_province,
 )
 from case_lombardia_mcp.models import ContractType, OmiBand, OmiValuation
-from case_lombardia_mcp.shared_utils import normalize_istat_code, validate_positive_float
+from case_lombardia_mcp.shared_utils import (
+    fold_italian,
+    normalize_istat_code,
+    validate_positive_float,
+)
 from case_lombardia_mcp.territorial.catasto import CatastoService
 
 logger = logging.getLogger(__name__)
@@ -53,6 +60,11 @@ ADE_GEOPOI_REFERER = "https://www1.agenziaentrate.gov.it/servizi/geopoi_omi/inde
 
 DEFAULT_SEMESTRE = "20261"
 OMI_META_TTL_DAYS = 30
+_SEMESTRE_MIN_YEAR = 1990
+_SEMESTRE_MAX_YEAR = 2100
+
+_SEMESTRE_RE = re.compile(r"^(\d{4})[/-]?([12])$")
+_CODICE_CATASTALE_RE = re.compile(r"^[A-Z]\d{3}$")
 
 _DEST_TO_GEOPOI: dict[str, str] = {
     "residenziale": "R",
@@ -66,9 +78,134 @@ _GEOPOI_TO_DEST: dict[str, str] = {
     "T": "Terziaria",
     "P": "Produttiva",
 }
+_DEST_ALIASES: dict[str, str] = {
+    "residenziale": "Residenziale",
+    "residenziali": "Residenziale",
+    "r": "Residenziale",
+    "abitazioni": "Residenziale",
+    "abitativa": "Residenziale",
+    "abitativo": "Residenziale",
+    "box": "Residenziale",
+    "box/posti auto": "Residenziale",
+    "posti auto": "Residenziale",
+    "autorimesse": "Residenziale",
+    "autorimessa": "Residenziale",
+    "commerciale": "Commerciale",
+    "commerciali": "Commerciale",
+    "c": "Commerciale",
+    "negozi": "Commerciale",
+    "terziaria": "Terziaria",
+    "terziario": "Terziaria",
+    "terziarie": "Terziaria",
+    "terziari": "Terziaria",
+    "t": "Terziaria",
+    "uffici": "Terziaria",
+    "ufficio": "Terziaria",
+    "produttiva": "Produttiva",
+    "produttivo": "Produttiva",
+    "produttive": "Produttiva",
+    "produttivi": "Produttiva",
+    "p": "Produttiva",
+    "industriale": "Produttiva",
+    "industriali": "Produttiva",
+    "capannoni": "Produttiva",
+    "laboratori": "Produttiva",
+}
 
 _RANGE_RE = re.compile(r"([\d.,]+)\s*[-–—]\s*([\d.,]+)")
 _IT_THOUSANDS_RE = re.compile(r"^-?[1-9]\d{0,2}(?:\.\d{3})+$")
+
+
+def _normalize_semestre(raw: str | None) -> str | None:
+    """Validate and normalize an OMI semestre to 'YYYY1'/'YYYY2' (accepting YYYY/[12], YYYY-[12])."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    m = _SEMESTRE_RE.fullmatch(s)
+    if not m:
+        raise ValueError(
+            f"Invalid OMI semestre {raw!r}; expected YYYY1 or YYYY2 (e.g. '20261' or '2026/1')."
+        )
+    year = int(m.group(1))
+    half = m.group(2)
+    if not (_SEMESTRE_MIN_YEAR <= year <= _SEMESTRE_MAX_YEAR):
+        raise ValueError(
+            f"Invalid OMI semestre {raw!r}; year must be between {_SEMESTRE_MIN_YEAR} and {_SEMESTRE_MAX_YEAR}."
+        )
+    return f"{year}{half}"
+
+
+def _semestre_sort_key(raw: str) -> tuple[int, int, int, str]:
+    """Return numeric sort key `(is_valid, year, half, canonical)` ranking malformed strings below valid ones."""
+    try:
+        norm = _normalize_semestre(raw)
+    except ValueError:
+        norm = None
+    if norm is not None:
+        return (1, int(norm[:4]), int(norm[4]), norm)
+    return (0, 0, 0, raw)
+
+
+def _validate_codice_catastale(raw: str | None) -> str | None:
+    """Validate an Italian 4-character Belfiore/cadastral code (`^[A-Z]\\d{3}$`)."""
+    if raw is None:
+        return None
+    s = raw.strip().upper()
+    if not s:
+        return None
+    if not _CODICE_CATASTALE_RE.fullmatch(s):
+        raise ValueError(
+            f"Invalid codice_catastale {raw!r}; expected 4-char Belfiore code like 'F205'."
+        )
+    return s
+
+
+def _normalize_destinazione(raw: str | None) -> str:
+    """Normalize Italian OMI destinazione aliases to canonical OMI sector; raise ValueError on unknown."""
+    if raw is None:
+        return "Residenziale"
+    folded = fold_italian(raw)
+    if not folded:
+        return "Residenziale"
+    key = re.sub(r"\s*/\s*", "/", folded)
+    canonical = _DEST_ALIASES.get(key)
+    if canonical is None:
+        raise ValueError(
+            f"Unknown OMI destinazione {raw!r}; expected one of: "
+            "Residenziale, Commerciale, Terziaria, Produttiva (or Italian alias)."
+        )
+    return canonical
+
+
+def _canonical_dest_or_folded(raw: Any) -> str:
+    """Best-effort canonical destinazione for comparing stored DB/band values against canonical targets."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        return _normalize_destinazione(s).lower()
+    except ValueError:
+        return fold_italian(s)
+
+
+@dataclass
+class _OmiResolutionState:
+    """Mutable working state shared across OMI lookup branches in `OmiService.get_valuation`."""
+
+    active_sem: str
+    cod_cat: str | None
+    comune: str | None
+    provincia: str | None
+    prov_omi: str | None
+    codice_istat: str | None
+    zona: str | None
+    fascia: str | None
+    descrizione_zona: str | None
+    link_zona: str | None
+    match_method: str
+    bands: list[OmiBand]
 
 
 def _parse_it_float(raw: Any) -> float | None:
@@ -128,13 +265,24 @@ def _hydrate_omi_metadata_from_row(
 def _filter_latest_semestre(
     rows: list[dict[str, Any]],
 ) -> tuple[str | None, list[dict[str, Any]]]:
-    """Select only rows belonging to the newest semestre so multiple semesters are never mixed."""
+    """Select only rows belonging to the newest semestre, sorted numerically by (year, half)."""
     if not rows:
         return None, []
-    semestres = [str(r["semestre"]).strip() for r in rows if r.get("semestre")]
+    semestres = [
+        str(r["semestre"]).strip()
+        for r in rows
+        if r.get("semestre") and str(r["semestre"]).strip()
+    ]
     if not semestres:
         return None, rows
-    active_sem = max(semestres)
+    best_key = max(_semestre_sort_key(s) for s in semestres)
+    active_sem = best_key[3]
+    if best_key[0] == 1:
+        return active_sem, [
+            r
+            for r in rows
+            if _semestre_sort_key(str(r.get("semestre") or "").strip())[:3] == best_key[:3]
+        ]
     return active_sem, [r for r in rows if str(r.get("semestre") or "").strip() == active_sem]
 
 
@@ -156,10 +304,10 @@ def _is_stato_prevalente(raw_stato: str) -> bool:
 
 
 def _has_requested_destinazione(rows: list[dict[str, Any]], destinazione: str | None) -> bool:
-    dest_low = destinazione.strip().lower() if destinazione else ""
-    if not dest_low:
+    if not destinazione or not destinazione.strip():
         return bool(rows)
-    return any(str(r.get("destinazione") or "").strip().lower() == dest_low for r in rows)
+    dest_low = _normalize_destinazione(destinazione).lower()
+    return any(_canonical_dest_or_folded(r.get("destinazione")) == dest_low for r in rows)
 
 
 def _compute_fairness(
@@ -213,9 +361,9 @@ def _compute_fairness(
     if not valid:
         return asking_per_sqm, None, None, None
 
-    dest_low = destinazione.strip().lower() if destinazione else ""
-    if dest_low:
-        dest_matches = [b for b in valid if b.destinazione.strip().lower() == dest_low]
+    if destinazione and destinazione.strip():
+        dest_low = _normalize_destinazione(destinazione).lower()
+        dest_matches = [b for b in valid if _canonical_dest_or_folded(b.destinazione) == dest_low]
         if not dest_matches:
             return asking_per_sqm, None, None, None
         pool = dest_matches
@@ -387,9 +535,18 @@ class OmiService:
         try:
             stato = await self.http.get_json(OMI_PORTALE_STATO_URL, allow_text_plain_json=True)
             if isinstance(stato, dict):
-                sem = stato.get("ultimo_semestre_pubblicato")
-                if sem:
-                    return str(sem).strip()
+                raw_sem = stato.get("ultimo_semestre_pubblicato")
+                if raw_sem is not None:
+                    try:
+                        norm_sem = _normalize_semestre(str(raw_sem))
+                    except ValueError:
+                        logger.warning(
+                            "Ignoring malformed ultimo_semestre_pubblicato from stato.json: %r",
+                            raw_sem,
+                        )
+                        norm_sem = None
+                    if norm_sem:
+                        return norm_sem
         except RedactedHttpError as exc:
             logger.debug("omi-portale stato.json unavailable: %s", exc)
         return DEFAULT_SEMESTRE
@@ -406,7 +563,7 @@ class OmiService:
         overwrite `dataset_meta['omi_quotations']` (reserved strictly for the latest semester).
         Returns (semestre, mirror_ok).
         """
-        req_sem = semestre.strip() if semestre and semestre.strip() else None
+        req_sem = _normalize_semestre(semestre)
         async with self.db.dataset_lock("omi_quotations"):
             latest_meta = await self.db.get_dataset_meta("omi_quotations")
             count = await self.db.count_omi_quotations()
@@ -437,7 +594,7 @@ class OmiService:
                 target_sem = req_sem
                 is_latest = req_sem == latest_sem
 
-            url = OMI_PORTALE_QUOT_URL_TMPL.format(sem=target_sem)
+            url = OMI_PORTALE_QUOT_URL_TMPL.format(sem=quote(target_sem, safe=""))
             try:
                 raw_gz = await self.http.get_bytes(url)
                 csv_text = gzip.decompress(raw_gz).decode("utf-8-sig", errors="replace")
@@ -693,6 +850,41 @@ class OmiService:
                 return cand
         return ""
 
+    async def _resolve_codcom_by_comune(
+        self,
+        comune: str,
+        *,
+        provincia: str | None = None,
+    ) -> str | None:
+        """Resolve a municipality name to its 4-char Belfiore code from DB quotations, disambiguating by provincia."""
+        q_by_name = await self.db.query_omi_quotations(comune=comune)
+        if not q_by_name:
+            return None
+        prov_norm = normalize_province_code(provincia)
+        if prov_norm:
+            matched_row = next(
+                (
+                    r
+                    for r in q_by_name
+                    if str(r.get("provincia") or "").strip().upper() == prov_norm
+                ),
+                None,
+            )
+            if matched_row is None and prov_norm in LOMBARDIA_PROVINCE_CODES:
+                omi_prov = to_omi_province(prov_norm)
+                if omi_prov != prov_norm:
+                    matched_row = next(
+                        (
+                            r
+                            for r in q_by_name
+                            if str(r.get("provincia") or "").strip().upper() == omi_prov
+                        ),
+                        None,
+                    )
+            if matched_row is not None:
+                return str(matched_row["codice_catastale"]).upper()
+        return str(q_by_name[0]["codice_catastale"]).upper()
+
     async def _fetch_ade_geopoi_omi(
         self,
         codcom: str,
@@ -701,14 +893,24 @@ class OmiService:
         semestre: str | None = None,
         destinazione: str = "Residenziale",
         comune_name: str | None = None,
+        provincia: str | None = None,
         max_zones_if_municipality: int = 3,
     ) -> tuple[str, list[dict[str, Any]], list[OmiBand]]:
         """Query live official AdE geopoi_omi endpoints (with required Referer header).
 
         Returns (resolved_semestre, matched_zone_metas, bands).
         """
+        codcom_up = _validate_codice_catastale(codcom)
+        if codcom_up is None:
+            raise ValueError(
+                f"Invalid codice_catastale {codcom!r}; expected 4-char Belfiore code like 'F205'."
+            )
+        norm_dest = _normalize_destinazione(destinazione)
+        dest_code = _DEST_TO_GEOPOI[norm_dest.lower()]
+        dest_label = _GEOPOI_TO_DEST[dest_code]
+
         headers = {"Referer": ADE_GEOPOI_REFERER}
-        sem = semestre
+        sem = _normalize_semestre(semestre)
         if not sem:
             try:
                 sems = await self.http.get_json(
@@ -718,39 +920,56 @@ class OmiService:
                     allow_text_plain_json=True,
                 )
                 if isinstance(sems, list) and sems and isinstance(sems[0], dict):
-                    sem = str(sems[0].get("SEMESTRE") or DEFAULT_SEMESTRE).strip()
+                    raw_sem = sems[0].get("SEMESTRE")
+                    if raw_sem is not None:
+                        try:
+                            sem = _normalize_semestre(str(raw_sem))
+                        except ValueError:
+                            sem = None
             except RedactedHttpError:
-                sem = DEFAULT_SEMESTRE
+                sem = None
         sem = sem or DEFAULT_SEMESTRE
 
         try:
             zone_list = await self.http.get_json(
                 f"{ADE_GEOPOI_BASE}/zoneomi.php",
-                params={"richiesta": "3", "codcom": codcom.upper()},
+                params={"richiesta": "3", "codcom": codcom_up},
                 headers=headers,
                 allow_text_plain_json=True,
             )
         except RedactedHttpError as exc:
-            logger.warning("AdE geopoi_omi zoneomi.php failed for %s: %s", codcom, exc)
+            logger.warning("AdE geopoi_omi zoneomi.php failed for %s: %s", codcom_up, exc)
             return sem, [], []
 
         if not isinstance(zone_list, list) or not zone_list:
             return sem, [], []
 
+        dict_zones = [z for z in zone_list if isinstance(z, dict)]
+        if not dict_zones:
+            return sem, [], []
+
         if zona:
             z_up = zona.strip().upper()
-            chosen = [z for z in zone_list if str(z.get("ZONA") or "").strip().upper() == z_up]
+            chosen = [z for z in dict_zones if str(z.get("ZONA") or "").strip().upper() == z_up]
         else:
-            chosen = zone_list[:max_zones_if_municipality]
-
-        dest_code = _DEST_TO_GEOPOI.get(destinazione.strip().lower(), "R")
-        dest_label = _GEOPOI_TO_DEST[dest_code]
+            chosen = dict_zones[:max_zones_if_municipality]
 
         resolved_comune_str = await self._resolve_comune_name_for_codcom(
-            codcom,
+            codcom_up,
             comune_name=comune_name,
             zona=zona,
         )
+        comune_meta = (
+            lookup_lombardia_comune(resolved_comune_str, provincia=provincia)
+            if resolved_comune_str
+            else None
+        )
+        if comune_meta is None and resolved_comune_str and provincia:
+            comune_meta = lookup_lombardia_comune(resolved_comune_str)
+
+        caller_prov = normalize_province_code(provincia)
+        if caller_prov not in LOMBARDIA_PROVINCE_CODES:
+            caller_prov = None
 
         all_bands: list[OmiBand] = []
         rows_to_cache: list[dict[str, Any]] = []
@@ -765,25 +984,38 @@ class OmiService:
 
             stampa_url = (
                 f"{ADE_GEOPOI_BASE}/stampaomi.php?"
-                f"{codcom.upper()}/{link_zona}/{sem}/{dest_code}/{z_code}/0/0"
+                f"{quote(codcom_up, safe='')}/{quote(link_zona, safe='')}/"
+                f"{quote(sem, safe='')}/{quote(dest_code, safe='')}/{quote(z_code, safe='')}/0/0"
             )
             try:
                 html = await self.http.get_text(stampa_url, headers=headers)
             except RedactedHttpError as exc:
-                logger.warning("AdE geopoi_omi stampaomi.php failed for %s/%s: %s", codcom, z_code, exc)
+                logger.warning(
+                    "AdE geopoi_omi stampaomi.php failed for %s/%s: %s", codcom_up, z_code, exc
+                )
                 continue
 
             parsed_bands = parse_stampaomi_html(html, destinazione=dest_label)
             all_bands.extend(parsed_bands)
-            prov_guess = link_zona[:2].upper() if len(link_zona) >= 2 and link_zona[:2].isalpha() else "MI"
+            if comune_meta is not None:
+                cache_prov, cache_istat = comune_meta
+            else:
+                prov_guess = (
+                    link_zona[:2].upper()
+                    if len(link_zona) >= 2 and link_zona[:2].isalpha()
+                    else "MI"
+                )
+                cache_prov = caller_prov or prov_guess
+                cache_istat = None
+
             for b in parsed_bands:
                 rows_to_cache.append(
                     {
                         "semestre": sem,
-                        "codice_catastale": codcom.upper(),
-                        "codice_istat": None,
+                        "codice_catastale": codcom_up,
+                        "codice_istat": cache_istat,
                         "comune": resolved_comune_str,
-                        "provincia": prov_guess,
+                        "provincia": cache_prov,
                         "zona": z_code,
                         "link_zona": link_zona,
                         "fascia": fascia,
@@ -805,6 +1037,127 @@ class OmiService:
             await self.db.upsert_omi_quotations(rows_to_cache)
 
         return sem, chosen, all_bands
+
+    async def _resolve_quotations_with_geopoi_fallback(
+        self,
+        *,
+        state: _OmiResolutionState,
+        q_rows: list[dict[str, Any]],
+        req_sem: str | None,
+        quot_ok: bool,
+        destinazione: str,
+        include_zone_fields: bool,
+        update_prov_omi: bool,
+        db_match_method: str | None = None,
+        geopoi_match_method: str | None = None,
+        apply_first_chosen_zone: bool = False,
+    ) -> _OmiResolutionState:
+        """Resolve quotations from DB rows with live AdE GeoPOI fallback when missing or incomplete."""
+        sem_pick, filtered_rows = _filter_latest_semestre(q_rows)
+        needs_geopoi = not filtered_rows or (
+            not quot_ok
+            and bool(destinazione)
+            and not _has_requested_destinazione(filtered_rows, destinazione)
+        )
+
+        def _hydrate_from_row(row: dict[str, Any], *, with_zone_fields: bool) -> None:
+            (
+                state.comune,
+                state.provincia,
+                state.prov_omi,
+                state.codice_istat,
+                state.fascia,
+                state.descrizione_zona,
+                state.link_zona,
+            ) = _hydrate_omi_metadata_from_row(
+                row,
+                comune=state.comune,
+                provincia=state.provincia,
+                prov_omi=state.prov_omi,
+                codice_istat=state.codice_istat,
+                fascia=state.fascia,
+                descrizione=state.descrizione_zona,
+                link_zona=state.link_zona,
+                include_zone_fields=with_zone_fields,
+                update_prov_omi=update_prov_omi,
+            )
+
+        def _apply_db_rows(rows: list[dict[str, Any]]) -> None:
+            first = rows[0]
+            state.active_sem = sem_pick or str(first["semestre"])
+            if not state.cod_cat and first.get("codice_catastale"):
+                state.cod_cat = str(first["codice_catastale"]).upper()
+            _hydrate_from_row(first, with_zone_fields=include_zone_fields)
+            state.bands = [_row_to_band(r) for r in rows]
+            if db_match_method is not None:
+                state.match_method = db_match_method
+
+        def _apply_chosen_zone(chosen_z: list[dict[str, Any]]) -> None:
+            if apply_first_chosen_zone and chosen_z:
+                state.fascia = chosen_z[0].get("FASCIA") or state.fascia
+                state.descrizione_zona = chosen_z[0].get("DIZIONE") or state.descrizione_zona
+                state.link_zona = chosen_z[0].get("LINK_ZONA") or state.link_zona
+            elif len(chosen_z) == 1:
+                state.zona = str(chosen_z[0].get("ZONA") or "").upper() or state.zona
+                state.fascia = chosen_z[0].get("FASCIA") or state.fascia
+                state.descrizione_zona = chosen_z[0].get("DIZIONE") or state.descrizione_zona
+                state.link_zona = chosen_z[0].get("LINK_ZONA") or state.link_zona
+
+        effective_cod_cat = state.cod_cat or (
+            str(filtered_rows[0]["codice_catastale"]).upper() if filtered_rows else None
+        )
+        if not effective_cod_cat and state.comune:
+            effective_cod_cat = await self._resolve_codcom_by_comune(
+                state.comune,
+                provincia=state.provincia,
+            )
+
+        if needs_geopoi and effective_cod_cat:
+            state.cod_cat = effective_cod_cat
+            live_sem, chosen_z, live_bands = await self._fetch_ade_geopoi_omi(
+                effective_cod_cat,
+                zona=state.zona,
+                semestre=req_sem,
+                destinazione=destinazione,
+                comune_name=state.comune,
+                provincia=state.provincia,
+            )
+            if live_bands:
+                state.active_sem = live_sem
+                state.bands = live_bands
+                if geopoi_match_method is not None:
+                    state.match_method = geopoi_match_method
+                if filtered_rows:
+                    _hydrate_from_row(filtered_rows[0], with_zone_fields=False)
+                _apply_chosen_zone(chosen_z)
+                if state.comune and (state.provincia is None or state.codice_istat is None):
+                    comune_meta = lookup_lombardia_comune(state.comune, provincia=state.provincia)
+                    if comune_meta is None and state.provincia:
+                        comune_meta = lookup_lombardia_comune(state.comune)
+                    if comune_meta is not None:
+                        true_prov, true_istat = comune_meta
+                        if state.provincia is None:
+                            state.provincia = true_prov
+                        if state.codice_istat is None:
+                            state.codice_istat = true_istat
+                        if (
+                            update_prov_omi
+                            and state.prov_omi is None
+                            and state.provincia in LOMBARDIA_PROVINCE_CODES
+                        ):
+                            state.prov_omi = to_omi_province(state.provincia)
+            elif filtered_rows:
+                _apply_db_rows(filtered_rows)
+            else:
+                state.active_sem = live_sem
+                state.bands = []
+                if geopoi_match_method is not None:
+                    state.match_method = geopoi_match_method
+                _apply_chosen_zone(chosen_z)
+        elif filtered_rows:
+            _apply_db_rows(filtered_rows)
+
+        return state
 
     async def get_valuation(
         self,
@@ -830,11 +1183,9 @@ class OmiService:
             asking_price_eur = validate_positive_float("asking_price_eur", asking_price_eur)
         if sqm is not None:
             sqm = validate_positive_float("sqm", sqm)
-        cod_cat = (
-            codice_catastale.strip().upper()
-            if codice_catastale and codice_catastale.strip()
-            else None
-        )
+        cod_cat = _validate_codice_catastale(codice_catastale)
+        req_sem = _normalize_semestre(semestre)
+        norm_dest = _normalize_destinazione(destinazione)
         resolved_zona = zona.strip().upper() if zona and zona.strip() else None
         resolved_comune = comune.strip() if comune and comune.strip() else None
         resolved_prov = normalize_province_code(provincia)
@@ -846,34 +1197,42 @@ class OmiService:
 
         if lat is None and not resolved_comune and not cod_cat:
             raise ValueError("Provide (lat, lon) or comune or codice_catastale for OMI lookup.")
-        if contract_type not in ("sale", "rent"):
+        raw_contract: Any = contract_type
+        if raw_contract not in ("sale", "rent"):
             raise ValueError(f"Invalid contract_type {contract_type!r}; expected 'sale' or 'rent'")
 
         degraded: list[str] = []
         attributions: list[str] = [ATTRIBUTIONS["ade_omi"]]
 
-        req_sem = semestre.strip() if semestre and semestre.strip() else None
         active_sem, quot_ok = await self.ensure_quotations_loaded(req_sem)
         if quot_ok:
             attributions.append(ATTRIBUTIONS["omi_portale"])
 
-        matched_zone: dict[str, Any] | None = None
-        match_method = "comune_lookup"
-        resolved_fascia: str | None = None
-        resolved_desc: str | None = None
-        resolved_link: str | None = None
-        resolved_istat: str | None = None
-        bands: list[OmiBand] = []
+        state = _OmiResolutionState(
+            active_sem=active_sem,
+            cod_cat=cod_cat,
+            comune=resolved_comune,
+            provincia=resolved_prov,
+            prov_omi=resolved_prov_omi,
+            codice_istat=None,
+            zona=resolved_zona,
+            fascia=None,
+            descrizione_zona=None,
+            link_zona=None,
+            match_method="comune_lookup",
+            bands=[],
+        )
 
         if lat is not None and lon is not None:
             lat, lon = validate_lombardia_coords(
                 lat, lon, allow_border_override=allow_border_override
             )
+            matched_zone: dict[str, Any] | None = None
             candidates = candidate_omi_provinces(lat, lon)
             loaded_ok: dict[str, bool] = {}
             for cand_prov in candidates:
                 loaded_ok[cand_prov] = await self.ensure_province_zones_loaded(
-                    cand_prov, active_sem
+                    cand_prov, state.active_sem
                 )
                 matched_zone = await self._match_zone_in_db(lat, lon)
                 if matched_zone is not None:
@@ -888,12 +1247,12 @@ class OmiService:
                     and (mi_meta is None or ckan_meta["updated_at"] >= mi_meta["updated_at"])
                 )
                 if is_ckan_zone:
-                    match_method = "milano_ckan_polygon"
+                    state.match_method = "milano_ckan_polygon"
                     degraded.append("omi_milano_ckan_fallback")
                     if ATTRIBUTIONS["milano_ckan"] not in attributions:
                         attributions.append(ATTRIBUTIONS["milano_ckan"])
                 else:
-                    match_method = "polygon"
+                    state.match_method = "polygon"
                     if ATTRIBUTIONS["omi_portale"] not in attributions:
                         attributions.append(ATTRIBUTIONS["omi_portale"])
             else:
@@ -904,142 +1263,55 @@ class OmiService:
                 if (
                     in_milano_bbox
                     and not loaded_ok.get("MI", False)
-                    and await self._load_milano_ckan_zones(active_sem)
+                    and await self._load_milano_ckan_zones(state.active_sem)
                 ):
                     matched_zone = await self._match_zone_in_db(lat, lon)
                     if matched_zone is not None:
-                        match_method = "milano_ckan_polygon"
+                        state.match_method = "milano_ckan_polygon"
                         degraded.append("omi_milano_ckan_fallback")
                         if ATTRIBUTIONS["milano_ckan"] not in attributions:
                             attributions.append(ATTRIBUTIONS["milano_ckan"])
 
             if matched_zone is not None:
-                cod_cat = str(matched_zone["codice_catastale"]).upper()
-                resolved_zona = str(matched_zone["zona"]).upper()
-                resolved_prov_omi = str(matched_zone["prov_omi"]).upper()
-                resolved_comune = matched_zone.get("comune") or resolved_comune
-                resolved_fascia = matched_zone.get("fascia")
-                resolved_desc = matched_zone.get("descrizione")
-                resolved_link = matched_zone.get("link_zona")
+                state.cod_cat = str(matched_zone["codice_catastale"]).upper()
+                state.zona = str(matched_zone["zona"]).upper()
+                state.prov_omi = str(matched_zone["prov_omi"]).upper()
+                state.comune = matched_zone.get("comune") or state.comune
+                state.fascia = matched_zone.get("fascia")
+                state.descrizione_zona = matched_zone.get("descrizione")
+                state.link_zona = matched_zone.get("link_zona")
 
                 q_rows = await self.db.query_omi_quotations(
-                    codice_catastale=cod_cat,
-                    zona=resolved_zona,
-                    semestre=active_sem,
+                    codice_catastale=state.cod_cat,
+                    zona=state.zona,
+                    semestre=state.active_sem,
                 )
                 if not q_rows and req_sem is None:
                     q_rows = await self.db.query_omi_quotations(
-                        codice_catastale=cod_cat,
-                        zona=resolved_zona,
+                        codice_catastale=state.cod_cat,
+                        zona=state.zona,
                     )
-                sem_pick, q_rows = _filter_latest_semestre(q_rows)
-                needs_geopoi = not q_rows or (
-                    not quot_ok
-                    and bool(destinazione and destinazione.strip())
-                    and not _has_requested_destinazione(q_rows, destinazione)
+                await self._resolve_quotations_with_geopoi_fallback(
+                    state=state,
+                    q_rows=q_rows,
+                    req_sem=req_sem,
+                    quot_ok=quot_ok,
+                    destinazione=norm_dest,
+                    include_zone_fields=True,
+                    update_prov_omi=False,
+                    apply_first_chosen_zone=True,
                 )
-                if not needs_geopoi:
-                    first = q_rows[0]
-                    active_sem = sem_pick or str(first["semestre"])
-                    (
-                        resolved_comune,
-                        resolved_prov,
-                        resolved_prov_omi,
-                        resolved_istat,
-                        resolved_fascia,
-                        resolved_desc,
-                        resolved_link,
-                    ) = _hydrate_omi_metadata_from_row(
-                        first,
-                        comune=resolved_comune,
-                        provincia=resolved_prov,
-                        prov_omi=resolved_prov_omi,
-                        codice_istat=resolved_istat,
-                        fascia=resolved_fascia,
-                        descrizione=resolved_desc,
-                        link_zona=resolved_link,
-                        include_zone_fields=True,
-                        update_prov_omi=False,
-                    )
-                    bands = [_row_to_band(r) for r in q_rows]
-                else:
-                    # Polygon matched, but quotations mirror failed (or requested destinazione absent)
-                    live_sem, chosen_z, live_bands = await self._fetch_ade_geopoi_omi(
-                        cod_cat,
-                        zona=resolved_zona,
-                        semestre=req_sem,
-                        destinazione=destinazione,
-                        comune_name=resolved_comune,
-                    )
-                    if live_bands:
-                        active_sem = live_sem
-                        bands = live_bands
-                        if q_rows:
-                            (
-                                resolved_comune,
-                                resolved_prov,
-                                resolved_prov_omi,
-                                resolved_istat,
-                                resolved_fascia,
-                                resolved_desc,
-                                resolved_link,
-                            ) = _hydrate_omi_metadata_from_row(
-                                q_rows[0],
-                                comune=resolved_comune,
-                                provincia=resolved_prov,
-                                prov_omi=resolved_prov_omi,
-                                codice_istat=resolved_istat,
-                                fascia=resolved_fascia,
-                                descrizione=resolved_desc,
-                                link_zona=resolved_link,
-                                include_zone_fields=False,
-                                update_prov_omi=False,
-                            )
-                        if chosen_z:
-                            resolved_fascia = chosen_z[0].get("FASCIA") or resolved_fascia
-                            resolved_desc = chosen_z[0].get("DIZIONE") or resolved_desc
-                            resolved_link = chosen_z[0].get("LINK_ZONA") or resolved_link
-                    elif q_rows:
-                        first = q_rows[0]
-                        active_sem = sem_pick or str(first["semestre"])
-                        (
-                            resolved_comune,
-                            resolved_prov,
-                            resolved_prov_omi,
-                            resolved_istat,
-                            resolved_fascia,
-                            resolved_desc,
-                            resolved_link,
-                        ) = _hydrate_omi_metadata_from_row(
-                            first,
-                            comune=resolved_comune,
-                            provincia=resolved_prov,
-                            prov_omi=resolved_prov_omi,
-                            codice_istat=resolved_istat,
-                            fascia=resolved_fascia,
-                            descrizione=resolved_desc,
-                            link_zona=resolved_link,
-                            include_zone_fields=True,
-                            update_prov_omi=False,
-                        )
-                        bands = [_row_to_band(r) for r in q_rows]
-                    else:
-                        active_sem = live_sem
-                        bands = live_bands
-                        if chosen_z:
-                            resolved_fascia = chosen_z[0].get("FASCIA") or resolved_fascia
-                            resolved_desc = chosen_z[0].get("DIZIONE") or resolved_desc
-                            resolved_link = chosen_z[0].get("LINK_ZONA") or resolved_link
             else:
-                # Fallback (b): Polygon lookup failed -> resolve codcom via DB or sibling catasto.py
+                # Fallback (b): Polygon lookup failed -> resolve codcom via province-aware DB lookup or catasto.py
                 degraded.append("omi_point_in_polygon_unavailable")
-                match_method = "geopoi_municipality_fallback"
-                if not cod_cat and resolved_comune:
-                    q_by_name = await self.db.query_omi_quotations(comune=resolved_comune)
-                    if q_by_name:
-                        cod_cat = str(q_by_name[0]["codice_catastale"]).upper()
-                if not cod_cat:
-                    cod_cat = await self.catasto.lookup_zoning_codcom(
+                state.match_method = "geopoi_municipality_fallback"
+                if not state.cod_cat and state.comune:
+                    state.cod_cat = await self._resolve_codcom_by_comune(
+                        state.comune,
+                        provincia=state.provincia,
+                    )
+                if not state.cod_cat:
+                    state.cod_cat = await self.catasto.lookup_zoning_codcom(
                         lat,
                         lon,
                         allow_border_override=allow_border_override,
@@ -1047,258 +1319,77 @@ class OmiService:
                     if ATTRIBUTIONS["ade_catasto"] not in attributions:
                         attributions.append(ATTRIBUTIONS["ade_catasto"])
 
-                if cod_cat:
-                    # Check local DB quotations for cod_cat BEFORE calling live AdE geopoi_omi
+                if state.cod_cat:
                     local_rows = await self.db.query_omi_quotations(
-                        codice_catastale=cod_cat,
-                        zona=resolved_zona,
-                        semestre=active_sem if (quot_ok or req_sem is not None) else None,
+                        codice_catastale=state.cod_cat,
+                        zona=state.zona,
+                        semestre=state.active_sem if (quot_ok or req_sem is not None) else None,
                     )
                     if not local_rows and req_sem is None:
                         local_rows = await self.db.query_omi_quotations(
-                            codice_catastale=cod_cat,
-                            zona=resolved_zona,
+                            codice_catastale=state.cod_cat,
+                            zona=state.zona,
                         )
-                    sem_pick, local_rows = _filter_latest_semestre(local_rows)
-                    needs_geopoi = not local_rows or (
-                        not quot_ok
-                        and bool(destinazione and destinazione.strip())
-                        and not _has_requested_destinazione(local_rows, destinazione)
+                    await self._resolve_quotations_with_geopoi_fallback(
+                        state=state,
+                        q_rows=local_rows,
+                        req_sem=req_sem,
+                        quot_ok=quot_ok,
+                        destinazione=norm_dest,
+                        include_zone_fields=False,
+                        update_prov_omi=True,
+                        db_match_method="local_municipality_fallback",
                     )
-                    if not needs_geopoi:
-                        first = local_rows[0]
-                        active_sem = sem_pick or str(first["semestre"])
-                        (
-                            resolved_comune,
-                            resolved_prov,
-                            resolved_prov_omi,
-                            resolved_istat,
-                            resolved_fascia,
-                            resolved_desc,
-                            resolved_link,
-                        ) = _hydrate_omi_metadata_from_row(
-                            first,
-                            comune=resolved_comune,
-                            provincia=resolved_prov,
-                            prov_omi=resolved_prov_omi,
-                            codice_istat=resolved_istat,
-                            fascia=resolved_fascia,
-                            descrizione=resolved_desc,
-                            link_zona=resolved_link,
-                        )
-                        bands = [_row_to_band(r) for r in local_rows]
-                        match_method = "local_municipality_fallback"
-                    else:
-                        live_sem, chosen_z, live_bands = await self._fetch_ade_geopoi_omi(
-                            cod_cat,
-                            zona=resolved_zona,
-                            semestre=req_sem,
-                            destinazione=destinazione,
-                            comune_name=resolved_comune,
-                        )
-                        if live_bands:
-                            active_sem = live_sem
-                            bands = live_bands
-                            if local_rows:
-                                (
-                                    resolved_comune,
-                                    resolved_prov,
-                                    resolved_prov_omi,
-                                    resolved_istat,
-                                    resolved_fascia,
-                                    resolved_desc,
-                                    resolved_link,
-                                ) = _hydrate_omi_metadata_from_row(
-                                    local_rows[0],
-                                    comune=resolved_comune,
-                                    provincia=resolved_prov,
-                                    prov_omi=resolved_prov_omi,
-                                    codice_istat=resolved_istat,
-                                    fascia=resolved_fascia,
-                                    descrizione=resolved_desc,
-                                    link_zona=resolved_link,
-                                )
-                            if len(chosen_z) == 1:
-                                resolved_zona = str(chosen_z[0].get("ZONA") or "").upper() or None
-                                resolved_fascia = chosen_z[0].get("FASCIA")
-                                resolved_desc = chosen_z[0].get("DIZIONE")
-                                resolved_link = chosen_z[0].get("LINK_ZONA")
-                        elif local_rows:
-                            first = local_rows[0]
-                            active_sem = sem_pick or str(first["semestre"])
-                            (
-                                resolved_comune,
-                                resolved_prov,
-                                resolved_prov_omi,
-                                resolved_istat,
-                                resolved_fascia,
-                                resolved_desc,
-                                resolved_link,
-                            ) = _hydrate_omi_metadata_from_row(
-                                first,
-                                comune=resolved_comune,
-                                provincia=resolved_prov,
-                                prov_omi=resolved_prov_omi,
-                                codice_istat=resolved_istat,
-                                fascia=resolved_fascia,
-                                descrizione=resolved_desc,
-                                link_zona=resolved_link,
-                            )
-                            bands = [_row_to_band(r) for r in local_rows]
-                            match_method = "local_municipality_fallback"
-                        else:
-                            active_sem = live_sem
         else:
             # Non-coordinate lookup by comune / codice_catastale (+ optional zona)
+            if not state.cod_cat and state.comune:
+                state.cod_cat = await self._resolve_codcom_by_comune(
+                    state.comune,
+                    provincia=state.provincia,
+                )
             q_rows = await self.db.query_omi_quotations(
-                codice_catastale=cod_cat,
-                comune=None if cod_cat else resolved_comune,
-                zona=resolved_zona,
-                semestre=active_sem if (quot_ok or req_sem is not None) else None,
+                codice_catastale=state.cod_cat,
+                comune=None if state.cod_cat else state.comune,
+                zona=state.zona,
+                semestre=state.active_sem if (quot_ok or req_sem is not None) else None,
             )
-            sem_pick, q_rows = _filter_latest_semestre(q_rows)
-            needs_geopoi = not q_rows or (
-                not quot_ok
-                and bool(destinazione and destinazione.strip())
-                and not _has_requested_destinazione(q_rows, destinazione)
+            await self._resolve_quotations_with_geopoi_fallback(
+                state=state,
+                q_rows=q_rows,
+                req_sem=req_sem,
+                quot_ok=quot_ok,
+                destinazione=norm_dest,
+                include_zone_fields=bool(state.zona),
+                update_prov_omi=True,
+                geopoi_match_method="geopoi_live",
             )
-            effective_cod_cat = cod_cat or (
-                str(q_rows[0]["codice_catastale"]).upper() if q_rows else None
-            )
-            if not effective_cod_cat and resolved_comune:
-                q_by_name = await self.db.query_omi_quotations(comune=resolved_comune)
-                if q_by_name:
-                    matched_row = next(
-                        (
-                            r
-                            for r in q_by_name
-                            if resolved_prov
-                            and str(r.get("provincia") or "").strip().upper() == resolved_prov
-                        ),
-                        q_by_name[0],
-                    )
-                    effective_cod_cat = str(matched_row["codice_catastale"]).upper()
-            if needs_geopoi and effective_cod_cat:
-                cod_cat = effective_cod_cat
-                live_sem, chosen_z, live_bands = await self._fetch_ade_geopoi_omi(
-                    cod_cat,
-                    zona=resolved_zona,
-                    semestre=req_sem,
-                    destinazione=destinazione,
-                    comune_name=resolved_comune,
-                )
-                if live_bands:
-                    active_sem = live_sem
-                    match_method = "geopoi_live"
-                    bands = live_bands
-                    if q_rows:
-                        (
-                            resolved_comune,
-                            resolved_prov,
-                            resolved_prov_omi,
-                            resolved_istat,
-                            resolved_fascia,
-                            resolved_desc,
-                            resolved_link,
-                        ) = _hydrate_omi_metadata_from_row(
-                            q_rows[0],
-                            comune=resolved_comune,
-                            provincia=resolved_prov,
-                            prov_omi=resolved_prov_omi,
-                            codice_istat=resolved_istat,
-                            fascia=resolved_fascia,
-                            descrizione=resolved_desc,
-                            link_zona=resolved_link,
-                        )
-                    if chosen_z and len(chosen_z) == 1:
-                        resolved_zona = str(chosen_z[0].get("ZONA") or "").upper() or resolved_zona
-                        resolved_fascia = chosen_z[0].get("FASCIA")
-                        resolved_desc = chosen_z[0].get("DIZIONE")
-                        resolved_link = chosen_z[0].get("LINK_ZONA")
-                elif q_rows:
-                    first = q_rows[0]
-                    active_sem = sem_pick or str(first["semestre"])
-                    cod_cat = str(first["codice_catastale"]).upper()
-                    (
-                        resolved_comune,
-                        resolved_prov,
-                        resolved_prov_omi,
-                        resolved_istat,
-                        resolved_fascia,
-                        resolved_desc,
-                        resolved_link,
-                    ) = _hydrate_omi_metadata_from_row(
-                        first,
-                        comune=resolved_comune,
-                        provincia=resolved_prov,
-                        prov_omi=resolved_prov_omi,
-                        codice_istat=resolved_istat,
-                        fascia=resolved_fascia,
-                        descrizione=resolved_desc,
-                        link_zona=resolved_link,
-                        include_zone_fields=bool(resolved_zona),
-                    )
-                    bands = [_row_to_band(r) for r in q_rows]
-                else:
-                    active_sem = live_sem
-                    match_method = "geopoi_live"
-                    bands = live_bands
-                    if chosen_z and len(chosen_z) == 1:
-                        resolved_zona = str(chosen_z[0].get("ZONA") or "").upper() or resolved_zona
-                        resolved_fascia = chosen_z[0].get("FASCIA")
-                        resolved_desc = chosen_z[0].get("DIZIONE")
-                        resolved_link = chosen_z[0].get("LINK_ZONA")
-            elif q_rows:
-                first = q_rows[0]
-                active_sem = sem_pick or str(first["semestre"])
-                cod_cat = str(first["codice_catastale"]).upper()
-                (
-                    resolved_comune,
-                    resolved_prov,
-                    resolved_prov_omi,
-                    resolved_istat,
-                    resolved_fascia,
-                    resolved_desc,
-                    resolved_link,
-                ) = _hydrate_omi_metadata_from_row(
-                    first,
-                    comune=resolved_comune,
-                    provincia=resolved_prov,
-                    prov_omi=resolved_prov_omi,
-                    codice_istat=resolved_istat,
-                    fascia=resolved_fascia,
-                    descrizione=resolved_desc,
-                    link_zona=resolved_link,
-                    include_zone_fields=bool(resolved_zona),
-                )
-                bands = [_row_to_band(r) for r in q_rows]
 
-        if not quot_ok and not bands and "omi_quotations_unavailable" not in degraded:
+        if not quot_ok and not state.bands and "omi_quotations_unavailable" not in degraded:
             degraded.append("omi_quotations_unavailable")
 
         asking_per_sqm, omi_mid, ratio, verdict = _compute_fairness(
-            bands,
+            state.bands,
             asking_price_eur=asking_price_eur,
             sqm=sqm,
             contract_type=contract_type,
-            destinazione=destinazione,
+            destinazione=norm_dest,
             tipologia=tipologia,
         )
 
         return OmiValuation(
-            semestre=active_sem,
+            semestre=state.active_sem,
             contract_type=contract_type,
-            codice_catastale=cod_cat,
-            codice_istat=resolved_istat,
-            comune=resolved_comune,
-            provincia=resolved_prov,
-            prov_omi=resolved_prov_omi,
-            zona=resolved_zona,
-            fascia=resolved_fascia,
-            descrizione_zona=resolved_desc,
-            link_zona=resolved_link,
-            match_method=match_method,
-            bands=bands,
+            codice_catastale=state.cod_cat,
+            codice_istat=state.codice_istat,
+            comune=state.comune,
+            provincia=state.provincia,
+            prov_omi=state.prov_omi,
+            zona=state.zona,
+            fascia=state.fascia,
+            descrizione_zona=state.descrizione_zona,
+            link_zona=state.link_zona,
+            match_method=state.match_method,
+            bands=state.bands,
             asking_price_eur=asking_price_eur,
             sqm=sqm,
             asking_price_per_sqm=asking_per_sqm,

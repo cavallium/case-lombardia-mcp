@@ -9,7 +9,8 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
@@ -43,15 +44,16 @@ SENSITIVE_HEADERS: frozenset[str] = frozenset(
         "x-goog-api-key",
         "x-api-key",
         "proxy-authorization",
+        "cookie",
     }
 )
 
 _URL_USERINFO_RE = re.compile(r"(https?://)([^/@?#\s]+)@")
 _QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&;\s]|^)(key|token|api_key|apikey|access_token|client_secret|secret)=([^&\s'\"\)\}\]]+)"
+    r"(?i)([?&#;\s]|^)(key|token|api_key|apikey|access_token|client_secret|secret)=([^&#\s'\"\)\}\]]+)"
 )
 _HEADER_SECRET_RE = re.compile(
-    r"(?i)(['\"]?(?:authorization|x-goog-api-key|x-api-key|proxy-authorization)['\"]?\s*[:=]\s*['\"]?)"
+    r"(?i)(['\"]?(?:authorization|x-goog-api-key|x-api-key|proxy-authorization|cookie)['\"]?\s*[:=]\s*['\"]?)"
     r"(?:(?:bearer|basic)\s+)?([^\s,'\"\}\)\]]+)"
 )
 
@@ -97,7 +99,22 @@ def redact_url(url: str, extra_secrets: Iterable[str] = ()) -> str:
         new_query = urlencode(redacted_pairs, safe="[]")
     else:
         new_query = ""
-    rebuilt = urlunsplit((parts.scheme, clean_netloc, parts.path, new_query, parts.fragment))
+    if parts.fragment:
+        if "=" in parts.fragment:
+            frag_pairs = parse_qsl(parts.fragment, keep_blank_values=True)
+            if frag_pairs and any(k.lower() in SENSITIVE_QUERY_PARAMS for k, _ in frag_pairs):
+                redacted_frag_pairs = [
+                    (k, "[REDACTED]" if k.lower() in SENSITIVE_QUERY_PARAMS else v)
+                    for k, v in frag_pairs
+                ]
+                new_fragment = urlencode(redacted_frag_pairs, safe="[]")
+            else:
+                new_fragment = _QUERY_SECRET_RE.sub(r"\1\2=[REDACTED]", parts.fragment)
+        else:
+            new_fragment = parts.fragment
+    else:
+        new_fragment = ""
+    rebuilt = urlunsplit((parts.scheme, clean_netloc, parts.path, new_query, new_fragment))
     return redact_secrets(rebuilt, extra_secrets=secret_tuple)
 
 
@@ -251,6 +268,28 @@ def _with_default_header(
     return merged
 
 
+def _url_origin(url: httpx.URL) -> tuple[str, str, int]:
+    """Return canonical `(scheme, host, port)` origin tuple for redirect security checks."""
+    scheme = url.scheme.lower()
+    host = (url.host or "").lower()
+    port = url.port if url.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _strip_headers_case_insensitive(
+    headers: Mapping[str, str],
+    names_lower: frozenset[str],
+) -> dict[str, str]:
+    """Return a copy of `headers` omitting any key whose lowercase name is in `names_lower`."""
+    return {k: v for k, v in headers.items() if k.lower() not in names_lower}
+
+
+_REDIRECT_BODY_HEADERS: frozenset[str] = frozenset(
+    {"content-length", "content-type", "transfer-encoding"}
+)
+_CROSS_ORIGIN_STRIP_HEADERS: frozenset[str] = SENSITIVE_HEADERS | frozenset({"host"})
+
+
 class HttpClient:
     """Shared async HTTP client with honest User-Agent, rate limiting, redaction, and api_cache."""
 
@@ -278,16 +317,39 @@ class HttpClient:
         self._rate_limiter = HostRateLimiter(limits)
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._inflight_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
     def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
                 headers={"User-Agent": USER_AGENT},
                 timeout=httpx.Timeout(self._default_timeout or DEFAULT_HTTP_TIMEOUT_S),
-                follow_redirects=True,
+                follow_redirects=False,
                 transport=self._transport,
             )
         return self._client
+
+    @asynccontextmanager
+    async def _single_flight(self, cache_key: str) -> AsyncIterator[None]:
+        """Coalesce concurrent cold cache misses for the same cache_key and clean up idle locks."""
+        entry = self._inflight_locks.get(cache_key)
+        if entry is None:
+            lock = asyncio.Lock()
+            self._inflight_locks[cache_key] = (lock, 1)
+        else:
+            lock, waiters = entry
+            self._inflight_locks[cache_key] = (lock, waiters + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            cur = self._inflight_locks.get(cache_key)
+            if cur is not None:
+                cur_lock, waiters = cur
+                if waiters <= 1:
+                    self._inflight_locks.pop(cache_key, None)
+                else:
+                    self._inflight_locks[cache_key] = (cur_lock, waiters - 1)
 
     async def __aenter__(self) -> HttpClient:
         self._ensure_client()
@@ -328,19 +390,70 @@ class HttpClient:
         logger.debug("HTTP %s %s headers=%s", method.upper(), safe_url, safe_headers)
 
         client = self._ensure_client()
+        req_timeout = timeout if timeout is not None else self._default_timeout
+        cur_method = method.upper()
+        cur_url = url
+        cur_params: Mapping[str, Any] | None = params
+        cur_headers = dict(req_headers)
+        cur_json = json_body
+        cur_data = data
+        history: list[httpx.Response] = []
+        max_redirects = client.max_redirects
         try:
-            resp = await client.request(
-                method=method.upper(),
-                url=url,
-                params=params,
-                headers=req_headers,
-                json=json_body,
-                data=data,
-                timeout=timeout if timeout is not None else self._default_timeout,
-                follow_redirects=follow_redirects,
-            )
-            return resp
-        except httpx.HTTPError as exc:
+            while True:
+                resp = await client.request(
+                    method=cur_method,
+                    url=cur_url,
+                    params=cur_params,
+                    headers=cur_headers,
+                    json=cur_json,
+                    data=cur_data,
+                    timeout=req_timeout,
+                    follow_redirects=False,
+                )
+                if not follow_redirects or not resp.is_redirect:
+                    resp.history = history
+                    return resp
+                if len(history) >= max_redirects:
+                    raise httpx.TooManyRedirects(
+                        "Exceeded maximum allowed redirects.",
+                        request=resp.request,
+                    )
+                location = resp.headers.get("location")
+                if not location:
+                    resp.history = history
+                    return resp
+                prev_url = resp.request.url
+                next_url = prev_url.join(location)
+                history.append(resp)
+
+                prev_origin = _url_origin(prev_url)
+                next_origin = _url_origin(next_url)
+                is_downgrade = prev_origin[0] == "https" and next_origin[0] == "http"
+                if prev_origin != next_origin or is_downgrade:
+                    cur_headers = _strip_headers_case_insensitive(
+                        cur_headers,
+                        _CROSS_ORIGIN_STRIP_HEADERS,
+                    )
+
+                if resp.status_code == 303 or (
+                    resp.status_code in (301, 302) and cur_method not in ("GET", "HEAD")
+                ):
+                    if cur_method != "HEAD":
+                        cur_method = "GET"
+                    cur_json = None
+                    cur_data = None
+                    cur_headers = _strip_headers_case_insensitive(
+                        cur_headers,
+                        _REDIRECT_BODY_HEADERS,
+                    )
+
+                if (next_url.host or "").lower() != (prev_url.host or "").lower():
+                    await self._rate_limiter.acquire(next_url.host)
+
+                cur_url = str(next_url)
+                cur_params = None
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise RedactedHttpError(
                 f"HTTP transport error on {method.upper()} {safe_url}: {exc}",
                 status_code=None,
@@ -380,35 +493,45 @@ class HttpClient:
             if cached is not None:
                 return cached
 
-        resp = await self.request(
-            "GET",
-            url,
-            params=params,
-            headers=req_headers,
-            timeout=timeout,
-        )
-        data = self._parse_json_response(
-            resp,
-            url=url,
-            allow_text_plain_json=allow_text_plain_json,
-            raise_for_status=raise_for_status,
-        )
-        if (
-            cache_key is not None
-            and self.db is not None
-            and cache_provider
-            and cache_operation
-            and resp.status_code < 400
-            and (cache_validator is None or bool(cache_validator(data)))
-        ):
-            await self.db.set_cache(
-                cache_key,
-                cache_provider,
-                cache_operation,
-                data,
-                ttl_seconds=cache_ttl_seconds,
+        async def _fetch_and_cache() -> Any:
+            if cache_key is not None and self.db is not None:
+                rechecked = await self.db.get_cache(cache_key)
+                if rechecked is not None:
+                    return rechecked
+            resp = await self.request(
+                "GET",
+                url,
+                params=params,
+                headers=req_headers,
+                timeout=timeout,
             )
-        return data
+            data = self._parse_json_response(
+                resp,
+                url=url,
+                allow_text_plain_json=allow_text_plain_json,
+                raise_for_status=raise_for_status,
+            )
+            if (
+                cache_key is not None
+                and self.db is not None
+                and cache_provider
+                and cache_operation
+                and resp.status_code < 400
+                and (cache_validator is None or bool(cache_validator(data)))
+            ):
+                await self.db.set_cache(
+                    cache_key,
+                    cache_provider,
+                    cache_operation,
+                    data,
+                    ttl_seconds=cache_ttl_seconds,
+                )
+            return data
+
+        if cache_key is not None:
+            async with self._single_flight(cache_key):
+                return await _fetch_and_cache()
+        return await _fetch_and_cache()
 
     async def post_json(
         self,
@@ -445,37 +568,47 @@ class HttpClient:
             if cached is not None:
                 return cached
 
-        resp = await self.request(
-            "POST",
-            url,
-            params=params,
-            headers=req_headers,
-            json_body=json_body,
-            data=data,
-            timeout=timeout,
-        )
-        parsed = self._parse_json_response(
-            resp,
-            url=url,
-            allow_text_plain_json=allow_text_plain_json,
-            raise_for_status=raise_for_status,
-        )
-        if (
-            cache_key is not None
-            and self.db is not None
-            and cache_provider
-            and cache_operation
-            and resp.status_code < 400
-            and (cache_validator is None or bool(cache_validator(parsed)))
-        ):
-            await self.db.set_cache(
-                cache_key,
-                cache_provider,
-                cache_operation,
-                parsed,
-                ttl_seconds=cache_ttl_seconds,
+        async def _fetch_and_cache() -> Any:
+            if cache_key is not None and self.db is not None:
+                rechecked = await self.db.get_cache(cache_key)
+                if rechecked is not None:
+                    return rechecked
+            resp = await self.request(
+                "POST",
+                url,
+                params=params,
+                headers=req_headers,
+                json_body=json_body,
+                data=data,
+                timeout=timeout,
             )
-        return parsed
+            parsed = self._parse_json_response(
+                resp,
+                url=url,
+                allow_text_plain_json=allow_text_plain_json,
+                raise_for_status=raise_for_status,
+            )
+            if (
+                cache_key is not None
+                and self.db is not None
+                and cache_provider
+                and cache_operation
+                and resp.status_code < 400
+                and (cache_validator is None or bool(cache_validator(parsed)))
+            ):
+                await self.db.set_cache(
+                    cache_key,
+                    cache_provider,
+                    cache_operation,
+                    parsed,
+                    ttl_seconds=cache_ttl_seconds,
+                )
+            return parsed
+
+        if cache_key is not None:
+            async with self._single_flight(cache_key):
+                return await _fetch_and_cache()
+        return await _fetch_and_cache()
 
     def _parse_json_response(
         self,
@@ -546,34 +679,50 @@ class HttpClient:
             if isinstance(cached, dict) and "text" in cached:
                 return str(cached["text"])
 
-        resp = await self.request("GET", url, params=params, headers=req_headers, timeout=timeout)
-        extra_secrets = self._extra_secrets()
-        safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
-        if raise_for_status and resp.status_code >= 400:
-            raise RedactedHttpError(
-                f"HTTP {resp.status_code} from {safe_url}: {resp.text[:300]}",
-                status_code=resp.status_code,
-                url=safe_url,
-                content_type=resp.headers.get("content-type"),
-                extra_secrets=extra_secrets,
+        async def _fetch_and_cache() -> str:
+            if cache_key is not None and self.db is not None:
+                rechecked = await self.db.get_cache(cache_key)
+                if isinstance(rechecked, dict) and "text" in rechecked:
+                    return str(rechecked["text"])
+            resp = await self.request(
+                "GET",
+                url,
+                params=params,
+                headers=req_headers,
+                timeout=timeout,
             )
-        text = resp.text
-        if (
-            cache_key is not None
-            and self.db is not None
-            and cache_provider
-            and cache_operation
-            and resp.status_code < 400
-            and (cache_validator is None or bool(cache_validator(text)))
-        ):
-            await self.db.set_cache(
-                cache_key,
-                cache_provider,
-                cache_operation,
-                {"text": text},
-                ttl_seconds=cache_ttl_seconds,
-            )
-        return text
+            extra_secrets = self._extra_secrets()
+            safe_url = redact_url(_response_url(resp, url), extra_secrets=extra_secrets)
+            if raise_for_status and resp.status_code >= 400:
+                raise RedactedHttpError(
+                    f"HTTP {resp.status_code} from {safe_url}: {resp.text[:300]}",
+                    status_code=resp.status_code,
+                    url=safe_url,
+                    content_type=resp.headers.get("content-type"),
+                    extra_secrets=extra_secrets,
+                )
+            text = resp.text
+            if (
+                cache_key is not None
+                and self.db is not None
+                and cache_provider
+                and cache_operation
+                and resp.status_code < 400
+                and (cache_validator is None or bool(cache_validator(text)))
+            ):
+                await self.db.set_cache(
+                    cache_key,
+                    cache_provider,
+                    cache_operation,
+                    {"text": text},
+                    ttl_seconds=cache_ttl_seconds,
+                )
+            return text
+
+        if cache_key is not None:
+            async with self._single_flight(cache_key):
+                return await _fetch_and_cache()
+        return await _fetch_and_cache()
 
     async def get_bytes(
         self,

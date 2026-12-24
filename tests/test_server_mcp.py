@@ -1356,7 +1356,7 @@ async def test_core8_drift11_dossier_financial_ctx_and_eval_target_overrides(
     assert "min_sqm" in failed_joined
     assert "min_ape_class" in failed_joined
 
-    # 3. Malformed profile.financial_ctx never crashes dossier or score_and_rank
+    # 3. Malformed profile.financial_ctx is rejected on save_profile AND if corrupt in DB never crashes dossier/score_and_rank
     bad_prof = build_default_profile(profile_id="malformed-fin", name="Bad Fin", contract_type="sale")
     bad_prof.financial_ctx = {
         "prima_casa": "not-a-bool",
@@ -1366,7 +1366,9 @@ async def test_core8_drift11_dossier_financial_ctx_and_eval_target_overrides(
         "term_years": {"bad": 1},
         "net_monthly_income": "N/A",
     }
-    await orch.buyer_intel.save_profile(bad_prof)
+    with pytest.raises(ValueError, match="financial_ctx"):
+        await orch.buyer_intel.save_profile(bad_prof)
+    await orch.db.upsert_buyer_profile(bad_prof)
     d3 = await orch.property_full_dossier(cluster_id=cid, profile_id="malformed-fin")
     assert d3.tco_mortgage is not None
     assert d3.tco_mortgage.term_years == 25
@@ -3287,6 +3289,880 @@ async def test_r4r4_score_and_rank_inactive_cluster_does_not_reinject_removed_re
     assert entry["passed_hard_rules"] is True
     assert not any("NUDA_PROPRIETA" in r or "ASTA_GIUDIZIARIA" in r for r in entry["failed_rules"])
     assert entry["subscores"]["red_flags"] == 100.0
+
+
+# ---------------------------------------------------------------------------
+# Round 5 Regression & Real-Service MCP Boundary Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r5c2_r5d2_nonfinite_float_contract_type_equity_rate_and_risk_validation(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5C-2 / R5D-2: Global NaN/Inf rejection on NonBoolFloat, contract_type on risk tool, equity_opportunity_rate_pct, and sqm/floor/condo validation."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    # 1. Global non-finite float rejection (float NaN/Inf/-Inf AND JSON string "nan"/"inf"/"-inf")
+    nonfinite_cases: list[tuple[str, dict[str, Any]]] = [
+        ("pro_analyze_listing_risks", {"title": "Test", "sqm": float("nan")}),
+        ("pro_analyze_listing_risks", {"title": "Test", "sqm": "nan"}),
+        ("pro_analyze_listing_risks", {"title": "Test", "sqm": "inf"}),
+        ("pro_analyze_listing_risks", {"title": "Test", "floor_num": float("inf")}),
+        ("pro_analyze_listing_risks", {"title": "Test", "floor_num": "-inf"}),
+        ("pro_calculate_tco_mortgage", {"price_eur": float("nan")}),
+        ("pro_calculate_tco_mortgage", {"price_eur": "inf"}),
+        (
+            "pro_calculate_tco_mortgage",
+            {"price_eur": 300_000, "equity_opportunity_rate_pct": "nan"},
+        ),
+        (
+            "pro_calculate_tco_mortgage",
+            {"price_eur": 300_000, "equity_opportunity_rate_pct": float("-inf")},
+        ),
+        ("property_full_dossier", {"lat": 45.4642, "lon": 9.1900, "floor_num": float("nan")}),
+        ("property_full_dossier", {"lat": 45.4642, "lon": 9.1900, "floor_num": "inf"}),
+        (
+            "property_full_dossier",
+            {"lat": 45.4642, "lon": 9.1900, "condo_fees_monthly": float("nan")},
+        ),
+        (
+            "property_full_dossier",
+            {"lat": 45.4642, "lon": 9.1900, "condo_fees_monthly": "-inf"},
+        ),
+        ("catasto_lookup_parcel", {"lat": "nan", "lon": 9.19}),
+        ("hazard_assessment", {"lat": 45.46, "lon": "inf"}),
+        ("maps_neighborhood_audit", {"lat": float("-inf"), "lon": 9.19}),
+        ("maps_environment_check", {"lat": 45.46, "lon": float("nan")}),
+        ("maps_geocode", {"lat": "nan", "lon": 9.19}),
+        (
+            "maps_commute_matrix",
+            {
+                "origin_lat": "inf",
+                "origin_lon": 9.19,
+                "destinations": [{"name": "Duomo", "lat": 45.4642, "lon": 9.19}],
+            },
+        ),
+        (
+            "pro_buyer_profile",
+            {
+                "action": "save",
+                "profile_id": "nan-w-prof",
+                "soft_weights": {"quietness": "nan"},
+            },
+        ),
+    ]
+    for tool_name, args in nonfinite_cases:
+        with pytest.raises(_ToolError):
+            await server.call_tool(tool_name, args)
+
+    # 2. pro_analyze_listing_risks contract_type="rent" suppresses OCCUPATO_A_REDDITO vs "sale"
+    rent_text = "Bilocale attualmente locato con regolare contratto 4+4 in corso."
+    sale_risk = await _call_server_tool(
+        server,
+        "pro_analyze_listing_risks",
+        {"title": "Bilocale Milano", "description": rent_text, "contract_type": "sale"},
+    )
+    rent_risk = await _call_server_tool(
+        server,
+        "pro_analyze_listing_risks",
+        {"title": "Bilocale Milano", "description": rent_text, "contract_type": "rent"},
+    )
+    assert any(rf["code"] == "OCCUPATO_A_REDDITO" for rf in sale_risk["red_flags"])
+    assert not any(rf["code"] == "OCCUPATO_A_REDDITO" for rf in rent_risk["red_flags"])
+
+    # 3. sqm <= 0 / negative condo_fees_monthly / direct orchestrator non-finite checks
+    with pytest.raises(_ToolError, match="sqm"):
+        await server.call_tool("pro_analyze_listing_risks", {"title": "Test", "sqm": 0})
+    with pytest.raises(_ToolError, match="sqm"):
+        await server.call_tool("pro_analyze_listing_risks", {"title": "Test", "sqm": -25})
+    with pytest.raises(ValueError, match="floor_num"):
+        await orch.analyze_listing_risks(title="Test", floor_num=float("nan"))
+    with pytest.raises(ValueError, match="floor_num"):
+        await orch.analyze_listing_risks(title="Test", floor_num=True)  # type: ignore[arg-type]
+    with pytest.raises(_ToolError, match="condo_fees_monthly"):
+        await server.call_tool(
+            "property_full_dossier",
+            {"lat": 45.4642, "lon": 9.1900, "condo_fees_monthly": -10},
+        )
+    with pytest.raises(ValueError, match="floor_num"):
+        await orch.property_full_dossier(lat=45.4642, lon=9.1900, floor_num=float("inf"))
+    with pytest.raises(ValueError, match="condo_fees_monthly"):
+        await orch.property_full_dossier(lat=45.4642, lon=9.1900, condo_fees_monthly=-1.0)
+
+    # 4. pro_calculate_tco_mortgage exposes equity_opportunity_rate_pct and validates bounds
+    tco_low = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {
+            "price_eur": 350_000,
+            "comparable_monthly_rent_eur": 1_400,
+            "equity_opportunity_rate_pct": 0.0,
+        },
+    )
+    tco_high = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {
+            "price_eur": 350_000,
+            "comparable_monthly_rent_eur": 1_400,
+            "equity_opportunity_rate_pct": 6.0,
+        },
+    )
+    assert tco_low["buy_vs_rent"] is not None
+    assert tco_high["buy_vs_rent"] is not None
+    assert tco_low["buy_vs_rent"]["equity_opportunity_rate_pct"] == 0.0
+    assert tco_high["buy_vs_rent"]["equity_opportunity_rate_pct"] == 6.0
+    assert tco_low["buy_vs_rent"]["opportunity_cost_10yr_eur"] == 0.0
+    assert tco_high["buy_vs_rent"]["opportunity_cost_10yr_eur"] > 0.0
+    assert (
+        tco_high["buy_vs_rent"]["buy_unrecoverable_10yr_eur"]
+        > tco_low["buy_vs_rent"]["buy_unrecoverable_10yr_eur"]
+    )
+    for bad_rate in (-1.0, 35.0, True):
+        with pytest.raises(_ToolError):
+            await server.call_tool(
+                "pro_calculate_tco_mortgage",
+                {"price_eur": 350_000, "equity_opportunity_rate_pct": bad_rate},
+            )
+
+
+@pytest.mark.asyncio
+async def test_r5c3_r5d3_r5d8_buyer_profile_validation_and_commute_destinations(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5C-3 / R5D-3 / R5D-8: pro_buyer_profile checks action before init, validates hard_rules/financial_ctx/commute_pois (with border override), and validate_commute_destinations enforces name/bounds/max_min/weight."""
+    from case_lombardia_mcp.geo_math import CoordinateValidationError
+    from case_lombardia_mcp.orchestrator import validate_commute_destinations
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # 1. Invalid action on pro_buyer_profile rejected BEFORE orch.initialize()
+    assert orch._initialized is False
+    tool_obj = (
+        server._tool_manager.get_tool("pro_buyer_profile")
+        if hasattr(server, "_tool_manager")
+        else None
+    )
+    if tool_obj is not None and hasattr(tool_obj, "fn"):
+        with pytest.raises(_ToolError, match="Unsupported pro_buyer_profile action"):
+            await tool_obj.fn(action="bogus_action")
+        assert orch._initialized is False
+    else:
+        with pytest.raises(_ToolError):
+            await server.call_tool("pro_buyer_profile", {"action": "bogus_action"})
+        assert orch._initialized is False
+
+    # 2. Malformed hard_rules, financial_ctx, and commute_pois rejected before persisting
+    bad_save_payloads: list[dict[str, Any]] = [
+        {"hard_rules": {"max_price_eur": -100}},
+        {"hard_rules": {"max_dti_pct": 120}},
+        {"hard_rules": {"min_ape_class": "Z9"}},
+        {"hard_rules": {"max_hydro_risk": "extreme"}},
+        {"hard_rules": {"forbid_auction": "yes"}},
+        {"hard_rules": {"min_rooms": True}},
+        {"financial_ctx": {"prima_casa": "yes"}},
+        {"financial_ctx": {"seller_type": "agency"}},
+        {"financial_ctx": {"down_payment_pct": 150}},
+        {"financial_ctx": {"term_years": 0}},
+        {"financial_ctx": {"equity_opportunity_rate_pct": 45}},
+        {"commute_pois": [{"name": "   ", "lat": 45.4642, "lon": 9.1900}]},
+        {"commute_pois": [{"lat": 45.4642, "lon": 9.1900}]},
+        {"commute_pois": [{"name": "Swapped", "lat": 9.1900, "lon": 45.4642}]},
+        {"commute_pois": [{"name": "Roma", "lat": 41.9028, "lon": 12.4964}]},
+        {"commute_pois": [{"name": "Ufficio", "lat": 45.4642, "lon": 9.1900, "max_min": 0}]},
+        {"commute_pois": [{"name": "Ufficio", "lat": 45.4642, "lon": 9.1900, "max_min": -5}]},
+        {"commute_pois": [{"name": "Ufficio", "lat": 45.4642, "lon": 9.1900, "weight": 0}]},
+        {"commute_pois": [{"name": "Ufficio", "lat": 45.4642, "lon": 9.1900, "weight": True}]},
+    ]
+    for extra in bad_save_payloads:
+        with pytest.raises(_ToolError):
+            await server.call_tool(
+                "pro_buyer_profile",
+                {"action": "save", "profile_id": "r5-invalid-prof", **extra},
+            )
+    assert await orch.buyer_intel.get_profile("r5-invalid-prof") is None
+
+    # 3. Border office POI (Piacenza / Lugano) is ACCEPTED in pro_buyer_profile(action="save")
+    saved = await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {
+            "action": "save",
+            "profile_id": "r5-border-prof",
+            "name": "Commuter Border",
+            "hard_rules": {"max_price_eur": 350_000, "min_ape_class": "c", "max_hydro_risk": "HIGH"},
+            "financial_ctx": {"prima_casa": True, "term_years": 25, "equity_opportunity_rate_pct": 4.0},
+            "commute_pois": [
+                {"name": "Ufficio Piacenza", "lat": 45.0526, "lon": 9.6930, "max_min": 40, "weight": 1.5},
+                {"name": "Lugano Hub", "lat": 46.0037, "lon": 8.9511, "max_min": 50, "weight": 1.0},
+            ],
+        },
+    )
+    assert saved["profile"]["hard_rules"]["min_ape_class"] == "C"
+    assert saved["profile"]["hard_rules"]["max_hydro_risk"] == "high"
+    assert len(saved["profile"]["commute_pois"]) == 2
+
+    # 4. validate_commute_destinations enforces Lombardia bounds unless allow_border_override=True
+    border_poi = [{"name": "Verona Border", "lat": 45.4384, "lon": 10.9916}]
+    # Verona is within LOMBARDIA_BOUNDS; test Torino (45.07, 7.69) which is strictly border-only
+    torino_poi = [{"name": "Torino Ufficio", "lat": 45.0703, "lon": 7.6869, "max_min": 60, "weight": 1.0}]
+    validate_commute_destinations(border_poi, allow_border_override=False)
+    with pytest.raises(CoordinateValidationError):
+        validate_commute_destinations(torino_poi, allow_border_override=False)
+    validate_commute_destinations(torino_poi, allow_border_override=True)
+
+    # maps_commute_matrix forwards allow_border_override into validate_commute_destinations
+    with pytest.raises(_ToolError):
+        await server.call_tool(
+            "maps_commute_matrix",
+            {
+                "origin_lat": 45.4642,
+                "origin_lon": 9.1900,
+                "destinations": torino_poi,
+                "allow_border_override": False,
+            },
+        )
+    ok_border = await _call_server_tool(
+        server,
+        "maps_commute_matrix",
+        {
+            "origin_lat": 45.4642,
+            "origin_lon": 9.1900,
+            "destinations": torino_poi,
+            "allow_border_override": True,
+        },
+    )
+    assert len(ok_border["legs"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_r5c6_dossier_explicit_address_geocoded_before_cluster_coords(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5C-6: property_full_dossier geocodes explicit address override first before falling back to cluster (lat, lon)."""
+
+    class _TrackingMaps(_FullMockMaps):
+        def __init__(self) -> None:
+            self.geocode_queries: list[str] = []
+            self.neighborhood_coords: list[tuple[float, float]] = []
+            self.mode: str = "ok"
+
+        async def geocode(
+            self,
+            query: str,
+            *,
+            structured: dict[str, str] | None = None,
+            limit: int = 3,
+            allow_border_override: bool = False,
+        ) -> list[GeoPoint]:
+            self.geocode_queries.append(query)
+            if self.mode == "empty":
+                return []
+            if self.mode == "error":
+                raise RuntimeError("nominatim down")
+            return [
+                GeoPoint(
+                    lat=45.4628,
+                    lon=9.1865,
+                    formatted_address="Via Torino 21, 20123 Milano MI",
+                    comune="Milano",
+                    provincia="MI",
+                    provider="nominatim",
+                )
+            ]
+
+        async def neighborhood_audit(
+            self,
+            lat: float,
+            lon: float,
+            *,
+            radius_m: int = 700,
+            include_ratings: bool = False,
+            allow_border_override: bool = False,
+        ) -> NeighborhoodAudit:
+            self.neighborhood_coords.append((lat, lon))
+            return await super().neighborhood_audit(
+                lat,
+                lon,
+                radius_m=radius_m,
+                include_ratings=include_ratings,
+                allow_border_override=allow_border_override,
+            )
+
+    maps = _TrackingMaps()
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=maps,  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r5c6-1",
+            "url": "https://www.subito.it/appartamenti/r5c6-1.htm",
+            "title": "Trilocale Loreto",
+            "price_eur": 320_000,
+            "sqm": 80,
+            "provincia": "MI",
+            "comune": "Milano",
+            "lat": 45.4900,
+            "lon": 9.2100,
+            "coord_precision": "approximate",
+        },
+    )
+    cid = imp["clusters"][0]["cluster_id"]
+
+    # 1. Explicit address override without (lat, lon) geocodes FIRST and uses geocoded coords
+    d1 = await orch.property_full_dossier(cluster_id=cid, address="Via Torino 21, Milano")
+    assert maps.geocode_queries == ["Via Torino 21, Milano"]
+    assert d1.geocode is not None
+    assert d1.geocode.lat == pytest.approx(45.4628)
+    assert maps.neighborhood_coords[-1] == (pytest.approx(45.4628), pytest.approx(9.1865))
+
+    # 2. When geocode returns no results, falls back to cluster (45.4900, 9.2100)
+    maps.mode = "empty"
+    d2 = await orch.property_full_dossier(cluster_id=cid, address="Via Inesistente 999, Milano")
+    assert "geocode_no_results" in d2.degraded_features
+    assert d2.geocode is None
+    assert maps.neighborhood_coords[-1] == (pytest.approx(45.4900), pytest.approx(9.2100))
+
+    # 3. When geocode raises an error, falls back to cluster (45.4900, 9.2100)
+    maps.mode = "error"
+    d3 = await orch.property_full_dossier(cluster_id=cid, address="Via Errore 1, Milano")
+    assert "geocode_failed:RuntimeError" in d3.degraded_features
+    assert d3.geocode is None
+    assert maps.neighborhood_coords[-1] == (pytest.approx(45.4900), pytest.approx(9.2100))
+
+
+@pytest.mark.asyncio
+async def test_r5c11_explicit_limit_upper_bounds(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5C-11: DB tools cap limit at 500 and maps_geocode caps limit at 50."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    # Boundary valid values succeed
+    r_insp = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "list_clusters", "limit": 500}
+    )
+    assert r_insp["action"] == "list_clusters"
+    r_rank = await _call_server_tool(server, "pro_score_and_rank", {"limit": 500})
+    assert r_rank["total_evaluated"] == 0
+    r_geo = await _call_server_tool(server, "maps_geocode", {"query": "Milano", "limit": 50})
+    assert r_geo["mode"] == "forward"
+
+    # Over-cap values fail cleanly with ToolError
+    with pytest.raises(_ToolError, match="500"):
+        await server.call_tool(
+            "inspect_tracked_properties", {"action": "list_clusters", "limit": 501}
+        )
+    with pytest.raises(_ToolError, match="500"):
+        await server.call_tool("pro_score_and_rank", {"limit": 501})
+    with pytest.raises(_ToolError, match="50"):
+        await server.call_tool("maps_geocode", {"query": "Milano", "limit": 51})
+
+
+@pytest.mark.asyncio
+async def test_r5d1_mark_removed_portal_xor_and_no_partial_echo(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5D-1: mark_removed enforces portal XOR portal_listing_id and non-blank checks, and never echoes unused partial portal."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r5d1-id",
+            "url": "https://www.subito.it/appartamenti/r5d1-id.htm",
+            "title": "Bilocale Porta Venezia",
+            "price_eur": 290_000,
+            "sqm": 62,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+    lid = imp["listings"][0]["listing_id"]
+    assert lid is not None
+
+    # Partial or blank portal / portal_listing_id rejected on mark_removed even when listing_id is present
+    for bad_args in (
+        {"action": "mark_removed", "listing_id": lid, "portal": "subito"},
+        {"action": "mark_removed", "listing_id": lid, "portal_listing_id": "r5d1-id"},
+        {"action": "mark_removed", "portal": "subito"},
+        {"action": "mark_removed", "portal_listing_id": "r5d1-id"},
+        {"action": "mark_removed", "portal": "subito", "portal_listing_id": "   "},
+        {"action": "mark_removed", "portal": "   ", "portal_listing_id": "r5d1-id"},
+        {"action": "mark_removed"},
+    ):
+        with pytest.raises(_ToolError):
+            await server.call_tool("inspect_tracked_properties", bad_args)
+
+    # Valid listing_id-only mark_removed succeeds and echoes portal=None, portal_listing_id=None
+    res = await _call_server_tool(
+        server,
+        "inspect_tracked_properties",
+        {"action": "mark_removed", "listing_id": lid, "removed_status": "removed"},
+    )
+    assert res["updated"] is True
+    assert res["listing_id"] == lid
+    assert res["portal"] is None
+    assert res["portal_listing_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_r5d6_real_services_respx_mcp_boundary_for_5_tools(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R5D-6: Wire real territorial/maps/portals services via respx and exercise MCP boundary validation on all 5 previously stub-only tools."""
+    import httpx
+    import respx
+
+    from case_lombardia_mcp.maps.open_meteo import (
+        OPEN_METEO_AQI_URL,
+        OPEN_METEO_ELEVATION_URL,
+        OPEN_METEO_FORECAST_URL,
+        RL_PRIM_RADON_IDENTIFY_URL,
+    )
+    from case_lombardia_mcp.maps.osm import OVERPASS_MIRRORS
+    from case_lombardia_mcp.portals.immobiliare import IMMOBILIARE_GEO_URL
+    from case_lombardia_mcp.portals.subito import HADES_BASE_URL
+    from case_lombardia_mcp.territorial.catasto import ADE_WMS_URL, RL_CATASTO_BASE_URL
+    from case_lombardia_mcp.territorial.hydro import (
+        IDROGEO_BASE_URL,
+        RL_ATTESTATO_IDENTIFY_URL,
+    )
+    from case_lombardia_mcp.territorial.seismic import RL_PERIC_SISMICA_IDENTIFY_URL
+
+    # Real CaseLombardiaOrchestrator — NO mock territorial, maps, or portals!
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+    )
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    ade_html = """<html><body><table>
+        <tr><th>InspireId localId</th><td>IT.AGE.PLA.F205_038400.123</td></tr>
+        <tr><th>NationalCadastralReference</th><td>F205_038400.123</td></tr>
+    </table></body></html>"""
+
+    with respx.mock(assert_all_called=False) as mock:
+        # Catasto mocks
+        mock.get(ADE_WMS_URL).mock(return_value=httpx.Response(200, text=ade_html))
+        mock.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "features": [
+                        {
+                            "attributes": {
+                                "NOME_COM": "MILANO",
+                                "PROVINCIA": "MI",
+                                "DESC_QUALITA": "ENTE URBANO",
+                                "SHAPE.AREA": 420.5,
+                                "SHAPE.LEN": 84.0,
+                            },
+                            "geometry": {
+                                "rings": [
+                                    [
+                                        [514800.0, 5034800.0],
+                                        [514820.0, 5034800.0],
+                                        [514820.0, 5034820.0],
+                                        [514800.0, 5034820.0],
+                                        [514800.0, 5034800.0],
+                                    ]
+                                ]
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+
+        # Hazard mocks (Hydro + Seismic)
+        mock.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "cod_istat": "015146",
+                    "comune": "Milano",
+                    "pericolosita_alluvioni": [{"classe": "P1 - Scarsa"}],
+                    "pericolosita_frane": [],
+                },
+            )
+        )
+        mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(
+            return_value=httpx.Response(200, json={"popolazione_esposta": 0})
+        )
+        mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        mock.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"attributes": {"AG": "0.049"}}]},
+            )
+        )
+
+        # Overpass mock (neighborhood_audit)
+        mock.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 1,
+                            "lat": 45.4648,
+                            "lon": 9.1905,
+                            "tags": {"shop": "supermarket", "name": "Esselunga"},
+                        },
+                        {
+                            "type": "node",
+                            "id": 2,
+                            "lat": 45.4651,
+                            "lon": 9.1895,
+                            "tags": {"amenity": "pharmacy", "name": "Farmacia Duomo"},
+                        },
+                    ]
+                },
+            )
+        )
+
+        # Open-Meteo + RL PRIM Radon mocks (environment_check)
+        mock.get(OPEN_METEO_AQI_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "current": {
+                        "european_aqi": 38,
+                        "pm2_5": 11.2,
+                        "pm10": 19.5,
+                        "nitrogen_dioxide": 22.0,
+                    }
+                },
+            )
+        )
+        mock.get(OPEN_METEO_FORECAST_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "daily": {
+                        "shortwave_radiation_sum": [14.5, 15.0, 14.0],
+                        "sunshine_duration": [28800, 30000, 27000],
+                    }
+                },
+            )
+        )
+        mock.get(OPEN_METEO_ELEVATION_URL).mock(
+            return_value=httpx.Response(200, json={"elevation": [122.0]})
+        )
+        mock.get(RL_PRIM_RADON_IDENTIFY_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"results": [{"attributes": {"CLASSE": "Bassa"}}]},
+            )
+        )
+
+        # Portal location mocks (Subito Hades + Immobiliare geo autocomplete)
+        mock.get(f"{HADES_BASE_URL}/geo/regions/9/cities/8/towns").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "towns": [
+                        {"id": "015146", "value": "Milano", "istat": "015146"},
+                    ]
+                },
+            )
+        )
+        mock.get(IMMOBILIARE_GEO_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json=[{"id": "8042", "label": "Milano (MI)", "type": 2}],
+            )
+        )
+
+        # 1. catasto_lookup_parcel — real service + MCP boundary validation
+        r_cat = await _call_server_tool(
+            server, "catasto_lookup_parcel", {"lat": 45.4642, "lon": 9.1900, "provincia": "MI"}
+        )
+        assert r_cat["codice_belfiore"] == "F205"
+        assert r_cat["foglio"] == 384
+        assert r_cat["particella"] == "123"
+        for bad_cat in (
+            {"lat": 9.19, "lon": 45.46},  # swapped
+            {"lat": 41.90, "lon": 12.50},  # Roma out-of-Lombardia
+            {"lat": True, "lon": 9.19},
+            {"lat": float("nan"), "lon": 9.19},
+        ):
+            with pytest.raises(_ToolError):
+                await server.call_tool("catasto_lookup_parcel", bad_cat)
+
+        # 2. hazard_assessment — real service + MCP boundary validation
+        r_haz = await _call_server_tool(
+            server,
+            "hazard_assessment",
+            {"lat": 45.4642, "lon": 9.1900, "scope": "all", "comune": "Milano", "provincia": "MI"},
+        )
+        assert r_haz["scope"] == "all"
+        assert r_haz["hydro"] is not None
+        assert r_haz["seismic"] is not None
+        for bad_haz in (
+            {"lat": 45.4642, "lon": 9.1900, "scope": "wildfire"},
+            {"lat": 45.4642, "lon": 9.1900, "radius_meter": True},
+            {"lat": 9.19, "lon": 45.46},
+            {"lat": "inf", "lon": 9.19},
+        ):
+            with pytest.raises(_ToolError):
+                await server.call_tool("hazard_assessment", bad_haz)
+
+        # 3. maps_neighborhood_audit — real service + MCP boundary validation
+        r_neigh = await _call_server_tool(
+            server, "maps_neighborhood_audit", {"lat": 45.4642, "lon": 9.1900, "radius_m": 600}
+        )
+        assert r_neigh["provider"] == "overpass"
+        assert 0.0 <= r_neigh["quietness_score"] <= 100.0
+        assert 0.0 <= r_neigh["walkability_score"] <= 100.0
+        for bad_neigh in (
+            {"lat": 45.4642, "lon": 9.1900, "radius_m": False},
+            {"lat": 9.19, "lon": 45.46},
+            {"lat": 45.4642, "lon": float("nan")},
+        ):
+            with pytest.raises(_ToolError):
+                await server.call_tool("maps_neighborhood_audit", bad_neigh)
+
+        # 4. maps_environment_check — real service + MCP boundary validation
+        r_env = await _call_server_tool(
+            server, "maps_environment_check", {"lat": 45.4642, "lon": 9.1900, "include_radon": True}
+        )
+        assert r_env["elevation_m"] == 122.0
+        assert r_env["air_quality"] is not None
+        for bad_env in (
+            {"lat": 9.19, "lon": 45.46},
+            {"lat": 41.90, "lon": 12.50},
+            {"lat": float("nan"), "lon": 9.19},
+            {"lat": 45.4642, "lon": "inf"},
+        ):
+            with pytest.raises(_ToolError):
+                await server.call_tool("maps_environment_check", bad_env)
+
+        # 5. resolve_portal_location — real service + MCP boundary enum validation
+        r_loc = await _call_server_tool(
+            server,
+            "resolve_portal_location",
+            {"provincia": "MI", "comune": "Milano", "contract_type": "sale", "property_type": "apartment"},
+        )
+        assert r_loc["provincia"]["sigla"] == "MI"
+        assert "subito" in r_loc["search_urls"]
+        assert "immobiliare" in r_loc["search_urls"]
+        assert len(r_loc["immobiliare_matches"]) == 1
+        for bad_loc in (
+            {"provincia": "MI", "contract_type": "lease"},
+            {"provincia": "MI", "property_type": "castle"},
+        ):
+            with pytest.raises(_ToolError):
+                await server.call_tool("resolve_portal_location", bad_loc)
+
+
+async def test_r5r3_r5dr1_saved_border_office_poi_in_dossier_and_score_and_rank(
+    test_settings: Settings, db: Database, http_client: HttpClient
+) -> None:
+    """R5R-3 & R5DR-1: Saved profile border-office POI (Torino) routes cleanly in dossier & score_and_rank."""
+    import httpx
+    import respx
+
+    from case_lombardia_mcp.maps.open_meteo import (
+        OPEN_METEO_AQI_URL,
+        OPEN_METEO_ELEVATION_URL,
+        OPEN_METEO_FORECAST_URL,
+        RL_PRIM_RADON_IDENTIFY_URL,
+    )
+    from case_lombardia_mcp.maps.osm import OVERPASS_MIRRORS, VALHALLA_BASE_URL
+    from case_lombardia_mcp.territorial.catasto import ADE_WMS_URL, RL_CATASTO_BASE_URL
+    from case_lombardia_mcp.territorial.hydro import (
+        IDROGEO_BASE_URL,
+        RL_ATTESTATO_IDENTIFY_URL,
+    )
+    from case_lombardia_mcp.territorial.seismic import RL_PERIC_SISMICA_IDENTIFY_URL
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+    )
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    torino_poi = {"name": "Ufficio Torino", "lat": 45.0703, "lon": 7.6869, "max_min": 120}
+    await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {
+            "action": "save",
+            "profile_id": "border-torino-profile",
+            "name": "Commuter Milano-Torino",
+            "contract_type": "sale",
+            "commute_pois": [torino_poi],
+        },
+    )
+
+    imp = await _call_server_tool(
+        server,
+        "import_listings",
+        {
+            "source_type": "manual",
+            "content": {
+                "portal": "manual",
+                "portal_listing_id": "r5r3-mi-1",
+                "title": "Trilocale Milano Centro",
+                "description": "Luminoso trilocale ristrutturato",
+                "contract_type": "sale",
+                "price_eur": 350_000,
+                "sqm": 85,
+                "rooms": 3,
+                "comune": "Milano",
+                "provincia": "MI",
+                "lat": 45.4642,
+                "lon": 9.1900,
+            },
+        },
+    )
+    cid = imp["clusters"][0]["cluster_id"]
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.get(ADE_WMS_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+        mock.get(f"{RL_CATASTO_BASE_URL}/16/query").mock(
+            return_value=httpx.Response(200, json={"features": []})
+        )
+        mock.get(f"{IDROGEO_BASE_URL}/pir/verifica_pericolosita_at_point").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "cod_istat": "015146",
+                    "comune": "Milano",
+                    "pericolosita_alluvioni": [],
+                    "pericolosita_frane": [],
+                },
+            )
+        )
+        mock.get(f"{IDROGEO_BASE_URL}/pir/comuni/015146").mock(
+            return_value=httpx.Response(200, json={"popolazione_esposta": 0})
+        )
+        mock.get(RL_ATTESTATO_IDENTIFY_URL).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        mock.get(RL_PERIC_SISMICA_IDENTIFY_URL).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        mock.post(OVERPASS_MIRRORS[0]).mock(
+            return_value=httpx.Response(200, json={"elements": []})
+        )
+        mock.get(OPEN_METEO_AQI_URL).mock(
+            return_value=httpx.Response(200, json={"current": {"european_aqi": 30}})
+        )
+        mock.get(OPEN_METEO_FORECAST_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={"daily": {"shortwave_radiation_sum": [14.0], "sunshine_duration": [28800]}},
+            )
+        )
+        mock.get(OPEN_METEO_ELEVATION_URL).mock(
+            return_value=httpx.Response(200, json={"elevation": [122.0]})
+        )
+        mock.get(RL_PRIM_RADON_IDENTIFY_URL).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        mock.post(f"{VALHALLA_BASE_URL}/sources_to_targets").mock(
+            return_value=httpx.Response(
+                200,
+                json={"sources_to_targets": [[{"distance": 141.5, "time": 5400.0}]]},
+            )
+        )
+
+        # 1. property_full_dossier with saved border-office profile (default allow_border_override=False)
+        dossier = await _call_server_tool(
+            server,
+            "property_full_dossier",
+            {"cluster_id": cid, "profile_id": "border-torino-profile"},
+        )
+        assert dossier["commute_matrix"] is not None
+        assert len(dossier["commute_matrix"]["legs"]) == 1
+        assert dossier["commute_matrix"]["legs"][0]["destination_name"] == "Ufficio Torino"
+        assert dossier["commute_matrix"]["legs"][0]["status"] == "ok"
+        assert dossier["commute_matrix"]["legs"][0]["duration_min"] == 90.0
+        assert not any(
+            d.startswith("commute_failed") for d in dossier.get("degraded_features", [])
+        )
+
+        # 2. pro_score_and_rank(enrich_live=True) with saved border-office profile
+        ranked = await _call_server_tool(
+            server,
+            "pro_score_and_rank",
+            {
+                "profile_id": "border-torino-profile",
+                "cluster_ids": [cid],
+                "enrich_live": True,
+            },
+        )
+        assert ranked["total_evaluated"] == 1
+        top_entry = ranked["ranked"][0]
+        assert "commute" in top_entry["subscores"]
+        assert top_entry["passed_hard_rules"] is True
+        assert not any(
+            d.startswith("commute_failed") for d in top_entry.get("degraded_features", [])
+        )
+
+        # 3. Ad-hoc caller commute_pois outside strict Lombardia bounds still rejected when allow_border_override=False
+        with pytest.raises(_ToolError):
+            await server.call_tool(
+                "property_full_dossier",
+                {"cluster_id": cid, "commute_pois": [torino_poi]},
+            )
+
 
 
 

@@ -35,6 +35,8 @@ from case_lombardia_mcp.portals.base import (
     parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
+    unescape_opt_text,
+    unescape_text,
 )
 
 _CASA_ID_RE = re.compile(r"/immobili/(\d+)")
@@ -121,9 +123,15 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         ),
         is_lat=False,
     )
-    address_raw = str(obj.get("address") or geo.get("address") or geo_info.get("street") or "").strip() or None
-    comune = str(obj.get("city") or obj.get("town") or geo.get("town") or geo_info.get("town_name") or "").strip() or None
-    quartiere = str(obj.get("zone") or geo.get("zone") or geo_info.get("district_name") or "").strip() or None
+    address_raw = unescape_opt_text(
+        obj.get("address") or geo.get("address") or geo_info.get("street")
+    )
+    comune = unescape_opt_text(
+        obj.get("city") or obj.get("town") or geo.get("town") or geo_info.get("town_name")
+    )
+    quartiere = unescape_opt_text(
+        obj.get("zone") or geo.get("zone") or geo_info.get("district_name")
+    )
     provincia = (
         normalize_provincia(obj.get("province"))
         or normalize_provincia(geo.get("province"))
@@ -136,7 +144,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
 
     floor_val = first_present(obj.get("floor"), features.get("floor"))
-    floor_raw = str(floor_val) if floor_val is not None else None
+    floor_raw = unescape_opt_text(floor_val)
     floor_num, is_top_floor = parse_floor_info(floor_raw)
 
     price_raw = obj.get("price")
@@ -154,9 +162,9 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
     agency_obj = obj.get("agency")
     agency_name: str | None = None
     if isinstance(agency_obj, dict):
-        agency_name = str(agency_obj.get("name") or agency_obj.get("displayName") or "").strip() or None
+        agency_name = unescape_opt_text(agency_obj.get("name") or agency_obj.get("displayName"))
     elif isinstance(agency_obj, str):
-        agency_name = agency_obj.strip() or None
+        agency_name = unescape_opt_text(agency_obj)
 
     photos: list[str] = []
     for key in ("photos", "images", "media"):
@@ -172,6 +180,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
 
     priv_flag = parse_bool_flag(obj.get("isPrivate"))
     is_private_seller = priv_flag if priv_flag is not None else (agency_name is None)
+    title_clean = unescape_text(obj.get("title"))
 
     return Listing(
         portal="casa",
@@ -181,12 +190,12 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
             first_present(obj.get("contract"), obj.get("operation"), url), default="sale"
         ),
         property_type=normalize_property_type(
-            first_present(obj.get("propertyType"), obj.get("typology"), obj.get("title")),
+            first_present(obj.get("propertyType"), obj.get("typology"), title_clean),
             default="apartment",
         ),
         status="active",
-        title=str(obj.get("title") or "").strip(),
-        description=str(obj.get("description") or "").strip(),
+        title=title_clean,
+        description=unescape_text(obj.get("description")),
         price_eur=price_eur,
         condo_fees_monthly=parse_monthly_condo_fees(
             first_present(
@@ -209,8 +218,8 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         ape_class=normalize_energy_class(
             first_present(obj.get("energyClass"), features.get("energyClass"))
         ),
-        condition=str(obj.get("condition") or features.get("condition") or "") or None,
-        heating_type=str(obj.get("heating") or features.get("heating") or "") or None,
+        condition=unescape_opt_text(obj.get("condition") or features.get("condition")),
+        heating_type=unescape_opt_text(obj.get("heating") or features.get("heating")),
         has_balcony=parse_bool_flag(first_present(obj.get("balcony"), features.get("balcony"))),
         has_terrace=parse_bool_flag(first_present(obj.get("terrace"), features.get("terrace"))),
         has_garden=parse_bool_flag(first_present(obj.get("garden"), features.get("garden"))),

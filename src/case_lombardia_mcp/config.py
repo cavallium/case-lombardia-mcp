@@ -44,8 +44,6 @@ EXCLUDED_TPL_MCP = "tpl-lombardia-mcp"
 # Lombardia geographic bounds: (min_lat, min_lon, max_lat, max_lon)
 LOMBARDIA_BOUNDS: tuple[float, float, float, float] = (44.5, 8.3, 46.8, 11.6)
 LOMBARDIA_BORDER_BOUNDS: tuple[float, float, float, float] = (43.5, 7.0, 47.5, 13.0)
-# Nominatim viewbox format: west,north,east,south
-LOMBARDIA_NOMINATIM_VIEWBOX = "8.49,46.64,11.43,44.68"
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "case-lombardia-mcp" / "case_lombardia.db"
 DEFAULT_IMMOBILIARE_APIFY_ACTOR = "datascrapers~immobiliare-it-scraper"

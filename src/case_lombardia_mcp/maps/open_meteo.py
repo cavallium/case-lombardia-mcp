@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Mapping
 from typing import Any
 
 from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
+from case_lombardia_mcp.shared_utils import parse_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -30,18 +30,8 @@ PO_VALLEY_INVERSION_CAVEAT = (
 )
 
 
-def _parse_finite_float(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    try:
-        val = float(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) else None
-
-
 def _eaqi_category(eaqi: Any) -> str | None:
-    val = _parse_finite_float(eaqi)
+    val = parse_finite_float(eaqi)
     if val is None:
         return None
     if val <= 20:
@@ -141,19 +131,49 @@ class OpenMeteoClient:
         if not isinstance(daily, Mapping):
             raise ValueError("Missing 'daily' block in Open-Meteo solar response")
 
-        sunshine_s = [float(v) for v in (daily.get("sunshine_duration") or []) if v is not None]
-        sunshine_h = [round(v / 3600.0, 2) for v in sunshine_s]
-        radiation = [
-            round(float(v), 2)
-            for v in (daily.get("shortwave_radiation_sum") or [])
-            if v is not None
-        ]
-        avg_sunshine_h = round(sum(sunshine_h) / len(sunshine_h), 2) if sunshine_h else None
-        avg_rad = round(sum(radiation) / len(radiation), 2) if radiation else None
+        raw_sunshine = daily.get("sunshine_duration")
+        sunshine_entries = raw_sunshine if isinstance(raw_sunshine, list) else []
+        sunshine_h: list[float | None] = []
+        valid_sunshine_h: list[float] = []
+        for raw_v in sunshine_entries:
+            val = parse_finite_float(raw_v)
+            if val is None:
+                sunshine_h.append(None)
+            else:
+                hours = round(val / 3600.0, 2)
+                sunshine_h.append(hours)
+                valid_sunshine_h.append(hours)
+
+        raw_radiation = daily.get("shortwave_radiation_sum")
+        radiation_entries = raw_radiation if isinstance(raw_radiation, list) else []
+        radiation: list[float | None] = []
+        valid_radiation: list[float] = []
+        for raw_v in radiation_entries:
+            val = parse_finite_float(raw_v)
+            if val is None:
+                radiation.append(None)
+            else:
+                rad = round(val, 2)
+                radiation.append(rad)
+                valid_radiation.append(rad)
+
+        avg_sunshine_h = (
+            round(sum(valid_sunshine_h) / len(valid_sunshine_h), 2)
+            if valid_sunshine_h
+            else None
+        )
+        avg_rad = (
+            round(sum(valid_radiation) / len(valid_radiation), 2)
+            if valid_radiation
+            else None
+        )
+
+        raw_dates = daily.get("time")
+        dates = list(raw_dates) if isinstance(raw_dates, list) else []
 
         return {
             "provider": "open_meteo",
-            "dates": list(daily.get("time") or []),
+            "dates": dates,
             "daily_sunshine_hours": sunshine_h,
             "daily_shortwave_radiation_mj_m2": radiation,
             "avg_sunshine_hours_day": avg_sunshine_h,
@@ -182,13 +202,13 @@ class OpenMeteoClient:
                 isinstance(d, dict)
                 and isinstance(d.get("elevation"), list)
                 and len(d["elevation"]) > 0
-                and _parse_finite_float(d["elevation"][0]) is not None
+                and parse_finite_float(d["elevation"][0]) is not None
                 and not d.get("error")
             ),
         )
         elevations = data.get("elevation") if isinstance(data, Mapping) else None
         raw_elev = elevations[0] if isinstance(elevations, list) and elevations else None
-        elev = _parse_finite_float(raw_elev)
+        elev = parse_finite_float(raw_elev)
         if elev is None:
             raise ValueError("Missing or invalid elevation value in Open-Meteo elevation response")
         return round(elev, 1)

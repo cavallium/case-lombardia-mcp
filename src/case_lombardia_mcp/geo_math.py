@@ -319,12 +319,12 @@ def _point_in_polygon_coords(
     return not any(point_in_ring(lat, lon, hole) for hole in polygon_rings[1:])
 
 
-def point_in_geojson(lat: float, lon: float, geometry: dict[str, Any]) -> bool:
+def point_in_geojson(lat: float, lon: float, geometry: Mapping[str, Any] | None) -> bool:
     """Test whether (lat, lon) falls inside a GeoJSON Polygon or MultiPolygon (handling holes)."""
-    if not isinstance(geometry, dict):
+    if not isinstance(geometry, Mapping):
         return False
     geom = geometry.get("geometry") if geometry.get("type") == "Feature" else geometry
-    if not isinstance(geom, dict):
+    if not isinstance(geom, Mapping):
         return False
     gtype = geom.get("type")
     coords = geom.get("coordinates")
@@ -337,12 +337,12 @@ def point_in_geojson(lat: float, lon: float, geometry: dict[str, Any]) -> bool:
     raise ValueError(f"Unsupported GeoJSON geometry type for point_in_geojson: {gtype!r}")
 
 
-def geojson_bbox(geometry: dict[str, Any]) -> tuple[float, float, float, float]:
+def geojson_bbox(geometry: Mapping[str, Any] | None) -> tuple[float, float, float, float]:
     """Compute (min_lat, min_lon, max_lat, max_lon) bounding box for a Polygon/MultiPolygon."""
-    if not isinstance(geometry, dict):
+    if not isinstance(geometry, Mapping):
         raise ValueError("GeoJSON geometry must be a dict")
     geom = geometry.get("geometry") if geometry.get("type") == "Feature" else geometry
-    if not isinstance(geom, dict):
+    if not isinstance(geom, Mapping):
         raise ValueError("GeoJSON Feature has null or invalid geometry")
     gtype = geom.get("type")
     coords = geom.get("coordinates")

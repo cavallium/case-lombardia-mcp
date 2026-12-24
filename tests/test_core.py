@@ -52,7 +52,6 @@ from case_lombardia_mcp.http_client import (
     redact_url,
 )
 from case_lombardia_mcp.lombardia import (
-    CLIMATIC_ZONES,
     LOMBARDIA_AIRPORTS,
     MILANO_SUBITO_ZONES,
     OMI_PROVINCE_BBOXES,
@@ -164,7 +163,6 @@ def test_lombardia_provinces_zones_airports_and_omi_bbox() -> None:
     assert len(LOMBARDIA_AIRPORTS) == 5
     assert {a.code for a in LOMBARDIA_AIRPORTS} == {"LIN", "MXP", "BGY", "VBS", "LIMB"}
 
-    assert CLIMATIC_ZONES["SO"] == "F"
     assert get_climatic_zone("SO") == "F"
     assert get_climatic_zone("MI") == "E"
     assert get_climatic_zone(None) == "E"
@@ -2435,6 +2433,585 @@ def test_r4c13_r4d12_normalize_province_code_and_climatic_zone() -> None:
     assert get_climatic_zone("MI") == "E"
     assert get_climatic_zone("ZZ") == "E"
     assert get_climatic_zone(None) == "E"
+
+
+# ----------------------------------------------------------------------
+# Round 5 Core Hardening Tests (RED -> GREEN)
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # Apostrophe-followed letters must be rejected
+        ("Classe energetica: d'ufficio", None),
+        ("Classe energetica: d\u2019ufficio", None),
+        ("d'ufficio", None),
+        # Lowercase Italian prepositions/conjunctions followed by prose words must be rejected
+        ("APE a carico del venditore", None),
+        ("Certificazione energetica a cura del venditore", None),
+        ("APE a norma di legge", None),
+        ("Classe energetica a richiesta", None),
+        ("APE e conformità urbanistica in verifica", None),
+        ("APE A CARICO DEL VENDITORE", None),
+        # Missing/exempt without class remain None
+        ("Classe energetica: non indicata", None),
+        ("In attesa di certificazione", None),
+        ("Esente (ex classe A1)", None),
+        # Legitimate forms must still match
+        ("APE: A", "A1"),
+        ("APE: A1", "A1"),
+        ("Classe energetica E", "E"),
+        ("classe energetica e", "E"),
+        ("classe energetica a4", "A4"),
+        ("classe energetica a", "A1"),
+        ("classe energetica e 135 kWh/m²a", "E"),
+        ("classe energetica e IPE 135 kWh/m²a", "E"),
+        ("APE G 210 kWh/m²a", "G"),
+        ("APE e certificazione energetica: B", "B"),
+        # Leading class with |, IPE, EPgl,nren tokens
+        ("G EPgl,nren 245,10 kWh/m²a", "G"),
+        ("F - IPE 210 kWh/m²a", "F"),
+        ("G | 245 kWh/m²a", "G"),
+        ("G | EPgl,nren: 245,10 kWh/m²a", "G"),
+        # Explicit class with parenthetical or metric-only missing note
+        ("Classe G (EPgl non indicato)", "G"),
+        ("G (IPE n.d.)", "G"),
+        ("Classe G - EPgl,nren non indicato", "G"),
+    ],
+)
+def test_r5c1_r5p14_normalize_ape_class_hardening(raw: str, expected: str | None) -> None:
+    """R5C-1 & R5P-14: Apostrophes, Italian prepositions/conjunctions, EPgl/IPE/pipe, and metric notes."""
+    assert normalize_ape_class(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("T/3", (0.0, False)),
+        ("T/1", (0.0, True)),
+        ("PT/1", (0.0, True)),
+        ("T/10", (0.0, False)),
+        ("R/4", (0.5, False)),
+        ("R/1", (0.5, True)),
+        ("S/3", (-1.0, False)),
+        ("M/5", (0.7, False)),
+        ("T, su 3 piani", (0.0, False)),
+        ("Piano T/3", (0.0, False)),
+        ("Piano R/4", (0.5, False)),
+        ("Piano M/5", (0.7, False)),
+    ],
+)
+def test_r5c8_normalize_floor_single_letter_delimiters(
+    raw: str, expected: tuple[float | None, bool]
+) -> None:
+    """R5C-8: Single-letter floor shorthands with '/' or ',' delimiters never parse denominator as floor."""
+    assert normalize_floor(raw) == expected
+
+
+async def test_r5c4_db_normalizes_provincia_on_write(db: Database) -> None:
+    """R5C-4: upsert_cluster and upsert_listing persist canonical provincia codes via normalize_province_code."""
+    cid = await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-r5c4-mi",
+            comune="Milano",
+            provincia="Milano",
+            min_price_eur=350_000.0,
+        )
+    )
+    lid = await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="r5c4-1",
+            url="https://immobiliare.it/r5c4-1",
+            cluster_id=cid,
+            comune="Milano",
+            provincia="Milano",
+            price_eur=350_000.0,
+        )
+    )
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-r5c4-mb",
+            comune="Monza",
+            provincia="Monza e della Brianza",
+            min_price_eur=280_000.0,
+        )
+    )
+    await db.add_listing_snapshot(
+        listing_id=lid,
+        price_eur=330_000.0,
+        prev_price_eur=350_000.0,
+        condo_fees_monthly=200.0,
+        status="active",
+    )
+
+    loaded_cluster = await db.get_cluster(cid)
+    assert loaded_cluster is not None
+    assert loaded_cluster.provincia == "MI"
+    assert loaded_cluster.listings[0].provincia == "MI"
+
+    by_sigla = await db.list_clusters(provincia="MI", include_listings=False)
+    by_name = await db.list_clusters(provincia="Milano", include_listings=False)
+    assert [c.cluster_id for c in by_sigla] == [cid]
+    assert [c.cluster_id for c in by_name] == [cid]
+
+    mb_clusters = await db.list_clusters(provincia="MB", include_listings=False)
+    assert [c.cluster_id for c in mb_clusters] == ["clu-r5c4-mb"]
+    assert mb_clusters[0].provincia == "MB"
+
+    drops_mi = await db.list_price_drops(provincia="MI")
+    drops_name = await db.list_price_drops(provincia="Milano")
+    assert len(drops_mi) == 1
+    assert drops_mi[0]["provincia"] == "MI"
+    assert len(drops_name) == 1
+
+
+async def test_r5c5_db_utc_microsecond_timestamp_normalization(db: Database) -> None:
+    """R5C-5: Timestamps normalize to fixed-width UTC microseconds so SQLite MIN/MAX/< compare instants."""
+    from case_lombardia_mcp.db import _normalize_utc_iso, _utc_now_iso
+
+    now_s = _utc_now_iso()
+    assert len(now_s) == 32
+    assert now_s.endswith("+00:00")
+    assert "." in now_s
+    assert _normalize_utc_iso("2026-07-01T11:30:00+02:00") == "2026-07-01T09:30:00.000000+00:00"
+    assert _normalize_utc_iso("2026-07-01T10:00:00Z") == "2026-07-01T10:00:00.000000+00:00"
+    assert _normalize_utc_iso("2026-07-01T10:00:00.5+00:00") == "2026-07-01T10:00:00.500000+00:00"
+    assert _normalize_utc_iso("2026-07-01T10:00:00") == "2026-07-01T10:00:00.000000+00:00"
+
+    # Insert cluster at 10:00:00Z with price 400k
+    cid = "clu-r5c5-tz"
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id=cid,
+            comune="Milano",
+            provincia="MI",
+            min_price_eur=400_000.0,
+            initial_min_price=400_000.0,
+            earliest_seen_at="2026-07-01T10:00:00Z",
+            last_seen_at="2026-07-01T10:00:00Z",
+        )
+    )
+    # Upsert an EARLIER instant expressed in +02:00 (11:30+02:00 == 09:30Z < 10:00Z)
+    # and a LATER last_seen_at with sub-second precision (10:00:00.500000+00:00 > 10:00:00Z).
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id=cid,
+            comune="Milano",
+            provincia="MI",
+            min_price_eur=420_000.0,
+            initial_min_price=420_000.0,
+            earliest_seen_at="2026-07-01T11:30:00+02:00",
+            last_seen_at="2026-07-01T10:00:00.500000+00:00",
+        )
+    )
+    reloaded = await db.get_cluster(cid, include_listings=False)
+    assert reloaded is not None
+    assert reloaded.earliest_seen_at == "2026-07-01T09:30:00.000000+00:00"
+    assert reloaded.last_seen_at == "2026-07-01T10:00:00.500000+00:00"
+    assert reloaded.initial_min_price == pytest.approx(420_000.0)
+
+    lid = await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="r5c5-l1",
+            url="https://subito.it/r5c5-l1",
+            cluster_id=cid,
+            comune="Milano",
+            portal_published_at="2026-06-30T22:15:00+02:00",
+        )
+    )
+    stored_l = await db.get_listing(lid)
+    assert stored_l is not None
+    assert stored_l.portal_published_at == "2026-06-30T20:15:00.000000+00:00"
+
+
+def test_r5c7_r5d8_search_query_numeric_bounds_bools_and_inverted_ranges() -> None:
+    """R5C-7 & R5D-8: SearchQuery enforces ge=0, rejects bools on all numeric fields, and rejects inverted ranges."""
+    # Valid zero and equal-bound ranges
+    q_ok = SearchQuery(
+        min_price=0,
+        max_price=0,
+        min_sqm=50,
+        max_sqm=50,
+        min_rooms=2,
+        max_rooms=2,
+        min_bathrooms=0,
+        limit=10,
+        offset=0,
+    )
+    assert q_ok.min_price == 0
+
+    # Negative bounds rejected
+    for field in ("min_price", "max_price", "min_sqm", "max_sqm", "min_rooms", "max_rooms", "min_bathrooms"):
+        with pytest.raises(ValidationError):
+            SearchQuery(**{field: -1})  # type: ignore[arg-type]
+
+    # Booleans rejected on ALL numeric fields
+    for field in (
+        "lat",
+        "lon",
+        "radius_m",
+        "min_price",
+        "max_price",
+        "min_sqm",
+        "max_sqm",
+        "min_rooms",
+        "max_rooms",
+        "min_bathrooms",
+        "limit",
+        "offset",
+    ):
+        with pytest.raises(ValidationError, match="boolean"):
+            SearchQuery(**{field: True})  # type: ignore[arg-type]
+
+    # Inverted ranges rejected
+    with pytest.raises(ValidationError, match="min_price"):
+        SearchQuery(min_price=500_000, max_price=300_000)
+    with pytest.raises(ValidationError, match="min_sqm"):
+        SearchQuery(min_sqm=120, max_sqm=80)
+    with pytest.raises(ValidationError, match="min_rooms"):
+        SearchQuery(min_rooms=4, max_rooms=2)
+
+
+async def test_r5c9_db_read_snapshot_transaction_and_single_tx_stats(db: Database) -> None:
+    """R5C-9: _run_read runs inside a BEGIN..ROLLBACK WAL snapshot; get_db_stats reads in one transaction."""
+    await db.upsert_cluster(PropertyCluster(cluster_id="clu-snap-1", comune="Milano", provincia="MI"))
+    poly = {
+        "type": "Polygon",
+        "coordinates": [[[9.17, 45.45], [9.21, 45.45], [9.21, 45.48], [9.17, 45.48], [9.17, 45.45]]],
+    }
+    await db.replace_omi_zones_for_comune(
+        "F205",
+        "MI",
+        "20261",
+        [{"codice_catastale": "F205", "zona": "B12", "min_lat": 45.45, "max_lat": 45.48, "min_lon": 9.17, "max_lon": 9.21, "geometry_json": poly}],
+    )
+
+    def _snapshot_probe(conn: sqlite3.Connection) -> tuple[bool, int, int]:
+        in_tx = conn.in_transaction
+        count_before = int(conn.execute("SELECT COUNT(*) FROM property_clusters").fetchone()[0])
+        # Concurrent committed write on another connection must NOT become visible mid-snapshot
+        wconn = sqlite3.connect(db.db_path, timeout=5.0, isolation_level=None)
+        try:
+            wconn.execute("BEGIN IMMEDIATE;")
+            wconn.execute(
+                """
+                INSERT INTO property_clusters (
+                    cluster_id, contract_type, canonical_title, comune,
+                    earliest_seen_at, last_seen_at, created_at, updated_at
+                ) VALUES ('clu-snap-2', 'sale', '', 'Milano', '2026-07-01T00:00:00.000000+00:00',
+                          '2026-07-01T00:00:00.000000+00:00', '2026-07-01T00:00:00.000000+00:00',
+                          '2026-07-01T00:00:00.000000+00:00')
+                """
+            )
+            wconn.execute("COMMIT;")
+        finally:
+            wconn.close()
+        count_after = int(conn.execute("SELECT COUNT(*) FROM property_clusters").fetchone()[0])
+        return in_tx, count_before, count_after
+
+    in_tx, before, after = await db._run_read(_snapshot_probe)
+    assert in_tx is True
+    assert before == 1
+    assert after == 1  # Same WAL snapshot despite concurrent committed insert!
+
+    # Subsequent read sees the committed row, and get_db_stats executes inside a single _run_read call
+    read_calls = 0
+    orig_run_read = db._run_read
+
+    async def _counting_read(fn):  # type: ignore[no-untyped-def]
+        nonlocal read_calls
+        read_calls += 1
+        return await orig_run_read(fn)
+
+    db._run_read = _counting_read  # type: ignore[method-assign]
+    try:
+        stats = await db.get_db_stats()
+    finally:
+        db._run_read = orig_run_read  # type: ignore[method-assign]
+
+    assert read_calls == 1
+    assert stats["tables"]["property_clusters"] == 2
+    assert stats["loaded_omi_provinces"] == ["MI"]
+
+
+async def test_r5t3_upsert_omi_quotations_preserves_mb_over_mi(db: Database) -> None:
+    """R5T-3: upsert_omi_quotations preserves existing 'MB' provincia when incoming row carries 'MI'."""
+    base_row = {
+        "semestre": "20261",
+        "codice_catastale": "F704",
+        "codice_istat": "108033",
+        "comune": "Monza",
+        "provincia": "MB",
+        "zona": "B1",
+        "destinazione": "Residenziale",
+        "tipologia": "Abitazioni civili",
+        "stato_conservativo": "NORMALE",
+        "compr_min": 2800.0,
+        "compr_max": 3600.0,
+    }
+    await db.upsert_omi_quotations([base_row])
+    # Re-upsert same key with legacy OMI MI provincia -> MB must be preserved
+    await db.upsert_omi_quotations([{**base_row, "provincia": "MI", "compr_max": 3700.0}])
+    rows = await db.query_omi_quotations(codice_catastale="F704", zona="B1", semestre="20261")
+    assert len(rows) == 1
+    assert rows[0]["provincia"] == "MB"
+    assert rows[0]["compr_max"] == pytest.approx(3700.0)
+
+    # Reverse: existing 'MI' row can still be upgraded to 'MB'
+    other_row = {**base_row, "codice_catastale": "E517", "comune": "Lissone", "provincia": "MI"}
+    await db.upsert_omi_quotations([other_row])
+    await db.upsert_omi_quotations([{**other_row, "provincia": "MB"}])
+    upgraded = await db.query_omi_quotations(codice_catastale="E517", zona="B1", semestre="20261")
+    assert len(upgraded) == 1
+    assert upgraded[0]["provincia"] == "MB"
+
+
+@respx.mock
+async def test_r5c10_redirect_strips_sensitive_headers_and_redacts_fragments(
+    db: Database, tmp_db_path: Path
+) -> None:
+    """R5C-10: Sensitive headers stripped on cross-origin/downgrade redirects; fragments redacted."""
+    # Fragment redaction in redact_url and redact_secrets
+    oauth_url = "https://app.example.com/cb#access_token=oauth-secret-999&state=ok"
+    red_oauth = redact_url(oauth_url)
+    assert "oauth-secret-999" not in red_oauth
+    assert "access_token=[REDACTED]" in red_oauth
+    assert "state=ok" in red_oauth
+
+    spa_url = "https://app.example.com/#/auth?api_key=spa-key-777&view=map"
+    red_spa = redact_url(spa_url)
+    assert "spa-key-777" not in red_spa
+    assert "api_key=[REDACTED]" in red_spa
+    assert "view=map" in red_spa
+
+    raw_text = "Redirected to https://app.example.com/cb#token=frag-tok-123&ok=1"
+    red_text = redact_secrets(raw_text)
+    assert "frag-tok-123" not in red_text
+    assert "#token=[REDACTED]&ok=1" in red_text
+
+    # Cookie redaction in redact_headers
+    assert redact_headers({"Cookie": "sid=secret", "Accept": "application/json"}) == {
+        "Cookie": "[REDACTED]",
+        "Accept": "application/json",
+    }
+
+    settings = Settings(db_path=tmp_db_path)
+    sensitive = {
+        "Authorization": "Bearer secret-auth",
+        "X-Goog-Api-Key": "secret-gmaps",
+        "x-api-key": "secret-xapi",
+        "Proxy-Authorization": "Basic c2VjcmV0",
+        "Cookie": "session=secret-cookie",
+        "X-Trace-Id": "trace-keep",
+    }
+
+    cross_seen: list[httpx.Request] = []
+    downgrade_seen: list[httpx.Request] = []
+    same_seen: list[httpx.Request] = []
+
+    respx.get("https://origin.example.com/cross").mock(
+        side_effect=lambda req: (
+            cross_seen.append(req),
+            httpx.Response(302, headers={"Location": "https://other.example.com/dest"}),
+        )[1]
+    )
+    respx.get("https://other.example.com/dest").mock(
+        side_effect=lambda req: (
+            cross_seen.append(req),
+            httpx.Response(200, json={"hop": "cross"}, headers={"Content-Type": "application/json"}),
+        )[1]
+    )
+
+    respx.get("https://origin.example.com/downgrade").mock(
+        side_effect=lambda req: (
+            downgrade_seen.append(req),
+            httpx.Response(302, headers={"Location": "http://origin.example.com/plain"}),
+        )[1]
+    )
+    respx.get("http://origin.example.com/plain").mock(
+        side_effect=lambda req: (
+            downgrade_seen.append(req),
+            httpx.Response(200, json={"hop": "plain"}, headers={"Content-Type": "application/json"}),
+        )[1]
+    )
+
+    respx.get("https://origin.example.com/same").mock(
+        side_effect=lambda req: (
+            same_seen.append(req),
+            httpx.Response(302, headers={"Location": "/same-dest"}),
+        )[1]
+    )
+    respx.get("https://origin.example.com/same-dest").mock(
+        side_effect=lambda req: (
+            same_seen.append(req),
+            httpx.Response(200, json={"hop": "same"}, headers={"Content-Type": "application/json"}),
+        )[1]
+    )
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as client:
+        r_cross = await client.request("GET", "https://origin.example.com/cross", headers=sensitive)
+        r_down = await client.request("GET", "https://origin.example.com/downgrade", headers=sensitive)
+        r_same = await client.request("GET", "https://origin.example.com/same", headers=sensitive)
+
+    assert r_cross.status_code == 200
+    assert len(r_cross.history) == 1
+    assert r_down.status_code == 200
+    assert len(r_down.history) == 1
+    assert r_same.status_code == 200
+    assert len(r_same.history) == 1
+
+    # First hop received all sensitive headers; cross-origin & downgrade second hops stripped ALL of them
+    for seen in (cross_seen, downgrade_seen):
+        assert len(seen) == 2
+        assert seen[0].headers.get("x-goog-api-key") == "secret-gmaps"
+        assert seen[0].headers.get("authorization") == "Bearer secret-auth"
+        for hdr in ("authorization", "x-goog-api-key", "x-api-key", "proxy-authorization", "cookie"):
+            assert hdr not in seen[1].headers
+        assert seen[1].headers.get("x-trace-id") == "trace-keep"
+
+    # Same-origin HTTPS redirect preserves sensitive headers
+    assert len(same_seen) == 2
+    assert same_seen[1].headers.get("x-goog-api-key") == "secret-gmaps"
+    assert same_seen[1].headers.get("authorization") == "Bearer secret-auth"
+
+
+@respx.mock
+async def test_r5c12_http_client_single_flight_cache_coalescing(
+    db: Database, tmp_db_path: Path
+) -> None:
+    """R5C-12: Concurrent cold cache misses coalesce into one upstream request and clean up idle locks."""
+    settings = Settings(db_path=tmp_db_path)
+    counts = {"get_json": 0, "post_json": 0, "get_text": 0}
+
+    async def _slow_get_json(_req: httpx.Request) -> httpx.Response:
+        counts["get_json"] += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={"v": 42}, headers={"Content-Type": "application/json"})
+
+    async def _slow_post_json(_req: httpx.Request) -> httpx.Response:
+        counts["post_json"] += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={"p": 99}, headers={"Content-Type": "application/json"})
+
+    async def _slow_get_text(_req: httpx.Request) -> httpx.Response:
+        counts["get_text"] += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, text="hello-single-flight", headers={"Content-Type": "text/plain"})
+
+    respx.get("https://sf.example.com/data.json").mock(side_effect=_slow_get_json)
+    respx.post("https://sf.example.com/query").mock(side_effect=_slow_post_json)
+    respx.get("https://sf.example.com/doc.txt").mock(side_effect=_slow_get_text)
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as client:
+        res_get = await asyncio.gather(
+            *(
+                client.get_json(
+                    "https://sf.example.com/data.json",
+                    cache_provider="test",
+                    cache_operation="sf_get",
+                    cache_ttl_seconds=60,
+                )
+                for _ in range(5)
+            )
+        )
+        res_post = await asyncio.gather(
+            *(
+                client.post_json(
+                    "https://sf.example.com/query",
+                    json_body={"q": 1},
+                    cache_provider="test",
+                    cache_operation="sf_post",
+                    cache_ttl_seconds=60,
+                )
+                for _ in range(5)
+            )
+        )
+        res_text = await asyncio.gather(
+            *(
+                client.get_text(
+                    "https://sf.example.com/doc.txt",
+                    cache_provider="test",
+                    cache_operation="sf_text",
+                    cache_ttl_seconds=60,
+                )
+                for _ in range(5)
+            )
+        )
+        assert len(client._inflight_locks) == 0
+
+    assert counts == {"get_json": 1, "post_json": 1, "get_text": 1}
+    assert res_get == [{"v": 42}] * 5
+    assert res_post == [{"p": 99}] * 5
+    assert res_text == ["hello-single-flight"] * 5
+
+
+def test_r5d7_dead_code_removed_and_geo_math_none_geometry() -> None:
+    """R5D-7 & --warn-unreachable: dead symbols removed and point_in_geojson accepts None cleanly."""
+    from case_lombardia_mcp import lombardia as lombardia_mod
+
+    assert not hasattr(lombardia_mod, "CLIMATIC_ZONES")
+    assert not hasattr(Database, "get_match_between")
+    assert point_in_geojson(45.4642, 9.1900, None) is False
+
+
+def test_r5r4_ape_parenthetical_anchoring_and_stripped_metric_notes() -> None:
+    """R5R-4: Reject mid-sentence parenthetical prose; accept class with trailing missing metric notes."""
+    from case_lombardia_mcp.shared_utils import normalize_ape_class
+
+    assert normalize_ape_class("A (circa) 500m dal centro") is None
+    assert normalize_ape_class("E (come noto) luminoso") is None
+    assert normalize_ape_class("G - EPgl,nren non indicato") == "G"
+    assert normalize_ape_class("B: IPE n.d.") == "B"
+    assert normalize_ape_class("g (290 kWh/m2a)") == "G"
+
+
+def test_r5r5_floor_slash_abbreviations_and_single_level_exclusion() -> None:
+    """R5R-5: Guard s/ascensore & s/a from basement; guard 'su 1 livello' from is_top_floor."""
+    from case_lombardia_mcp.shared_utils import (
+        ITALIAN_ORDINALS,
+        normalize_floor,
+        parse_finite_float,
+    )
+
+    assert normalize_floor("3° piano, s/ascensore") == (3.0, False)
+    assert normalize_floor("2° piano s/a") == (2.0, False)
+    assert normalize_floor("Piano terra su 1 livello") == (0.0, False)
+    assert normalize_floor("Piano rialzato su 1 livello") == (0.5, False)
+    # Valid slash-with-digit and single-story notations still work
+    assert normalize_floor("s/3") == (-1.0, False)
+    assert normalize_floor("t/1") == (0.0, True)
+    assert normalize_floor("r/1") == (0.5, True)
+
+    # R5DR-4: shared canonical helpers
+    assert ITALIAN_ORDINALS["terzo"] == 3.0
+    assert parse_finite_float("42.5") == 42.5
+    assert parse_finite_float(True) is None
+    assert parse_finite_float(float("nan")) is None
+    assert parse_finite_float(float("inf")) is None
+
+
+@respx.mock
+async def test_r5r6_malformed_redirect_location_wrapped_in_redacted_http_error(
+    tmp_path: Path,
+) -> None:
+    """R5R-6: Malformed Location header raises RedactedHttpError (not raw httpx.InvalidURL) with redaction."""
+    secret = "SUPER_SECRET_REDIRECT_KEY_999"
+    settings = Settings(db_path=tmp_path / "r5r6.sqlite", google_maps_api_key=secret)
+    respx.get("https://redir.example.com/start").mock(
+        return_value=httpx.Response(
+            302,
+            headers={"Location": f"http://[::1/bad?key={secret}"},
+        )
+    )
+    async with HttpClient(settings=settings, host_rate_limits={}) as client:
+        with pytest.raises(RedactedHttpError) as exc_info:
+            await client.get_text("https://redir.example.com/start")
+    assert secret not in str(exc_info.value)
+
+
 
 
 

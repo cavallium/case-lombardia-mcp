@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal, TypeVar, overload
 
-from pydantic import BeforeValidator
+from pydantic import AfterValidator, BeforeValidator
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServerBase
@@ -24,6 +25,8 @@ from case_lombardia_mcp.http_client import RedactedHttpError, redact_secrets
 from case_lombardia_mcp.intelligence import (
     build_default_profile,
     calculate_tco_mortgage,
+    validate_financial_ctx,
+    validate_hard_rules,
     validate_soft_weights,
 )
 from case_lombardia_mcp.models import (
@@ -35,6 +38,7 @@ from case_lombardia_mcp.models import (
     ShortlistStatus,
 )
 from case_lombardia_mcp.orchestrator import (
+    MAX_GEOCODE_LIMIT,
     CaseLombardiaOrchestrator,
     validate_commute_destinations,
 )
@@ -52,8 +56,19 @@ def _reject_bool(v: Any) -> Any:
     return v
 
 
+def _require_finite(v: float) -> float:
+    """Reject NaN and +/-Infinity on float MCP parameters (including JSON strings)."""
+    if not math.isfinite(v):
+        raise ValueError(f"Numeric parameter must be finite, got {v!r}")
+    return v
+
+
 NonBoolInt = Annotated[int, BeforeValidator(_reject_bool)]
-NonBoolFloat = Annotated[float, BeforeValidator(_reject_bool)]
+NonBoolFloat = Annotated[
+    float,
+    BeforeValidator(_reject_bool),
+    AfterValidator(_require_finite),
+]
 
 _ANTICIPATED_TOOL_ERRORS = (
     ValueError,
@@ -425,8 +440,15 @@ def create_server(
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
         """Forward or reverse geocode an address or coordinate in Lombardia (Google Maps -> Nominatim fallback)."""
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-            raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit < 1
+            or limit > MAX_GEOCODE_LIMIT
+        ):
+            raise ValueError(
+                f"limit must be an integer between 1 and {MAX_GEOCODE_LIMIT}, got {limit!r}"
+            )
         await orch.initialize()
         if (query and query.strip()) or structured:
             points = await orch.maps.geocode(
@@ -494,7 +516,10 @@ def create_server(
         Each destination dict must include 'name', 'lat', and 'lon'. Uses Google Routes v2 when
         configured, falling back automatically to Valhalla FOSSGIS and FOSSGIS OSRM.
         """
-        validate_commute_destinations(destinations)
+        validate_commute_destinations(
+            destinations,
+            allow_border_override=allow_border_override,
+        )
         await orch.initialize()
         res = await orch.maps.commute_matrix(
             origin_lat,
@@ -542,6 +567,7 @@ def create_server(
         floor_num: NonBoolFloat | None = None,
         has_elevator: bool | None = None,
         heating_type: str | None = None,
+        contract_type: ContractType | None = None,
     ) -> dict[str, Any]:
         """Run deterministic clause-bounded Italian red-flag NLP and APE / EU EPBD 2024/1275 Zone E/F audit."""
         res = await orch.analyze_listing_risks(
@@ -554,6 +580,7 @@ def create_server(
             floor_num=floor_num,
             has_elevator=has_elevator,
             heating_type=heating_type,
+            contract_type=contract_type,
         )
         return res.model_dump()
 
@@ -583,6 +610,7 @@ def create_server(
         net_monthly_income: NonBoolFloat | None = None,
         renovation_capex_eur: NonBoolFloat = 0.0,
         comparable_monthly_rent_eur: NonBoolFloat | None = None,
+        equity_opportunity_rate_pct: NonBoolFloat = 3.0,
         deposit_months: NonBoolInt = 3,
         cedolare_secca: bool = True,
     ) -> dict[str, Any]:
@@ -608,6 +636,7 @@ def create_server(
             net_monthly_income=net_monthly_income,
             renovation_capex_eur=renovation_capex_eur,
             comparable_monthly_rent_eur=comparable_monthly_rent_eur,
+            equity_opportunity_rate_pct=equity_opportunity_rate_pct,
             deposit_months=deposit_months,
             cedolare_secca=cedolare_secca,
         )
@@ -630,6 +659,9 @@ def create_server(
         financial_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create, update, inspect, list, or delete named picky-buyer profiles stored in SQLite."""
+        raw_action: Any = action
+        if raw_action not in ("save", "get", "list", "delete", "create_default"):
+            raise ValueError(f"Unsupported pro_buyer_profile action: {action!r}")
         await orch.initialize()
         pid = profile_id.strip() if profile_id is not None else None
         clean_name = name.strip() if isinstance(name, str) and name.strip() else None
@@ -689,15 +721,14 @@ def create_server(
             saved = await orch.buyer_intel.save_profile(base)
             return {"action": "create_default", "profile": saved.model_dump()}
 
-        if action != "save":
-            raise ValueError(f"Unsupported pro_buyer_profile action: {action!r}")
-
         # action == "save"
         if not pid:
             raise ValueError("Provide a non-empty 'profile_id' when action='save'.")
         if commute_pois:
-            validate_commute_destinations(commute_pois)
+            validate_commute_destinations(commute_pois, allow_border_override=True)
         validated_weights = validate_soft_weights(soft_weights) if soft_weights is not None else None
+        validated_rules = validate_hard_rules(hard_rules) if hard_rules is not None else None
+        validated_fin = validate_financial_ctx(financial_ctx) if financial_ctx is not None else None
         existing = await orch.buyer_intel.get_profile(pid)
         eff_contract_type: ContractType = (
             contract_type
@@ -716,14 +747,14 @@ def create_server(
             is_default=eff_is_default,
         )
         merged_rules = dict(base.hard_rules)
-        if hard_rules is not None:
-            merged_rules.update(hard_rules)
+        if validated_rules is not None:
+            merged_rules.update(validated_rules)
         merged_weights = dict(base.soft_weights)
         if validated_weights is not None:
             merged_weights.update(validated_weights)
         merged_fin = dict(base.financial_ctx)
-        if financial_ctx is not None:
-            merged_fin.update(financial_ctx)
+        if validated_fin is not None:
+            merged_fin.update(validated_fin)
 
         prof = BuyerProfile(
             profile_id=pid,
@@ -783,7 +814,8 @@ def create_server(
         checklist_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Manage saved property shortlist statuses, ratings, notes, and Italian due-diligence visit checklists."""
-        if action not in ("save", "get", "list", "remove"):
+        raw_action: Any = action
+        if raw_action not in ("save", "get", "list", "remove"):
             raise ValueError(f"Unsupported pro_shortlist action: {action!r}")
 
         await orch.initialize()

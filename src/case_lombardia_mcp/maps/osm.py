@@ -11,7 +11,8 @@ from typing import Any, cast
 
 from case_lombardia_mcp.config import (
     EXCLUDED_TPL_MCP,
-    LOMBARDIA_NOMINATIM_VIEWBOX,
+    LOMBARDIA_BORDER_BOUNDS,
+    LOMBARDIA_BOUNDS,
 )
 from case_lombardia_mcp.geo_math import (
     haversine_m,
@@ -30,6 +31,7 @@ from case_lombardia_mcp.models import (
     GeoPoint,
     NeighborhoodAudit,
 )
+from case_lombardia_mcp.shared_utils import parse_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,12 @@ OVERPASS_GRID_SNAP_PAD_M = 75
 
 def _is_cacheable_nominatim(data: Any) -> bool:
     return isinstance(data, list) or (isinstance(data, dict) and "error" not in data)
+
+
+def _bounds_to_nominatim_viewbox(bounds: tuple[float, float, float, float]) -> str:
+    min_lat, min_lon, max_lat, max_lon = bounds
+    return f"{min_lon},{max_lat},{max_lon},{min_lat}"
+
 
 _ALLOWED_COMMUTE_MODES: frozenset[str] = frozenset({"drive", "bike", "walk"})
 _TRANSIT_ALIASES: frozenset[str] = frozenset(
@@ -744,13 +752,16 @@ class OsmClient:
         allow_border_override: bool = False,
     ) -> list[GeoPoint]:
         """Forward geocode an address within Lombardia using Nominatim (90d SQLite cache)."""
+        viewbox = _bounds_to_nominatim_viewbox(
+            LOMBARDIA_BORDER_BOUNDS if allow_border_override else LOMBARDIA_BOUNDS
+        )
         params: dict[str, str] = {
             "format": "jsonv2",
             "addressdetails": "1",
             "extratags": "1",
             "namedetails": "1",
             "countrycodes": "it",
-            "viewbox": LOMBARDIA_NOMINATIM_VIEWBOX,
+            "viewbox": viewbox,
             "bounded": "1",
             "limit": str(max(1, min(10, int(limit)))),
         }
@@ -1019,72 +1030,6 @@ class OsmClient:
     # Routing: Valhalla FOSSGIS primary -> FOSSGIS OSRM fallback
     # ------------------------------------------------------------------
 
-    async def route_single(
-        self,
-        origin_lat: float,
-        origin_lon: float,
-        dest_lat: float,
-        dest_lon: float,
-        *,
-        dest_name: str = "Destination",
-        mode: str = "drive",
-        allow_border_override: bool = False,
-    ) -> CommuteLeg:
-        """Compute single origin->destination route via Valhalla /route (drive/bike/walk ONLY)."""
-        valid_mode = validate_commute_mode(mode)
-        o_lat, o_lon = validate_lombardia_coords(
-            origin_lat, origin_lon, allow_border_override=allow_border_override
-        )
-        d_lat, d_lon = validate_lombardia_coords(
-            dest_lat, dest_lon, allow_border_override=allow_border_override
-        )
-        costing = _VALHALLA_COSTING[valid_mode]
-        body = {
-            "locations": [
-                {"lat": round(o_lat, 6), "lon": round(o_lon, 6)},
-                {"lat": round(d_lat, 6), "lon": round(d_lon, 6)},
-            ],
-            "costing": costing,
-            "units": "kilometers",
-        }
-        try:
-            data = await self.http.post_json(
-                f"{VALHALLA_BASE_URL}/route",
-                json_body=body,
-                cache_provider="valhalla",
-                cache_operation=f"route_{valid_mode}",
-                cache_ttl_seconds=ROUTING_CACHE_TTL_S,
-                cache_validator=lambda d: (
-                    isinstance(d, dict)
-                    and isinstance(d.get("trip"), dict)
-                    and isinstance(d["trip"].get("summary"), dict)
-                ),
-            )
-            if not isinstance(data, Mapping):
-                raise ValueError("Unexpected non-object Valhalla route response")
-            summary = data["trip"]["summary"]
-            dist_m = round(float(summary["length"]) * 1000.0, 1)
-            dur_s = round(float(summary["time"]), 1)
-            return CommuteLeg(
-                destination_name=dest_name,
-                destination_lat=d_lat,
-                destination_lon=d_lon,
-                mode=valid_mode,
-                distance_m=dist_m,
-                duration_s=dur_s,
-                duration_min=round(dur_s / 60.0, 2),
-                provider="valhalla",
-                status="ok",
-            )
-        except (RedactedHttpError, KeyError, TypeError, ValueError):
-            matrix = await self._fossgis_osrm_matrix(
-                o_lat,
-                o_lon,
-                [{"name": dest_name, "lat": d_lat, "lon": d_lon}],
-                valid_mode,
-            )
-            return matrix.legs[0]
-
     async def commute_matrix(
         self,
         origin_lat: float,
@@ -1138,6 +1083,7 @@ class OsmClient:
         destinations: Sequence[Mapping[str, Any]],
         mode: CommuteMode,
     ) -> CommuteMatrixResult:
+        expected_dests = len(destinations)
         body = {
             "sources": [{"lat": round(origin_lat, 6), "lon": round(origin_lon, 6)}],
             "targets": [
@@ -1158,21 +1104,29 @@ class OsmClient:
                 and isinstance(d.get("sources_to_targets"), list)
                 and len(d["sources_to_targets"]) > 0
                 and isinstance(d["sources_to_targets"][0], list)
+                and len(d["sources_to_targets"][0]) >= expected_dests
+                and len(d["sources_to_targets"][0]) > 0
             ),
         )
         if not isinstance(data, Mapping):
             raise ValueError("Unexpected non-object Valhalla sources_to_targets response")
         rows = data.get("sources_to_targets")
-        if not isinstance(rows, list) or not rows or not isinstance(rows[0], list):
+        if (
+            not isinstance(rows, list)
+            or not rows
+            or not isinstance(rows[0], list)
+            or not rows[0]
+            or len(rows[0]) < expected_dests
+        ):
             raise ValueError("Unexpected Valhalla sources_to_targets response")
 
         row0 = rows[0]
         legs: list[CommuteLeg] = []
         for idx, dest in enumerate(destinations):
             cell = row0[idx] if idx < len(row0) and isinstance(row0[idx], Mapping) else {}
-            raw_dist_km = cell.get("distance")
-            raw_time_s = cell.get("time")
-            if raw_dist_km is None or raw_time_s is None:
+            dist_km = parse_finite_float(cell.get("distance"))
+            time_s = parse_finite_float(cell.get("time"))
+            if dist_km is None or time_s is None:
                 legs.append(
                     CommuteLeg(
                         destination_name=str(dest["name"]),
@@ -1185,14 +1139,14 @@ class OsmClient:
                     )
                 )
             else:
-                dur_s = round(float(raw_time_s), 1)
+                dur_s = round(time_s, 1)
                 legs.append(
                     CommuteLeg(
                         destination_name=str(dest["name"]),
                         destination_lat=float(dest["lat"]),
                         destination_lon=float(dest["lon"]),
                         mode=mode,
-                        distance_m=round(float(raw_dist_km) * 1000.0, 1),
+                        distance_m=round(dist_km * 1000.0, 1),
                         duration_s=dur_s,
                         duration_min=round(dur_s / 60.0, 2),
                         provider="valhalla",
@@ -1216,6 +1170,7 @@ class OsmClient:
         destinations: Sequence[Mapping[str, Any]],
         mode: CommuteMode,
     ) -> CommuteMatrixResult:
+        expected_dests = len(destinations)
         service, profile = _FOSSGIS_OSRM_PROFILES[mode]
         coords = [f"{origin_lon:.6f},{origin_lat:.6f}"] + [
             f"{float(d['lon']):.6f},{float(d['lat']):.6f}" for d in destinations
@@ -1238,9 +1193,13 @@ class OsmClient:
                 and isinstance(d.get("durations"), list)
                 and bool(d["durations"])
                 and isinstance(d["durations"][0], list)
+                and len(d["durations"][0]) >= expected_dests
+                and len(d["durations"][0]) > 0
                 and isinstance(d.get("distances"), list)
                 and bool(d["distances"])
                 and isinstance(d["distances"][0], list)
+                and len(d["distances"][0]) >= expected_dests
+                and len(d["distances"][0]) > 0
             ),
         )
         if not isinstance(data, Mapping) or data.get("code") != "Ok":
@@ -1264,9 +1223,9 @@ class OsmClient:
         )
         legs: list[CommuteLeg] = []
         for idx, dest in enumerate(destinations):
-            dur = durations_row[idx] if idx < len(durations_row) else None
-            dist = distances_row[idx] if idx < len(distances_row) else None
-            if dur is None or dist is None:
+            dur_val = parse_finite_float(durations_row[idx]) if idx < len(durations_row) else None
+            dist_val = parse_finite_float(distances_row[idx]) if idx < len(distances_row) else None
+            if dur_val is None or dist_val is None:
                 legs.append(
                     CommuteLeg(
                         destination_name=str(dest["name"]),
@@ -1279,14 +1238,14 @@ class OsmClient:
                     )
                 )
             else:
-                dur_s = round(float(dur), 1)
+                dur_s = round(dur_val, 1)
                 legs.append(
                     CommuteLeg(
                         destination_name=str(dest["name"]),
                         destination_lat=float(dest["lat"]),
                         destination_lon=float(dest["lon"]),
                         mode=mode,
-                        distance_m=round(float(dist), 1),
+                        distance_m=round(dist_val, 1),
                         duration_s=dur_s,
                         duration_min=round(dur_s / 60.0, 2),
                         provider="fossgis_osrm",

@@ -185,13 +185,13 @@ class SearchQuery(BaseModel):
     istat_code: str | None = None
     zone: str | None = None
     keywords: str | None = None
-    min_price: int | None = None
-    max_price: int | None = None
-    min_sqm: int | None = None
-    max_sqm: int | None = None
-    min_rooms: int | None = None
-    max_rooms: int | None = None
-    min_bathrooms: int | None = None
+    min_price: int | None = Field(default=None, ge=0)
+    max_price: int | None = Field(default=None, ge=0)
+    min_sqm: int | None = Field(default=None, ge=0)
+    max_sqm: int | None = Field(default=None, ge=0)
+    min_rooms: int | None = Field(default=None, ge=0)
+    max_rooms: int | None = Field(default=None, ge=0)
+    min_bathrooms: int | None = Field(default=None, ge=0)
     energy_class: str | None = None
     is_furnished: bool | None = None
     seller_type: Literal["all", "private", "agency"] = "all"
@@ -205,7 +205,21 @@ class SearchQuery(BaseModel):
     limit: int = Field(default=30, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
-    @field_validator("lat", "lon", "radius_m", mode="before")
+    @field_validator(
+        "lat",
+        "lon",
+        "radius_m",
+        "min_price",
+        "max_price",
+        "min_sqm",
+        "max_sqm",
+        "min_rooms",
+        "max_rooms",
+        "min_bathrooms",
+        "limit",
+        "offset",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_numeric(cls, v: Any) -> Any:
         if isinstance(v, bool):
@@ -225,6 +239,30 @@ class SearchQuery(BaseModel):
         ):
             raise ValueError(
                 f"radius_m must be a finite positive integer, got {self.radius_m!r}"
+            )
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and self.min_price > self.max_price
+        ):
+            raise ValueError(
+                f"min_price ({self.min_price}) cannot exceed max_price ({self.max_price})."
+            )
+        if (
+            self.min_sqm is not None
+            and self.max_sqm is not None
+            and self.min_sqm > self.max_sqm
+        ):
+            raise ValueError(
+                f"min_sqm ({self.min_sqm}) cannot exceed max_sqm ({self.max_sqm})."
+            )
+        if (
+            self.min_rooms is not None
+            and self.max_rooms is not None
+            and self.min_rooms > self.max_rooms
+        ):
+            raise ValueError(
+                f"min_rooms ({self.min_rooms}) cannot exceed max_rooms ({self.max_rooms})."
             )
         return self
 

@@ -19,6 +19,7 @@ from case_lombardia_mcp.models import (
     CoordPrecision,
     GeoPoint,
 )
+from case_lombardia_mcp.shared_utils import parse_finite_float
 
 GOOGLE_GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 GOOGLE_PLACES_NEARBY_URL = "https://places.googleapis.com/v1/places:searchNearby"
@@ -63,7 +64,6 @@ _GOOGLE_NEARBY_TYPES: tuple[str, ...] = (
 _LEGACY_FAIL_STATUSES: frozenset[str] = frozenset(
     {"REQUEST_DENIED", "OVER_QUERY_LIMIT", "OVER_DAILY_LIMIT", "UNKNOWN_ERROR"}
 )
-_LEGACY_CACHEABLE_STATUSES: frozenset[str] = frozenset({"OK", "ZERO_RESULTS"})
 _ROUTE_MATRIX_MAX_DESTS_TRAFFIC_AWARE = 100
 _ROUTE_MATRIX_MAX_DESTS_STANDARD = 625
 # gRPC status codes indicating quota/permission/auth/server failure -> trigger Valhalla fallback:
@@ -71,8 +71,59 @@ _ROUTE_MATRIX_MAX_DESTS_STANDARD = 625
 _ROUTE_MATRIX_FATAL_GRPC_CODES: frozenset[int] = frozenset({7, 8, 13, 14, 16})
 
 
-def _is_cacheable_google_legacy(data: Any) -> bool:
-    return isinstance(data, dict) and data.get("status") in _LEGACY_CACHEABLE_STATUSES
+def _has_valid_google_location(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    geom = item.get("geometry")
+    if not isinstance(geom, Mapping):
+        return False
+    loc = geom.get("location")
+    if not isinstance(loc, Mapping):
+        return False
+    return (
+        parse_finite_float(loc.get("lat")) is not None
+        and parse_finite_float(loc.get("lng")) is not None
+    )
+
+
+def _is_cacheable_google_geocode(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    results = data.get("results")
+    if not isinstance(results, list):
+        return False
+    status = str(data.get("status") or "").upper()
+    if status == "ZERO_RESULTS":
+        return True
+    if status != "OK" or not results:
+        return False
+    return _has_valid_google_location(results[0])
+
+
+def _is_cacheable_google_elevation(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("status") or "").upper() != "OK":
+        return False
+    results = data.get("results")
+    if not isinstance(results, list) or not results:
+        return False
+    first = results[0]
+    if not isinstance(first, Mapping):
+        return False
+    return parse_finite_float(first.get("elevation")) is not None
+
+
+def _is_cacheable_google_streetview(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    status = str(data.get("status") or "").upper()
+    if status == "ZERO_RESULTS":
+        return True
+    if status != "OK":
+        return False
+    pano_id = data.get("pano_id")
+    return isinstance(pano_id, str) and bool(pano_id.strip())
 
 
 def _is_cacheable_google_v1(data: Any) -> bool:
@@ -181,10 +232,14 @@ def _parse_google_geocode_result(
     loc = geom.get("location")
     if not isinstance(loc, Mapping) or "lat" not in loc or "lng" not in loc:
         return None
+    raw_lat = parse_finite_float(loc.get("lat"))
+    raw_lng = parse_finite_float(loc.get("lng"))
+    if raw_lat is None or raw_lng is None:
+        return None
     try:
         lat, lon = validate_lombardia_coords(
-            float(loc["lat"]),
-            float(loc["lng"]),
+            raw_lat,
+            raw_lng,
             allow_border_override=allow_border_override,
         )
     except (TypeError, ValueError):
@@ -379,7 +434,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="geocode",
                 cache_ttl_seconds=_GEOCODE_CACHE_TTL_S,
-                cache_validator=_is_cacheable_google_legacy,
+                cache_validator=_is_cacheable_google_geocode,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "geocode") from None
@@ -437,7 +492,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="reverse_geocode",
                 cache_ttl_seconds=_GEOCODE_CACHE_TTL_S,
-                cache_validator=_is_cacheable_google_legacy,
+                cache_validator=_is_cacheable_google_geocode,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "reverse_geocode") from None
@@ -722,7 +777,8 @@ class GoogleMapsClient:
                     )
                     continue
 
-                if str(cell.get("condition") or "").upper() not in {"", "ROUTE_EXISTS"}:
+                condition = str(cell.get("condition") or "").upper()
+                if condition not in {"", "ROUTE_EXISTS"}:
                     legs.append(
                         CommuteLeg(
                             destination_name=str(dest["name"]),
@@ -740,13 +796,12 @@ class GoogleMapsClient:
                 static_s = _parse_proto_duration_s(cell.get("staticDuration"))
                 dist_m: float | None = None
                 raw_dist = cell.get("distanceMeters")
-                if raw_dist is not None and not isinstance(raw_dist, bool):
-                    try:
-                        dist_val = float(raw_dist)
-                        if math.isfinite(dist_val):
-                            dist_m = round(dist_val, 1)
-                    except (ValueError, TypeError):
-                        dist_m = None
+                if raw_dist is not None:
+                    dist_val = parse_finite_float(raw_dist)
+                    if dist_val is not None:
+                        dist_m = round(dist_val, 1)
+                elif dur_s == 0.0 and condition in {"", "ROUTE_EXISTS"}:
+                    dist_m = 0.0
                 delay_min = (
                     round((dur_s - static_s) / 60.0, 2)
                     if dur_s is not None and static_s is not None
@@ -904,7 +959,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="elevation",
                 cache_ttl_seconds=_ELEVATION_CACHE_TTL_S,
-                cache_validator=_is_cacheable_google_legacy,
+                cache_validator=_is_cacheable_google_elevation,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "elevation") from None
@@ -925,7 +980,11 @@ class GoogleMapsClient:
             first = results[0]
             if not isinstance(first, Mapping):
                 raise TypeError("Elevation result entry is not a mapping")
-            return round(float(first["elevation"]), 1)
+            raw_elev = first["elevation"]
+            elev_val = parse_finite_float(raw_elev)
+            if elev_val is None:
+                raise ValueError(f"Non-finite or invalid elevation value: {raw_elev!r}")
+            return round(elev_val, 1)
         except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise GoogleMapsUnavailableError(
                 f"Google Elevation returned malformed payload: {exc}",
@@ -960,7 +1019,7 @@ class GoogleMapsClient:
                 cache_provider="google_maps",
                 cache_operation="streetview_metadata",
                 cache_ttl_seconds=_STREETVIEW_CACHE_TTL_S,
-                cache_validator=_is_cacheable_google_legacy,
+                cache_validator=_is_cacheable_google_streetview,
             )
         except RedactedHttpError as exc:
             raise self._handle_http_error(exc, "street_view_metadata") from None

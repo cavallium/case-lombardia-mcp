@@ -46,14 +46,20 @@ _TOP_FLOOR_RE = re.compile(r"\b(?:ultimo|attico|superattico|mansarda|sottotetto)
 _FLOOR_NEG_RE = re.compile(r"(?:^|(?<!\d)(?<!\d[°º])\s|[,:(/])-([1-5])(?:\b|$)")
 _FLOOR_S_NEG_RE = re.compile(r"\bs-?([1-5])\b")
 _SEMINTERRATO_RE = re.compile(
-    r"\b(?:seminterrato|seminterr\.?|interrato|sottostrada|sottosuolo)\b|(?:^|\s)s(?:\s|$)"
+    r"\b(?:seminterrato|seminterr\.?|interrato|sottostrada|sottosuolo)\b|(?:^|\s)s(?:\s|$|,|/(?=\s*\d))"
 )
 _RIALZATO_RE = re.compile(
-    r"\b(?:rialzato|rialz\.?|p\.?r\.?|piano\s+rialzato)\b|(?:^|\s)r(?:\s|$)"
+    r"\b(?:rialzato|rialz\.?|p\.?r\.?|piano\s+rialzato)\b|(?:^|\s)r(?:\s|$|,|/(?=\s*\d))"
 )
-_AMMEZZATO_RE = re.compile(r"\b(?:ammezzato|mezzanino)\b|(?:^|\s)m(?:\s|$)")
+_RIALZATO_SINGLE_STORY_RE = re.compile(
+    r"(?:(?:^|\s)(?:r|p\.?r\.?|rialzato|piano\s+rialzato))\s*(?:/|su|di)\s*1(?!\d)(?!\s*livell[oi]\b)\b"
+)
+_AMMEZZATO_RE = re.compile(r"\b(?:ammezzato|mezzanino)\b|(?:^|\s)m(?:\s|$|,|/(?=\s*\d))")
 _TERRA_RE = re.compile(
-    r"\b(?:terra|p\.?t\.?|piano\s+0|piano\s+zero)\b|(?:^|\s)t(?:\s|$)"
+    r"\b(?:terra|p\.?t\.?|piano\s+0|piano\s+zero)\b|(?:^|\s)t(?:\s|$|,|/(?=\s*\d))"
+)
+_TERRA_SINGLE_STORY_RE = re.compile(
+    r"(?:(?:^|\s)(?:t|p\.?t\.?|terra|piano\s+0|piano\s+zero))\s*(?:/|su|di)\s*1(?!\d)(?!\s*livell[oi]\b)\b"
 )
 _FLOOR_OF_TOTAL_RE = re.compile(
     r"(?<!-)\b(\d{1,2})\s*[°º]?(?:\s*piano)?\s*(?:su|di|/)\s*(\d{1,2})(?!\s*livell[oi]\b)\b"
@@ -65,7 +71,7 @@ _FLOOR_COUNT_PHRASE_RE = re.compile(
 )
 _FLOOR_INT_RE = re.compile(r"(?<!-)(?<!- )\b(\d{1,3})\s*[°º]?\b")
 
-_ITALIAN_ORDINALS: dict[str, float] = {
+ITALIAN_ORDINALS: dict[str, float] = {
     "primo": 1.0,
     "secondo": 2.0,
     "terzo": 3.0,
@@ -99,25 +105,54 @@ _APE_MISSING_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Whole-string APE code or leading code followed by parenthetical / kWh metric (e.g. "g (290 kWh/m2a)")
+# Parenthetical or metric-only missing notes (e.g. "Classe G (EPgl non indicato)", "B: IPE n.d.")
+_APE_METRIC_NOTE_RE = re.compile(
+    r"\([^)]*\)|\b(?:epgl(?:[.,_\s-]*nren)?|ipe)\s*[:=–—-]?\s*(?:non\s+indicat\w*\b|n\s*/\s*[da]\b|n\.?\s*[cd](?:\.(?!\w)|\b))",
+    re.IGNORECASE,
+)
+
+# Whole-string APE code or leading code followed by trailing parenthetical / kWh metric (e.g. "g (290 kWh/m2a)")
 _APE_WHOLE_OR_LEADING_RE = re.compile(
-    r"^\s*(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+])"
-    r"(?:\s*(?:$|\(.*\)|[-–—/:]?\s*(?:>=|<=|[<>≥≤])?\s*[\d.,]+\s*(?:kwh|ep|m2|m²).*$))",
+    r"^\s*(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+'’])"
+    r"(?:\s*(?:$|\([^)]*\)\s*$|[-–—/:|]?\s*(?:(?:ipe|ep(?:gl(?:[.,_\s-]*nren)?)?)\s*[:=]?\s*)?(?:>=|<=|[<>≥≤])?\s*[\d.,]+\s*(?:kwh|ep|m2|m²).*$))",
     re.IGNORECASE,
 )
 
 # Explicit APE context before class letter (e.g. "Classe energetica: B", "APE D", "Classe A+")
 _APE_CONTEXT_RE = re.compile(
     r"\b(?:classe(?:\s+energ(?:etica|\.?))?|ape|certificaz\w*\s+energ\w*|energ(?:etica|\.?))"
-    r"[\s:=–—-]{0,6}(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+])",
+    r"([\s:=–—-]{0,6})(A4|A3|A2|A1|A\+|[A-G])(?![A-Za-z0-9+'’])",
+    re.IGNORECASE,
+)
+
+# Prose word following lowercase 'a'/'e' (excluding APE energy-metric keywords)
+_APE_PROSE_FOLLOW_RE = re.compile(
+    r"^\s+(?!(?:kwh|ipe|epgl|ep\b))[a-zà-öø-ÿ]{2,}",
+    re.IGNORECASE,
+)
+
+# Unambiguous Italian boilerplate phrases after 'A' even in ALL-CAPS without explicit ':'/'=' separator
+_APE_A_BOILERPLATE_FOLLOW_RE = re.compile(
+    r"^\s+(?:carico|cura|norma|richiesta|disposizione)\b",
     re.IGNORECASE,
 )
 
 # Unambiguous multi-character Italian APE tokens anywhere in a clean APE field
 _APE_MULTICHAR_RE = re.compile(
-    r"(?<![A-Za-z0-9])(A4|A3|A2|A1|A\+)(?![A-Za-z0-9+])",
+    r"(?<![A-Za-z0-9])(A4|A3|A2|A1|A\+)(?![A-Za-z0-9+'’])",
     re.IGNORECASE,
 )
+
+
+def parse_finite_float(val: Any) -> float | None:
+    """Parse a scalar into a finite float, rejecting None, booleans, NaN, and Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def validate_finite_float(name: str, value: Any) -> float:
@@ -236,10 +271,14 @@ def normalize_floor(raw: Any) -> tuple[float | None, bool]:
     if _SEMINTERRATO_RE.search(text):
         return -1.0, is_top
     if _RIALZATO_RE.search(text):
+        if _RIALZATO_SINGLE_STORY_RE.search(text):
+            is_top = True
         return 0.5, is_top
     if _AMMEZZATO_RE.search(text):
         return 0.7, is_top
     if _TERRA_RE.search(text):
+        if _TERRA_SINGLE_STORY_RE.search(text):
+            is_top = True
         return 0.0, is_top
 
     # "N su M" / "N di M" / "N/M" (e.g. "5 su 5", "Piano 3 di 6")
@@ -253,7 +292,7 @@ def normalize_floor(raw: Any) -> tuple[float | None, bool]:
             return float(num), is_top
 
     # Italian ordinal words (primo .. dodicesimo)
-    for word, val in _ITALIAN_ORDINALS.items():
+    for word, val in ITALIAN_ORDINALS.items():
         if re.search(rf"\b{word}\b", text):
             return val, is_top
 
@@ -268,29 +307,63 @@ def normalize_floor(raw: Any) -> tuple[float | None, bool]:
     return None, is_top
 
 
+def _match_ape_context(text: str) -> str | None:
+    """Return the first valid APE class token after an explicit APE/classe/energ keyword."""
+    for match in _APE_CONTEXT_RE.finditer(text):
+        sep = match.group(1)
+        raw_token = match.group(2)
+        rest = text[match.end() :]
+        if raw_token in ("a", "e") and _APE_PROSE_FOLLOW_RE.match(rest):
+            continue
+        if (
+            raw_token.lower() == "a"
+            and ":" not in sep
+            and "=" not in sep
+            and _APE_A_BOILERPLATE_FOLLOW_RE.match(rest)
+        ):
+            continue
+        return raw_token
+    return None
+
+
 def normalize_ape_class(raw: Any) -> str | None:
     """Canonical Italian APE energy class parser returning `A4..G` or `None` if unknown/exempt.
 
     - Maps `"A+"` -> `"A2"` and `"A"` -> `"A1"` consistently with `ENERGY_CLASS_ORDER`.
-    - Rejects exempt/pending/missing values (`ESENTE`, `NON SOGGETTO`, `IN CORSO`, `NC`, `N/D`, ...).
+    - Rejects exempt/pending/missing values (`ESENTE`, `NON SOGGETTO`, `IN CORSO`, `NC`, `N/D`, ...),
+      while allowing parenthetical or metric-only notes like `"Classe G (EPgl non indicato)"`.
     - Requires whole-string/leading-metric match or explicit APE/classe/energ context for single letters
-      so Italian prose like `"Da redigere a cura del venditore"` returns `None`.
+      so Italian prose like `"APE a carico del venditore"` or `"Classe energetica: d'ufficio"` returns `None`.
     """
     if raw is None or isinstance(raw, bool):
         return None
     text = str(raw).strip()
-    if not text or _APE_MISSING_RE.search(text):
+    if not text:
         return None
 
-    match = (
-        _APE_WHOLE_OR_LEADING_RE.search(text)
-        or _APE_CONTEXT_RE.search(text)
-        or _APE_MULTICHAR_RE.search(text)
+    missing_check_text = _APE_METRIC_NOTE_RE.sub(" ", text)
+    if _APE_MISSING_RE.search(missing_check_text):
+        return None
+
+    stripped_missing_check = re.sub(r"[\s\-–—/:|]+$", "", missing_check_text).strip()
+    raw_token: str | None = None
+    leading = _APE_WHOLE_OR_LEADING_RE.search(text) or (
+        _APE_WHOLE_OR_LEADING_RE.search(stripped_missing_check)
+        if stripped_missing_check
+        else None
     )
-    if not match:
+    if leading:
+        raw_token = leading.group(1)
+    else:
+        raw_token = _match_ape_context(text)
+        if raw_token is None:
+            multi = _APE_MULTICHAR_RE.search(text)
+            if multi:
+                raw_token = multi.group(1)
+    if raw_token is None:
         return None
 
-    token = match.group(1).upper()
+    token = raw_token.upper()
     if token == "A+":
         return "A2"
     if token == "A":

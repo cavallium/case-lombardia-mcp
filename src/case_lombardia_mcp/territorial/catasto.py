@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlencode
 
@@ -24,6 +25,7 @@ from case_lombardia_mcp.lombardia import (
     normalize_province_code,
 )
 from case_lombardia_mcp.models import CadastreInfo
+from case_lombardia_mcp.shared_utils import fold_italian, parse_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -99,16 +101,6 @@ def _norm_particella(raw: Any) -> str:
     return s
 
 
-def _safe_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        f = float(value)
-    except (ValueError, TypeError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def build_getmap_url(
     lat: float,
     lon: float,
@@ -135,6 +127,22 @@ def build_getmap_url(
     return f"{ADE_WMS_URL}?{urlencode(params, safe=':,')}"
 
 
+_GENERIC_KV_HEADER_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("campo", "valore"),
+        ("attributo", "valore"),
+        ("proprieta", "valore"),
+        ("nome", "valore"),
+        ("chiave", "valore"),
+        ("attribute", "value"),
+        ("field", "value"),
+        ("key", "value"),
+        ("name", "value"),
+        ("property", "value"),
+    }
+)
+
+
 def _extract_kv_pairs_from_html(soup: BeautifulSoup) -> list[tuple[str, str]]:
     """Extract (key, value) pairs from MapServer HTML tables (vertical KV or horizontal header)."""
     pairs: list[tuple[str, str]] = []
@@ -142,11 +150,23 @@ def _extract_kv_pairs_from_html(soup: BeautifulSoup) -> list[tuple[str, str]]:
         rows = table.find_all("tr")
         if not rows:
             continue
-        # Check horizontal header table: first row has >= 2 <th> and subsequent rows have <td>
+        # Enter horizontal-header branch ONLY when data rows contain no <th> key cells
+        # and first row is not a generic 2-column KV header (e.g., Campo/Valore, Attribute/Value).
         first_ths = rows[0].find_all("th")
         first_tds = rows[0].find_all("td")
-        if len(first_ths) >= 2 and not first_tds and len(rows) >= 2:
-            headers = [th.get_text(" ", strip=True) for th in first_ths]
+        headers = [th.get_text(" ", strip=True) for th in first_ths]
+        is_generic_kv_header = (
+            len(headers) == 2
+            and (fold_italian(headers[0]), fold_italian(headers[1])) in _GENERIC_KV_HEADER_PAIRS
+        )
+        data_rows_have_th = any(row.find("th") is not None for row in rows[1:])
+        if (
+            len(first_ths) >= 2
+            and not first_tds
+            and len(rows) >= 2
+            and not data_rows_have_th
+            and not is_generic_kv_header
+        ):
             for row in rows[1:]:
                 cell_texts = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
                 for hdr, val in zip(headers, cell_texts, strict=False):
@@ -154,7 +174,8 @@ def _extract_kv_pairs_from_html(soup: BeautifulSoup) -> list[tuple[str, str]]:
                         pairs.append((hdr, val))
             continue
 
-        for row in rows:
+        vertical_rows = rows[1:] if (is_generic_kv_header and not first_tds) else rows
+        for row in vertical_rows:
             cell_tags = row.find_all(["th", "td"])
             if len(cell_tags) >= 2:
                 key = cell_tags[0].get_text(" ", strip=True)
@@ -211,13 +232,16 @@ def parse_ade_getfeatureinfo_html(html: str) -> dict[str, Any]:
         v = raw_v.strip()
         if not v:
             continue
-        if "nationalcadastralreference" in k.replace(" ", "") and "zoning" not in k:
+        k_compact = k.replace(" ", "")
+        if "nationalcadastralreference" in k_compact and "zoning" not in k:
             if parcel_ref is None and NATIONAL_REF_RE.match(v):
                 parcel_ref = v
-        elif "nationalcadastralzoningreference" in k.replace(" ", ""):
+            elif zoning_ref is None and ZONING_REF_RE.match(v):
+                zoning_ref = v
+        elif "nationalcadastralzoningreference" in k_compact:
             if zoning_ref is None and ZONING_REF_RE.match(v):
                 zoning_ref = v
-        elif "localid" in k.replace(" ", ""):
+        elif "localid" in k_compact:
             if parcel_local_id is None and v.startswith("IT.AGE.PLA."):
                 parcel_local_id = v
             elif zoning_local_id is None and v.startswith("IT.AGE.MAP."):
@@ -524,7 +548,7 @@ def _arcgis_rings_to_geojson(geometry: dict[str, Any] | None) -> dict[str, Any] 
     return {"type": "MultiPolygon", "coordinates": polygons}
 
 
-def _convert_utm32n_features_to_wgs84(features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _convert_utm32n_features_to_wgs84(features: Sequence[Any]) -> list[dict[str, Any]]:
     """Convert ArcGIS polygon ring vertices from UTM32N (EPSG:32632) to WGS84 [lon, lat]."""
     converted: list[dict[str, Any]] = []
     for feat in features:
@@ -882,8 +906,8 @@ class CatastoService:
                     raw_prov = attrs.get("PROVINCIA")
                     info.provincia = normalize_province_code(str(raw_prov) if raw_prov else None)
                     info.desc_qualita = attrs.get("DESC_QUALITA") or None
-                    info.parcel_area_sqm = _safe_float(attrs.get("Shape_Area"))
-                    info.parcel_perimeter_m = _safe_float(attrs.get("Shape_Length"))
+                    info.parcel_area_sqm = parse_finite_float(attrs.get("Shape_Area"))
+                    info.parcel_perimeter_m = parse_finite_float(attrs.get("Shape_Length"))
                     info.parcel_geometry_geojson = _arcgis_rings_to_geojson(
                         selected_feat.get("geometry")
                     )

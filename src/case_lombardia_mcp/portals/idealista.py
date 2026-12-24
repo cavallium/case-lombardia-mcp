@@ -16,6 +16,7 @@ from case_lombardia_mcp.models import (
     CoordPrecision,
     Listing,
     PortalStatus,
+    PropertyType,
     SearchQuery,
 )
 from case_lombardia_mcp.portals.base import (
@@ -38,6 +39,8 @@ from case_lombardia_mcp.portals.base import (
     parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
+    unescape_opt_text,
+    unescape_text,
 )
 from case_lombardia_mcp.shared_utils import fold_italian
 
@@ -112,14 +115,23 @@ def build_idealista_search_url(query: SearchQuery) -> str:
         filters.append(f"dimensione_{query.min_sqm}")
     if query.max_sqm is not None:
         filters.append(f"dimensione-max_{query.max_sqm}")
-    if query.min_rooms is not None:
-        room_map = {1: "monolocali", 2: "bilocali", 3: "trilocali", 4: "quadrilocali"}
-        if query.min_rooms in room_map:
-            filters.append(room_map[query.min_rooms])
-        elif query.min_rooms >= 5:
-            filters.append("5-locali-o-piu")
-    if query.min_bathrooms is not None and query.min_bathrooms >= 2:
-        filters.append("due-bagni")
+    if query.min_rooms is not None or query.max_rooms is not None:
+        room_slugs: tuple[tuple[int, str], ...] = (
+            (1, "monolocali"),
+            (2, "bilocali"),
+            (3, "trilocali"),
+            (4, "quadrilocali"),
+            (5, "5-locali-o-piu"),
+        )
+        lo = max(1, min(query.min_rooms, 5)) if query.min_rooms is not None else 1
+        hi = max(1, min(query.max_rooms, 5)) if query.max_rooms is not None else 5
+        if lo <= hi:
+            filters.extend(slug for r, slug in room_slugs if lo <= r <= hi)
+    if query.min_bathrooms is not None:
+        if query.min_bathrooms == 2:
+            filters.extend(["due-bagni", "tre-bagni-o-piu"])
+        elif query.min_bathrooms >= 3:
+            filters.append("tre-bagni-o-piu")
     if query.is_furnished is True:
         filters.append("arredato")
 
@@ -145,16 +157,27 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
     detailed = as_dict(elem.get("detailedType"))
     prop_raw = detailed.get("subTypology") or detailed.get("typology") or elem.get("propertyType")
     contract_type = normalize_contract_type(elem.get("operation"), default="sale")
-    property_type = normalize_property_type(prop_raw, default="apartment")
+    property_type: PropertyType = "apartment"
+    for prop_cand in (
+        detailed.get("subTypology"),
+        detailed.get("typology"),
+        elem.get("propertyType"),
+    ):
+        if prop_cand:
+            norm_pt = normalize_property_type(prop_cand, default="apartment")
+            if norm_pt != "other":
+                property_type = norm_pt
+                break
+            property_type = "other"
 
-    floor_raw = str(elem["floor"]) if elem.get("floor") is not None else None
+    floor_raw = unescape_opt_text(elem.get("floor"))
     floor_num, is_top_floor = parse_floor_info(floor_raw)
     if elem.get("topFloor") is True or str(prop_raw or "").lower() == "penthouse":
         is_top_floor = True
 
     lat = parse_coord(elem.get("latitude"), is_lat=True)
     lon = parse_coord(elem.get("longitude"), is_lat=False)
-    address_raw = str(elem.get("address") or "").strip() or None
+    address_raw = unescape_opt_text(elem.get("address"))
     coord_precision: CoordPrecision = "none"
     if lat is not None and lon is not None:
         if elem.get("showAddress") is True or has_explicit_civic(address_raw):
@@ -179,7 +202,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
                 photos.append(img["url"])
 
     suggested = as_dict(elem.get("suggestedTexts"))
-    title = str(
+    title = unescape_text(
         suggested.get("title")
         or elem.get("title")
         or f"{str(prop_raw or 'Immobile').capitalize()} - {elem.get('address') or elem.get('municipality') or ''}"
@@ -212,7 +235,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         property_type=property_type,
         status="active",
         title=title,
-        description=str(elem.get("description") or "").strip(),
+        description=unescape_text(elem.get("description")),
         price_eur=parse_positive_number(elem.get("price")),
         condo_fees_monthly=condo_fees,
         sqm=parse_positive_number(elem.get("size")),
@@ -223,7 +246,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         is_top_floor=is_top_floor,
         has_elevator=parse_bool_flag(elem.get("hasLift")),
         ape_class=ape_class,
-        condition=str(elem.get("status") or "") or None,
+        condition=unescape_opt_text(elem.get("status")),
         has_balcony=parse_bool_flag(elem.get("hasBalcony")),
         has_terrace=parse_bool_flag(elem.get("hasTerrace")),
         has_garden=parse_bool_flag(elem.get("hasGarden")),
@@ -231,14 +254,14 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         has_ac=parse_bool_flag(elem.get("hasAirConditioning")),
         is_furnished=parse_bool_flag(elem.get("furnished")),
         provincia=normalize_provincia(elem.get("province")),
-        comune=str(elem.get("municipality") or "").strip() or None,
-        quartiere=str(elem.get("district") or elem.get("neighborhood") or "").strip() or None,
+        comune=unescape_opt_text(elem.get("municipality")),
+        quartiere=unescape_opt_text(elem.get("district") or elem.get("neighborhood")),
         address_raw=address_raw,
         lat=lat,
         lon=lon,
         coord_precision=coord_precision,
         is_private_seller=bool(parse_bool_flag(elem.get("isPrivate"))),
-        agency_name=str(elem.get("agencyName") or "") or None,
+        agency_name=unescape_opt_text(elem.get("agencyName")),
         portal_published_at=str(elem.get("publicationDate") or "") or None,
         photos=list(dict.fromkeys(photos)),
         raw_payload=elem,
