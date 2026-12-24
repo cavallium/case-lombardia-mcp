@@ -21,8 +21,11 @@ from case_lombardia_mcp.portals.base import (
     ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    as_dict,
+    dedup_listings_by_id,
     first_present,
     has_explicit_civic,
+    is_unknown_bool_marker,
     normalize_contract_type,
     normalize_energy_class,
     normalize_property_type,
@@ -31,8 +34,8 @@ from case_lombardia_mcp.portals.base import (
     parse_coord,
     parse_floor_info,
     parse_italian_int,
-    parse_italian_number,
     parse_json_ld_listings,
+    parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
 )
@@ -123,6 +126,28 @@ def build_immobiliare_search_url(query: SearchQuery, *, location_slug: str | Non
     return f"{base}?{urlencode(params)}" if params else base
 
 
+def _merge_feature_flag(current: bool | None, value: bool | None) -> bool | None:
+    if value is False:
+        return False
+    if value is True and current is not False:
+        return True
+    return current
+
+
+def _eval_feature_list_value(raw_label: Any, raw_compact: Any) -> bool | None:
+    non_empty = [v for v in (raw_label, raw_compact) if v not in (None, "")]
+    if not non_empty:
+        return True
+    parsed_flags = [parse_bool_flag(v) for v in non_empty]
+    if any(flag is False for flag in parsed_flags):
+        return False
+    if any(flag is True for flag in parsed_flags):
+        return True
+    if all(is_unknown_bool_marker(v) for v in non_empty):
+        return None
+    return True
+
+
 def _parse_real_estate_obj(
     re_obj: dict[str, Any],
     *,
@@ -171,8 +196,8 @@ def _parse_real_estate_obj(
     else:
         price_eur = parse_positive_number(price_raw)
 
-    costs = prop.get("costs") if isinstance(prop.get("costs"), dict) else {}
-    condo_fees = parse_italian_number(
+    costs = as_dict(prop.get("costs"))
+    condo_fees = parse_monthly_condo_fees(
         first_present(costs.get("condominiumExpenses"), prop.get("condominiumExpenses"))
     )
 
@@ -191,7 +216,7 @@ def _parse_real_estate_obj(
 
     has_elevator = parse_bool_flag(prop.get("elevator"))
 
-    energy = prop.get("energy") if isinstance(prop.get("energy"), dict) else {}
+    energy = as_dict(prop.get("energy"))
     energy_cls = energy.get("class")
     if isinstance(energy_cls, dict):
         energy_raw = first_present(energy_cls.get("name"), energy_cls.get("value"))
@@ -218,21 +243,35 @@ def _parse_real_estate_obj(
             if not isinstance(f, dict):
                 continue
             ftype = str(f.get("type") or "").lower()
-            flabel = str(f.get("label") or "").lower()
+            raw_label = f.get("label")
+            raw_compact = f.get("compactLabel")
+            flabel = f"{raw_label or ''} {raw_compact or ''}".lower()
+            feat_val = _eval_feature_list_value(raw_label, raw_compact)
             if "balcon" in ftype or "balcon" in flabel:
-                has_balcony = True
-            if "terrazz" in ftype or "terrazz" in flabel:
-                has_terrace = True
-            if "giardin" in ftype or "giardin" in flabel:
-                has_garden = True
-            if "garage" in ftype or "box" in flabel or "posto auto" in flabel:
-                has_parking = True
-            if "climatizz" in flabel or "aria condizion" in flabel:
-                has_ac = True
-            if "arredat" in flabel:
-                is_furnished = "non arredat" not in flabel
+                has_balcony = _merge_feature_flag(has_balcony, feat_val)
+            if "terrazz" in ftype or "terrace" in ftype or "terrazz" in flabel:
+                has_terrace = _merge_feature_flag(has_terrace, feat_val)
+            if "giardin" in ftype or "garden" in ftype or "giardin" in flabel:
+                has_garden = _merge_feature_flag(has_garden, feat_val)
+            if (
+                "garage" in ftype
+                or "parking" in ftype
+                or "box" in flabel
+                or "posto auto" in flabel
+                or "garage" in flabel
+            ):
+                has_parking = _merge_feature_flag(has_parking, feat_val)
+            if (
+                "aircondition" in ftype
+                or "climatizz" in ftype
+                or "climatizz" in flabel
+                or "aria condizion" in flabel
+            ):
+                has_ac = _merge_feature_flag(has_ac, feat_val)
+            if "arredat" in flabel or "furnish" in ftype or "furnit" in ftype:
+                is_furnished = _merge_feature_flag(is_furnished, feat_val)
 
-    loc = prop.get("location") if isinstance(prop.get("location"), dict) else {}
+    loc = as_dict(prop.get("location"))
     lat = parse_coord(loc.get("latitude"), is_lat=True)
     lon = parse_coord(loc.get("longitude"), is_lat=False)
     address_raw = str(loc.get("address") or "").strip() or None
@@ -248,18 +287,18 @@ def _parse_real_estate_obj(
     if lat is not None and lon is not None:
         coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
 
-    adv = re_obj.get("advertiser") if isinstance(re_obj.get("advertiser"), dict) else {}
-    agency = adv.get("agency") if isinstance(adv.get("agency"), dict) else {}
+    adv = as_dict(re_obj.get("advertiser"))
+    agency = as_dict(adv.get("agency"))
     agency_name = str(agency.get("displayName") or agency.get("name") or "").strip() or None
     is_private = agency_name is None
 
     photos: list[str] = []
-    multimedia = prop.get("multimedia") if isinstance(prop.get("multimedia"), dict) else {}
+    multimedia = as_dict(prop.get("multimedia"))
     raw_photos = multimedia.get("photos")
     if isinstance(raw_photos, list):
         for p in raw_photos:
             if isinstance(p, dict):
-                urls = p.get("urls") if isinstance(p.get("urls"), dict) else {}
+                urls = as_dict(p.get("urls"))
                 u = urls.get("large") or urls.get("medium") or urls.get("small") or p.get("url")
                 if isinstance(u, str) and u.startswith("http"):
                     photos.append(u)
@@ -350,16 +389,6 @@ def _extract_next_data_results(next_data: dict[str, Any]) -> list[dict[str, Any]
     return found
 
 
-def _dedup_listings(listings: list[Listing]) -> list[Listing]:
-    seen: set[str] = set()
-    unique: list[Listing] = []
-    for item in listings:
-        if item.portal_listing_id not in seen:
-            seen.add(item.portal_listing_id)
-            unique.append(item)
-    return unique
-
-
 def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> list[Listing]:
     """Parse Immobiliare.it Next.js JSON, search results, or Apify export into canonical Listings."""
     listings: list[Listing] = []
@@ -370,7 +399,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
                 parsed = _parse_real_estate_obj(item, default_url=default_url)
                 if parsed is not None:
                     listings.append(parsed)
-            return _dedup_listings(listings)
+            return dedup_listings_by_id(listings)
         if "results" in payload and isinstance(payload["results"], list):
             for item in payload["results"]:
                 if isinstance(item, dict):
@@ -379,7 +408,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
                     )
                     if parsed is not None:
                         listings.append(parsed)
-            return _dedup_listings(listings)
+            return dedup_listings_by_id(listings)
         if "realEstate" in payload or "properties" in payload:
             parsed = _parse_real_estate_obj(payload, default_url=default_url)
             return [parsed] if parsed is not None else []
@@ -397,7 +426,7 @@ def parse_immobiliare_json(payload: Any, *, default_url: str | None = None) -> l
             )
             if parsed is not None:
                 listings.append(parsed)
-    return _dedup_listings(listings)
+    return dedup_listings_by_id(listings)
 
 
 def parse_immobiliare_html(html: str, *, default_url: str | None = None) -> list[Listing]:
@@ -475,7 +504,7 @@ class ImmobiliareAdapter:
             id_prov = str(entry.get("idProvincia") or "").strip().upper()
             if (fk_reg and fk_reg != "lom") or (id_prov and id_prov not in LOMBARDIA_PROVINCE_CODES):
                 continue
-            center = entry.get("center") if isinstance(entry.get("center"), dict) else {}
+            center = as_dict(entry.get("center"))
             lombardia_matches.append(
                 {
                     "id": str(entry.get("id") or ""),

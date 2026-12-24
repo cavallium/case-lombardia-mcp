@@ -380,14 +380,21 @@ def lookup_lombardia_comune(
     candidates = _lombardia_comuni_index().get(target)
     if not candidates:
         return None
-    if provincia:
-        prov_info = resolve_province(provincia)
-        prov_sigla = prov_info.sigla if prov_info is not None else provincia.strip().upper()
+    prov_sigla = normalize_province_code(provincia)
+    if prov_sigla is not None:
         for prov, istat in candidates:
             if prov == prov_sigla:
                 return prov, istat
         return None
     return candidates[0]
+
+
+def normalize_province_code(provincia: str | None) -> str | None:
+    """Normalize a Lombardia province name/alias/code to its 2-letter sigla, or stripped upper string."""
+    if not provincia or not provincia.strip():
+        return None
+    info = resolve_province(provincia)
+    return info.sigla if info is not None else provincia.strip().upper()
 
 
 def to_omi_province(sigla: str) -> str:
@@ -450,7 +457,7 @@ def get_climatic_zone(provincia: str | None) -> str:
     info = resolve_province(provincia)
     if info is not None:
         return info.climatic_zone
-    return CLIMATIC_ZONES.get(provincia.strip().upper(), "E")
+    return "E"
 
 
 def candidate_omi_provinces(lat: float, lon: float) -> list[str]:

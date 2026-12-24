@@ -16,7 +16,11 @@ from typing import Any
 from case_lombardia_mcp.db import Database
 from case_lombardia_mcp.geo_math import validate_lombardia_coords
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
-from case_lombardia_mcp.lombardia import ATTRIBUTIONS, LOMBARDIA_PROVINCE_CODES, resolve_province
+from case_lombardia_mcp.lombardia import (
+    ATTRIBUTIONS,
+    LOMBARDIA_PROVINCE_CODES,
+    normalize_province_code,
+)
 from case_lombardia_mcp.models import SeismicHazard
 from case_lombardia_mcp.shared_utils import (
     clean_arcgis_value,
@@ -57,16 +61,6 @@ SEISMIC_ZONA_DESCRIPTIONS: dict[str, str] = {
 
 _DPC_CSV_PATH_RE = re.compile(r"/static/[a-f0-9]+/classificazione-sismica[^\"'\s]+\.csv", re.I)
 _SEISMIC_ZONE_RE = re.compile(r"^(?:zona\s*)?([1-4])(?:\.0+)?$", re.IGNORECASE)
-
-
-def _norm_provincia(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    text = raw.strip()
-    if not text:
-        return None
-    info = resolve_province(text)
-    return info.sigla if info is not None else text.upper()
 
 
 def _normalize_seismic_zone(raw: Any) -> str | None:
@@ -149,7 +143,7 @@ def _match_bundled_comune(comune: str, provincia: str | None = None) -> dict[str
     target = normalize_comune_name(comune)
     if not target:
         return None
-    prov_up = _norm_provincia(provincia)
+    prov_up = normalize_province_code(provincia)
     rows = load_bundled_dpc_rows()
 
     def _matches_prov(r: dict[str, Any]) -> bool:
@@ -342,75 +336,86 @@ class SeismicService:
         }
 
         if isinstance(pga_res, dict) and not pga_res.get("error"):
-            for item in pga_res.get("results") or []:
-                attrs = item.get("attributes") or {}
-                for key in (
-                    "Classify.Pixel Value",
-                    "Stretch.Pixel Value",
-                    "Pixel Value",
-                    "VALUE",
-                    "AG",
-                ):
-                    val = _parse_float(attrs.get(key))
-                    if val is not None and math.isfinite(val) and 0.0 <= val <= 2.0:
-                        out["ag_point"] = round(val, 6)
+            pga_results = pga_res.get("results")
+            if isinstance(pga_results, list):
+                for item in pga_results:
+                    if not isinstance(item, dict):
+                        continue
+                    attrs = item.get("attributes")
+                    if not isinstance(attrs, dict):
+                        continue
+                    for key in (
+                        "Classify.Pixel Value",
+                        "Stretch.Pixel Value",
+                        "Pixel Value",
+                        "VALUE",
+                        "AG",
+                    ):
+                        val = _parse_float(attrs.get(key))
+                        if val is not None and math.isfinite(val) and 0.0 <= val <= 2.0:
+                            out["ag_point"] = round(val, 6)
+                            break
+                    if out["ag_point"] is not None:
                         break
-                if out["ag_point"] is not None:
-                    break
         else:
             out["degraded"].append("rl_peric_sismica_unavailable")
 
         if isinstance(att_res, dict) and not att_res.get("error"):
             amps: list[str] = []
-            for item in att_res.get("results") or []:
-                layer_id = item.get("layerId")
-                attrs = item.get("attributes") or {}
-                if layer_id == 64:
-                    z = pick_arcgis_attr(
-                        attrs,
-                        "zona sismica",
-                        "zona sism",
-                        "zona",
-                    )
-                    norm_z = _normalize_seismic_zone(z) or _normalize_seismic_zone(
-                        clean_arcgis_value(item.get("value"))
-                    )
-                    if norm_z:
-                        out["zona_sism"] = norm_z
-                    c = pick_arcgis_attr(
-                        attrs,
-                        "comune",
-                        "nome com",
-                        "nome comune",
-                        "den com",
-                        "denominazione comune",
-                    )
-                    if c:
-                        out["comune"] = str(c).strip()
-                    ist = pick_arcgis_attr(
-                        attrs,
-                        "cod istat",
-                        "codice istat",
-                        "pro com",
-                        "istat",
-                    )
-                    norm_ist = normalize_istat_code(ist)
-                    if norm_ist:
-                        out["cod_istat"] = norm_ist
-                elif layer_id == 65:
-                    eff = pick_arcgis_attr(
-                        attrs,
-                        "effetti scenario",
-                        "scenario",
-                        "descrizione",
-                    )
-                    if eff:
-                        eff_s = str(eff).strip()
-                        if eff_s and eff_s not in amps:
-                            amps.append(eff_s)
-                    val_code = clean_arcgis_value(item.get("value"))
-                    if val_code and val_code not in amps:
-                        amps.append(val_code)
+            att_results = att_res.get("results")
+            if isinstance(att_results, list):
+                for item in att_results:
+                    if not isinstance(item, dict):
+                        continue
+                    layer_id = item.get("layerId")
+                    raw_attrs = item.get("attributes")
+                    attrs = raw_attrs if isinstance(raw_attrs, dict) else {}
+                    if layer_id == 64:
+                        z = pick_arcgis_attr(
+                            attrs,
+                            "zona sismica",
+                            "zona sism",
+                            "zona",
+                        )
+                        norm_z = _normalize_seismic_zone(z) or _normalize_seismic_zone(
+                            clean_arcgis_value(item.get("value"))
+                        )
+                        if norm_z:
+                            out["zona_sism"] = norm_z
+                        c = pick_arcgis_attr(
+                            attrs,
+                            "comune",
+                            "nome com",
+                            "nome comune",
+                            "den com",
+                            "denominazione comune",
+                        )
+                        if c:
+                            out["comune"] = str(c).strip()
+                        ist = pick_arcgis_attr(
+                            attrs,
+                            "cod istat",
+                            "codice istat",
+                            "pro com",
+                            "istat",
+                        )
+                        norm_ist = normalize_istat_code(ist)
+                        if norm_ist:
+                            out["cod_istat"] = norm_ist
+                    elif layer_id == 65:
+                        eff = pick_arcgis_attr(
+                            attrs,
+                            "effetti scenario",
+                            "scenario",
+                            "descrizione",
+                        )
+                        if eff:
+                            eff_s = str(eff).strip()
+                            if eff_s and eff_s not in amps:
+                                amps.append(eff_s)
+                        val_code = clean_arcgis_value(item.get("value"))
+                        if val_code and val_code not in amps:
+                            amps.append(val_code)
             out["local_amplification"] = amps
         else:
             out["degraded"].append("rl_attestato_seismic_unavailable")
@@ -443,7 +448,7 @@ class SeismicService:
                 return row, False
 
         if comune and comune.strip():
-            norm_prov = _norm_provincia(provincia)
+            norm_prov = normalize_province_code(provincia)
             row = await self.db.find_seismic_by_comune(comune, provincia=norm_prov)
             if row is not None:
                 return row, bool(norm_istat)
@@ -470,7 +475,7 @@ class SeismicService:
             raise ValueError("Provide both lat and lon together, or neither.")
         norm_input_istat = normalize_istat_code(cod_istat)
         clean_comune = comune.strip() if comune and comune.strip() else None
-        norm_input_prov = _norm_provincia(provincia)
+        norm_input_prov = normalize_province_code(provincia)
         if lat is None and not norm_input_istat and not clean_comune:
             raise ValueError("Provide (lat, lon), cod_istat, or comune for seismic assessment.")
 
@@ -500,12 +505,20 @@ class SeismicService:
             lat, lon = validate_lombardia_coords(
                 lat, lon, allow_border_override=allow_border_override
             )
-            attributions.append(ATTRIBUTIONS["rl_geoportale"])
             pt = await self._fetch_point_seismic(lat, lon)
             ag_point = pt.get("ag_point")
             local_amplification = list(pt.get("local_amplification") or [])
             rl_zona = _normalize_seismic_zone(pt.get("zona_sism"))
-            degraded.extend(pt.get("degraded") or [])
+            pt_degraded = list(pt.get("degraded") or [])
+            degraded.extend(pt_degraded)
+            if (
+                not (
+                    "rl_peric_sismica_unavailable" in pt_degraded
+                    and "rl_attestato_seismic_unavailable" in pt_degraded
+                )
+                and ATTRIBUTIONS["rl_geoportale"] not in attributions
+            ):
+                attributions.append(ATTRIBUTIONS["rl_geoportale"])
 
             # If DPC lookup hadn't matched yet (e.g. coords-only or unmapped legacy ISTAT),
             # try resolving via RL Layer 64 cod_istat or comune name!

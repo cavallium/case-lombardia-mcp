@@ -228,7 +228,7 @@ def compute_quietness_score(
     bars_pubs_within_150m: int,
     airport_exposure: Sequence[Mapping[str, Any]],
 ) -> tuple[float, list[dict[str, Any]]]:
-    """Compute deterministic 0-100 Quietness Score using research-geo-pro.md §1.2 penalties."""
+    """Compute deterministic 0-100 Quietness Score from road, rail, nightlife, industrial, power, and airport noise penalties."""
     score = 100.0
     penalties: list[dict[str, Any]] = []
 
@@ -319,7 +319,7 @@ def compute_walkability_score(
     amenity_counts: Mapping[str, int],
     nearest_amenities_m: Mapping[str, float],
 ) -> float:
-    """Compute deterministic 0-100 Walkability Score with per-category caps (research-geo-pro.md §1.2).
+    """Compute deterministic 0-100 Walkability Score from nearby amenity counts and distances with per-category caps.
 
     Category caps sum to 100:
       - supermarket_grocery: 25
@@ -472,10 +472,31 @@ def _extract_geom_segments(
     return segments, had_invalid
 
 
+def _split_closed_subloops(
+    chain: list[tuple[float, float]],
+    closed: list[list[tuple[float, float]]],
+) -> list[tuple[float, float]]:
+    """Split off closed sub-loops (len >= 4) formed by a repeated vertex, returning the remainder."""
+    while True:
+        seen: dict[tuple[float, float], int] = {}
+        split_at: tuple[int, int] | None = None
+        for idx, pt in enumerate(chain):
+            prev = seen.get(pt)
+            if prev is not None and idx - prev >= 3:
+                split_at = (prev, idx)
+                break
+            seen[pt] = idx
+        if split_at is None:
+            return chain
+        start, end = split_at
+        closed.append(chain[start : end + 1])
+        chain = chain[:start] + chain[end:]
+
+
 def _collect_closed_rings(
     intact_ways: Sequence[list[tuple[float, float]]],
 ) -> list[list[tuple[float, float]]]:
-    """Collect already-closed rings and greedily stitch open ways into closed multipolygon rings."""
+    """Collect already-closed rings and stitch open ways into closed multipolygon rings."""
     closed: list[list[tuple[float, float]]] = []
     open_ways: list[list[tuple[float, float]]] = []
     for way in intact_ways:
@@ -485,24 +506,37 @@ def _collect_closed_rings(
             open_ways.append(list(way))
 
     while open_ways:
-        chain = open_ways.pop(0)
+        chain = _split_closed_subloops(open_ways.pop(0), closed)
         progressed = True
-        while progressed and chain[0] != chain[-1]:
+        while progressed and len(chain) >= 2 and chain[0] != chain[-1]:
             progressed = False
+            endpoints = {chain[0], chain[-1]}
+            chosen_idx: int | None = None
+            # Prefer candidates that directly close the current ring before extending.
             for idx, cand in enumerate(open_ways):
-                if cand[0] == chain[-1]:
-                    chain.extend(cand[1:])
-                elif cand[-1] == chain[-1]:
-                    chain.extend(reversed(cand[:-1]))
-                elif cand[-1] == chain[0]:
-                    chain = cand[:-1] + chain
-                elif cand[0] == chain[0]:
-                    chain = list(reversed(cand[1:])) + chain
-                else:
-                    continue
-                open_ways.pop(idx)
-                progressed = True
+                if {cand[0], cand[-1]} == endpoints and len(chain) + len(cand) - 1 >= 4:
+                    chosen_idx = idx
+                    break
+            if chosen_idx is None:
+                for idx, cand in enumerate(open_ways):
+                    if cand[0] in endpoints or cand[-1] in endpoints:
+                        chosen_idx = idx
+                        break
+            if chosen_idx is None:
                 break
+
+            cand = open_ways.pop(chosen_idx)
+            if cand[0] == chain[-1]:
+                chain.extend(cand[1:])
+            elif cand[-1] == chain[-1]:
+                chain.extend(reversed(cand[:-1]))
+            elif cand[-1] == chain[0]:
+                chain = cand[:-1] + chain
+            elif cand[0] == chain[0]:
+                chain = list(reversed(cand[1:])) + chain
+            chain = _split_closed_subloops(chain, closed)
+            progressed = True
+
         if len(chain) >= 4 and chain[0] == chain[-1]:
             closed.append(chain)
 
@@ -569,28 +603,30 @@ def _element_distance_m(lat: float, lon: float, element: Mapping[str, Any]) -> f
                 if not had_invalid and len(segments) == 1:
                     outer_intact.append(segments[0])
 
-        if outer_segments:
-            in_inner = False
+        if outer_segments or inner_segments:
+            inner_hits = 0
             if is_area:
                 outer_rings = _collect_closed_rings(outer_intact)
                 inner_rings = _collect_closed_rings(inner_intact)
-                in_outer = any(
+                outer_hits = sum(
                     point_in_ring(lat, lon, [(p_lon, p_lat) for p_lat, p_lon in ring])
                     for ring in outer_rings
                 )
-                if in_outer:
-                    in_inner = any(
-                        point_in_ring(lat, lon, [(p_lon, p_lat) for p_lat, p_lon in ring])
-                        for ring in inner_rings
-                    )
-                    if not in_inner:
-                        return 0.0
+                inner_hits = sum(
+                    point_in_ring(lat, lon, [(p_lon, p_lat) for p_lat, p_lon in ring])
+                    for ring in inner_rings
+                )
+                if outer_hits > inner_hits:
+                    return 0.0
             candidate_segments = (
                 [*outer_segments, *inner_segments]
-                if in_inner and inner_segments
+                if inner_hits > 0 and inner_segments
                 else outer_segments
             )
-            return min(point_to_polyline_distance_m(lat, lon, seg) for seg in candidate_segments)
+            if candidate_segments:
+                return min(
+                    point_to_polyline_distance_m(lat, lon, seg) for seg in candidate_segments
+                )
 
     coords = _extract_element_coords(element)
     if coords is None:
@@ -947,7 +983,7 @@ class OsmClient:
                 quietness_penalties=penalties,
                 airport_exposure=airport_exposure,
                 degraded_features=degraded,
-                attributions=[ATTRIBUTIONS["osm"]],
+                attributions=[],
             )
 
         (
@@ -1196,7 +1232,16 @@ class OsmClient:
             cache_provider="fossgis_osrm",
             cache_operation=f"matrix_{mode}",
             cache_ttl_seconds=ROUTING_CACHE_TTL_S,
-            cache_validator=lambda d: isinstance(d, dict) and d.get("code") == "Ok",
+            cache_validator=lambda d: (
+                isinstance(d, dict)
+                and d.get("code") == "Ok"
+                and isinstance(d.get("durations"), list)
+                and bool(d["durations"])
+                and isinstance(d["durations"][0], list)
+                and isinstance(d.get("distances"), list)
+                and bool(d["distances"])
+                and isinstance(d["distances"][0], list)
+            ),
         )
         if not isinstance(data, Mapping) or data.get("code") != "Ok":
             raise ValueError(f"FOSSGIS OSRM table error: {data.get('code') if isinstance(data, Mapping) else 'invalid'}")

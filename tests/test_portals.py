@@ -1621,8 +1621,11 @@ async def test_pi16_idealista_v35_apify_fallback_filters_center_and_ld(
         # _build_v35_form must NOT send exact-match bedrooms for Italian min_rooms
         form = adapter._build_v35_form(SearchQuery(comune="Treviglio", min_rooms=3, max_rooms=4))
         assert "bedrooms" not in form
-        # _resolve_center resolves Treviglio -> BG capoluogo, not MI
-        lat, lon = adapter._resolve_center(SearchQuery(comune="Treviglio"))
+        # _resolve_center_with_fallback resolves Treviglio -> BG capoluogo, not MI
+        lat, lon, center_warn = adapter._resolve_center_with_fallback(
+            SearchQuery(comune="Treviglio")
+        )
+        assert center_warn is not None
         assert lat == pytest.approx(45.6947, abs=0.01)
         assert lon == pytest.approx(9.66871, abs=0.01)
         assert "treviglio-bergamo" in build_idealista_search_url(SearchQuery(comune="Treviglio"))
@@ -2204,6 +2207,402 @@ def test_r3r3_parse_bool_flag_colon_and_equals_zero() -> None:
         "Box auto: 10",
     ):
         assert parse_bool_flag(truthy) is True, f"Expected True for {truthy!r}"
+
+
+# =============================================================================
+# Round 4 Hardening Regression Tests (R4P-2..R4P-5, R4P-12..R4P-14, R4D-13)
+# =============================================================================
+
+
+def test_r4p2_parse_bool_flag_italian_qualifiers_and_subito_balcony_terrace() -> None:
+    from case_lombardia_mcp.portals.base import parse_bool_flag
+
+    for truthy in (
+        "Ascensore senza barriere architettoniche",
+        "Posto auto non assegnato",
+        "Posto auto non esclusivo",
+        "Giardino non privato",
+        "Sì, non a norma",
+        "Sì, posto auto non assegnato",
+        "Yes, shared garden",
+    ):
+        assert parse_bool_flag(truthy) is True, f"Expected True for {truthy!r}"
+
+    assert parse_bool_flag("Impianto non a norma") is None
+
+    for falsy in (
+        "Sì, non arredato",
+        "Sì, non presente",
+        "Sì, non incluso",
+        "Sì, non disponibile",
+    ):
+        assert parse_bool_flag(falsy) is False, f"Expected False for {falsy!r}"
+
+    ad = _make_subito_ad()
+    ad["features"] = [
+        {"uri": "/balcony", "values": [{"key": "1", "value": "Balcone, senza terrazzo"}]},
+    ]
+    parsed = parse_subito_ad(ad)
+    assert parsed is not None
+    assert parsed.has_balcony is True
+    assert parsed.has_terrace is False
+
+
+def test_r4p3_contract_type_json_ld_idealista_and_past_participle() -> None:
+    from case_lombardia_mcp.portals.base import normalize_contract_type, parse_json_ld_payload
+
+    # Past-participle "affittato/a" must NOT override explicit sale markers
+    assert normalize_contract_type("vendita-bilocale-affittato-a-reddito") == "sale"
+    assert normalize_contract_type("Vendesi trilocale affittata a reddito") == "sale"
+    assert normalize_contract_type("affitto-bilocale-milano") == "rent"
+    assert normalize_contract_type("Bilocale in locazione Milano") == "rent"
+
+    # JSON-LD businessFunction LeaseOut overrides canonical URL without 'affitto'
+    ld_lease = {
+        "@type": "Apartment",
+        "name": "Trilocale luminoso zona Isola",
+        "url": "https://www.idealista.it/immobile/123456/",
+        "offers": {
+            "price": 1450,
+            "businessFunction": "http://purl.org/goodrelations/v1#LeaseOut",
+        },
+    }
+    res_lease = parse_json_ld_payload(ld_lease, portal="idealista")
+    assert len(res_lease) == 1
+    assert res_lease[0].contract_type == "rent"
+
+    # JSON-LD name with 'in affitto' + canonical URL
+    ld_name = {
+        "@type": "Apartment",
+        "name": "Bilocale in affitto in Via Torino",
+        "url": "https://www.idealista.it/immobile/654321/",
+        "offers": {"price": 1200},
+    }
+    res_name = parse_json_ld_payload(ld_name, portal="idealista")
+    assert len(res_name) == 1
+    assert res_name[0].contract_type == "rent"
+
+    # Idealista DOM fallback uses title + url for contract classification
+    html_rent = """
+    <html>
+      <head><link rel="canonical" href="https://www.idealista.it/immobile/778899/" /></head>
+      <body>
+        <h1 class="main-info__title-main">Bilocale in affitto in via Borsieri, Milano</h1>
+        <span class="info-data-price">1.350 €/mese</span>
+      </body>
+    </html>
+    """
+    dom_res = parse_idealista_html(html_rent)
+    assert len(dom_res) == 1
+    assert dom_res[0].contract_type == "rent"
+
+
+def test_r4p4_immobiliare_feature_list_negations_and_english_types() -> None:
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    payload = {
+        "id": 9044001,
+        "title": "Trilocale test featureList",
+        "properties": [
+            {
+                "surfaceValue": "85 m²",
+                "rooms": "3",
+                "featureList": [
+                    {"type": "balcony", "label": "No"},
+                    {"type": "balcony", "label": "Balcone"},  # Must NOT overwrite False -> True
+                    {"type": "garage", "label": "Nessun box"},
+                    {"label": "Senza aria condizionata"},
+                    {"type": "terrace", "compactLabel": "Terrazzo 18 mq"},
+                    {"type": "garden", "label": "Giardino condominiale"},
+                ],
+            }
+        ],
+    }
+    items = parse_immobiliare_json(payload)
+    assert len(items) == 1
+    item = items[0]
+    assert item.has_balcony is False
+    assert item.has_parking is False
+    assert item.has_ac is False
+    assert item.has_terrace is True
+    assert item.has_garden is True
+
+    # compactLabel negation & unknown marker handling
+    payload2 = {
+        "id": 9044002,
+        "title": "Bilocale compactLabel",
+        "properties": [
+            {
+                "featureList": [
+                    {"type": "terrace", "compactLabel": "No"},
+                    {"type": "garden", "label": "No"},
+                    {"type": "balcony", "label": "Non indicato"},
+                ],
+            }
+        ],
+    }
+    items2 = parse_immobiliare_json(payload2)
+    assert len(items2) == 1
+    assert items2[0].has_terrace is False
+    assert items2[0].has_garden is False
+    assert items2[0].has_balcony is None
+
+
+def test_r4p5_parse_monthly_condo_fees_across_portals_and_manual() -> None:
+    from case_lombardia_mcp.portals.base import parse_monthly_condo_fees
+    from case_lombardia_mcp.portals.casa import parse_casa_json
+    from case_lombardia_mcp.portals.immobiliare import parse_immobiliare_json
+
+    assert parse_monthly_condo_fees("€ 2.400/anno") == 200.0
+    assert parse_monthly_condo_fees("1.800 € all'anno") == 150.0
+    assert parse_monthly_condo_fees("1.500 € all’anno") == 125.0
+    assert parse_monthly_condo_fees("1200 € annui") == 100.0
+    assert parse_monthly_condo_fees("2.400 € annuali") == 200.0
+    assert parse_monthly_condo_fees("1200 per anno") == 100.0
+    assert parse_monthly_condo_fees("1200 yearly") == 100.0
+    assert parse_monthly_condo_fees({"value": 2400, "formattedValue": "€ 2.400/anno"}) == 200.0
+    assert parse_monthly_condo_fees({"amount": 150, "label": "€ 150/mese"}) == 150.0
+
+    # Immobiliare nested dict with annual marker
+    imm = parse_immobiliare_json(
+        {
+            "id": 9055001,
+            "title": "Test Immobiliare annual fees",
+            "properties": [
+                {"costs": {"condominiumExpenses": {"value": 2400, "formattedValue": "€ 2.400/anno"}}}
+            ],
+        }
+    )
+    assert len(imm) == 1
+    assert imm[0].condo_fees_monthly == 200.0
+
+    # Casa.it annual string
+    casa = parse_casa_json({"id": "9055002", "title": "Casa annual", "condoFees": "€ 1.800/anno"})
+    assert len(casa) == 1
+    assert casa[0].condo_fees_monthly == 150.0
+
+    # Subito /condo_fees with annual marker in value
+    ad = _make_subito_ad()
+    ad["features"] = [
+        {"uri": "/condo_fees", "values": [{"key": "2400", "value": "2.400 €/anno"}]},
+    ]
+    sub = parse_subito_ad(ad)
+    assert sub is not None
+    assert sub.condo_fees_monthly == 200.0
+
+    # Manual import annual string
+    manual = import_manual_listing({"title": "Manual annual", "condo_fees_monthly": "€ 1.200/anno"})
+    assert manual.condo_fees_monthly == 100.0
+
+
+@respx.mock
+async def test_r4p12_idealista_is_private_energy_dict_comune_and_property_type_filter(
+    db: Database, tmp_path: Path
+) -> None:
+    from case_lombardia_mcp.portals.base import apply_post_filters
+    from case_lombardia_mcp.portals.idealista import parse_idealista_element
+
+    elem = {
+        "propertyCode": "9120001",
+        "url": "https://www.idealista.it/immobile/9120001/",
+        "price": 320000,
+        "size": 90,
+        "rooms": 3,
+        "municipality": "Milano",
+        "province": "MI",
+        "isPrivate": "false",
+        "energyCertification": {"energyConsumption": {"type": "B"}},
+        "propertyType": "flat",
+    }
+    parsed = parse_idealista_element(elem)
+    assert parsed is not None
+    assert parsed.is_private_seller is False
+    assert parsed.ape_class == "B"
+
+    # Empty dict energyCertification falls back to energyClass
+    elem2 = {
+        "propertyCode": "9120002",
+        "url": "https://www.idealista.it/immobile/9120002/",
+        "price": 450000,
+        "size": 140,
+        "municipality": "Milano",
+        "province": "MI",
+        "isPrivate": "true",
+        "energyCertification": {},
+        "energyClass": "C",
+        "propertyType": "chalet",
+    }
+    parsed2 = parse_idealista_element(elem2)
+    assert parsed2 is not None
+    assert parsed2.is_private_seller is True
+    assert parsed2.ape_class == "C"
+    assert parsed2.property_type == "villa"
+
+    # apply_post_filters enforces property_type when include_core_filters=True and != "all"
+    filtered_villas = apply_post_filters(
+        [parsed, parsed2], SearchQuery(property_type="villa"), include_core_filters=True
+    )
+    assert [x.portal_listing_id for x in filtered_villas] == ["9120002"]
+    filtered_all = apply_post_filters(
+        [parsed, parsed2], SearchQuery(property_type="all"), include_core_filters=True
+    )
+    assert len(filtered_all) == 2
+
+    # Idealista v3.5 post-filters by query.comune even for province capoluogo Milano (no center_warning)
+    settings = Settings(
+        db_path=tmp_path / "r4p12.db",
+        idealista_api_key="key123",
+        idealista_api_secret="sec456",
+    )
+    respx.post("https://api.idealista.com/oauth/token").mock(
+        return_value=httpx.Response(200, json={"access_token": "tok_r4p12", "expires_in": 3600})
+    )
+    respx.post("https://api.idealista.com/3.5/it/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total": 2,
+                "elementList": [
+                    {
+                        "propertyCode": "9120010",
+                        "url": "https://www.idealista.it/immobile/9120010/",
+                        "price": 300000,
+                        "size": 80,
+                        "municipality": "Milano",
+                        "province": "MI",
+                        "propertyType": "flat",
+                    },
+                    {
+                        "propertyCode": "9120011",
+                        "url": "https://www.idealista.it/immobile/9120011/",
+                        "price": 290000,
+                        "size": 82,
+                        "municipality": "Sesto San Giovanni",
+                        "province": "MI",
+                        "propertyType": "flat",
+                    },
+                ],
+            },
+        )
+    )
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as hc:
+        adapter = IdealistaAdapter(hc)
+        assert not hasattr(adapter, "_resolve_center")
+        out = await adapter.search(SearchQuery(comune="Milano", provincia="MI"))
+    assert [x.portal_listing_id for x in out.listings] == ["9120010"]
+
+
+def test_r4p13_subito_milano_zones_and_apify_fallback() -> None:
+    from case_lombardia_mcp.portals.subito import _resolve_milano_zone_key, parse_subito_json
+
+    assert _resolve_milano_zone_key("Porta Genova") == "015146-11"
+    assert _resolve_milano_zone_key("Corso 22 Marzo") == "015146-7"
+    assert _resolve_milano_zone_key("Corso XXII Marzo") == "015146-7"
+    assert _resolve_milano_zone_key("Bande Nere") == "015146-13"
+    assert _resolve_milano_zone_key("Quarto Oggiaro") == "015146-16"
+    assert _resolve_milano_zone_key("Ludovico il Moro") == "015146-12"
+
+    # Apify-shaped Subito export without Hades subject/features falls back to ApifyActorClient.normalize_item
+    apify_subito = [
+        {
+            "id": "555999111",
+            "url": "https://www.subito.it/appartamenti/trilocale-milano-555999111.htm",
+            "title": "Trilocale ristrutturato Porta Genova",
+            "price": 395000,
+            "size": 95,
+            "rooms": 3,
+            "city": "Milano",
+            "province": "MI",
+        }
+    ]
+    parsed = parse_subito_json(apify_subito)
+    assert len(parsed) == 1
+    assert parsed[0].portal == "subito"
+    assert parsed[0].portal_listing_id == "555999111"
+    assert parsed[0].title == "Trilocale ristrutturato Porta Genova"
+    assert parsed[0].price_eur == 395000.0
+    assert parsed[0].sqm == 95.0
+
+    # Also through import_from_json(portal="subito")
+    via_importer = import_from_json(apify_subito, portal="subito")
+    assert len(via_importer) == 1
+    assert via_importer[0].price_eur == 395000.0
+
+
+def test_r4p14_land_boundary_json_ld_types_dedup_cap_and_manual_floor() -> None:
+    from case_lombardia_mcp.portals import base as portals_base
+    from case_lombardia_mcp.portals.casa import parse_casa_json
+
+    # R4D-13: _first_present renamed to _first_dict_value; normalize_provincia rejects non-Lombardia
+    assert not hasattr(portals_base, "_first_present")
+    assert hasattr(portals_base, "_first_dict_value")
+    assert portals_base.normalize_provincia("Lombardia") is None
+    assert portals_base.normalize_provincia("TO") is None
+    assert portals_base.normalize_provincia("Bergamo") == "BG"
+
+    # Word-boundary \bland\b
+    assert portals_base.normalize_property_type("Highland View") == "other"
+    assert portals_base.normalize_property_type("Island Loft") == "loft"
+    assert portals_base.normalize_property_type("Building land") == "land"
+
+    # JSON-LD excludes AggregateOffer / OfferCatalog, deduplicates by portal_listing_id, extracts postalCode -> cap
+    ld_graph = {
+        "@graph": [
+            {
+                "@type": "AggregateOffer",
+                "identifier": "agg-1",
+                "url": "https://www.casa.it/immobili/11111/",
+                "price": 300000,
+            },
+            {
+                "@type": "OfferCatalog",
+                "identifier": "cat-1",
+                "url": "https://www.casa.it/immobili/22222/",
+            },
+            {
+                "@type": "Apartment",
+                "name": "Bilocale luminoso",
+                "url": "https://www.casa.it/immobili/33333/",
+                "offers": {"price": 265000},
+                "address": {
+                    "streetAddress": "Via Torino 21",
+                    "addressLocality": "Milano",
+                    "addressRegion": "MI",
+                    "postalCode": "20123",
+                },
+            },
+            {
+                "@type": "Apartment",
+                "name": "Bilocale luminoso duplicato",
+                "url": "https://www.casa.it/immobili/33333/",
+                "offers": {"price": 265000},
+            },
+        ]
+    }
+    parsed_ld = portals_base.parse_json_ld_payload(ld_graph, portal="casa")
+    assert [x.portal_listing_id for x in parsed_ld] == ["33333"]
+    assert parsed_ld[0].cap == "20123"
+
+    # Casa JSON deduplicates by portal_listing_id
+    casa_dup = parse_casa_json(
+        [
+            {"id": "88001", "title": "Primo", "price": 250000},
+            {"id": "88001", "title": "Duplicato", "price": 250000},
+        ]
+    )
+    assert len(casa_dup) == 1
+
+    # import_manual_listing validates floor_num via parse_floor_info (rejects bool/NaN/Inf)
+    assert import_manual_listing({"title": "Bool floor", "floor_num": True}).floor_num is None
+    assert (
+        import_manual_listing({"title": "NaN floor", "floor_num": float("nan")}).floor_num is None
+    )
+    assert (
+        import_manual_listing({"title": "Inf floor", "floor_num": float("inf")}).floor_num is None
+    )
+    parsed_str_floor = import_manual_listing({"title": "Str floor", "floor_num": "3° piano"})
+    assert parsed_str_floor.floor_num == 3.0
+
 
 
 

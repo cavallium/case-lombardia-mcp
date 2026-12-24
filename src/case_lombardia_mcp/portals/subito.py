@@ -22,8 +22,10 @@ from case_lombardia_mcp.models import (
     SearchQuery,
 )
 from case_lombardia_mcp.portals.base import (
+    ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    as_dict,
     has_explicit_civic,
     has_post_filters,
     normalize_contract_type,
@@ -34,6 +36,7 @@ from case_lombardia_mcp.portals.base import (
     parse_floor_info,
     parse_italian_int,
     parse_italian_number,
+    parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
 )
@@ -87,7 +90,31 @@ SORT_TO_SUBITO: dict[str, str] = {
     "relevance": "relevance",
 }
 
-_TERRACE_NEG_RE = re.compile(r"\b(?:senza|no|non|assent\w*)\s+terrazz")
+_TERRACE_NEG_RE = re.compile(r"\b(?:senza|no|non|assent\w*)\s+terrazz\w*")
+
+# Expanded full names for abbreviated Milano Subito zone labels (MILANO_SUBITO_ZONES)
+_MILANO_ZONE_ALIASES: dict[str, tuple[str, ...]] = {
+    "015146-7": (
+        "corso 22 marzo",
+        "corso xxii marzo",
+        "22 marzo",
+        "xxii marzo",
+        "corso ventidue marzo",
+        "ventidue marzo",
+        "viale umbria",
+    ),
+    "015146-11": ("porta genova", "p.ta genova", "pta genova", "via solari", "viale papiniano"),
+    "015146-12": (
+        "ludovico il moro",
+        "lodovico il moro",
+        "ludovico moro",
+        "lodovico moro",
+        "l. moro",
+        "via lorenteggio",
+    ),
+    "015146-13": ("bande nere", "b. nere", "via forze armate"),
+    "015146-16": ("quarto oggiaro", "q. oggiaro", "viale certosa"),
+}
 
 
 def _is_milano_municipality(
@@ -160,6 +187,9 @@ def _resolve_milano_zone_key(zone: str | None) -> str | None:
     for key, label in MILANO_SUBITO_ZONES.items():
         if z_folded in fold_italian(label):
             return key
+    for key, aliases in _MILANO_ZONE_ALIASES.items():
+        if any(z_folded in alias or alias in z_folded for alias in aliases):
+            return key
     return None
 
 
@@ -208,28 +238,28 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     urn = str(ad.get("urn") or ad.get("id") or "").strip()
     if not urn:
         return None
-    urls = ad.get("urls") if isinstance(ad.get("urls"), dict) else {}
+    urls = as_dict(ad.get("urls"))
     url = str(urls.get("default") or urls.get("mobile") or ad.get("url") or "")
 
-    type_obj = ad.get("type") if isinstance(ad.get("type"), dict) else {}
+    type_obj = as_dict(ad.get("type"))
     contract_type = normalize_contract_type(type_obj.get("key") or type_obj.get("value"), default="sale")
 
-    cat_obj = ad.get("category") if isinstance(ad.get("category"), dict) else {}
+    cat_obj = as_dict(ad.get("category"))
     cat_key = str(cat_obj.get("key") or "")
     property_type = SUBITO_CAT_TO_PROPERTY_TYPE.get(cat_key, "apartment")
 
     title = str(ad.get("subject") or "").strip()
     description = str(ad.get("body") or "").strip()
 
-    dates = ad.get("dates") if isinstance(ad.get("dates"), dict) else {}
+    dates = as_dict(ad.get("dates"))
     published_at = dates.get("display_iso8601") or dates.get("display")
 
     # Geo & coordinates
-    geo = ad.get("geo") if isinstance(ad.get("geo"), dict) else {}
-    city = geo.get("city") if isinstance(geo.get("city"), dict) else {}
-    town = geo.get("town") if isinstance(geo.get("town"), dict) else {}
-    zone = geo.get("zone") if isinstance(geo.get("zone"), dict) else {}
-    geo_map = geo.get("map") if isinstance(geo.get("map"), dict) else {}
+    geo = as_dict(ad.get("geo"))
+    city = as_dict(geo.get("city"))
+    town = as_dict(geo.get("town"))
+    zone = as_dict(geo.get("zone"))
+    geo_map = as_dict(geo.get("map"))
 
     provincia = normalize_provincia(city.get("short_name") or city.get("value"))
     comune = str(town.get("value") or "").strip() or None
@@ -246,7 +276,7 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
         coord_precision = "exact" if has_explicit_civic(address_raw) else "approximate"
 
     # Advertiser
-    advertiser = ad.get("advertiser") if isinstance(ad.get("advertiser"), dict) else {}
+    advertiser = as_dict(ad.get("advertiser"))
     is_company = bool(advertiser.get("company"))
     is_private_seller = not is_company
     agency_name: str | None = None
@@ -300,7 +330,11 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
             if uri == "/price":
                 price_eur = _feature_number(key, val, positive_only=True)
             elif uri == "/condo_fees":
-                condo_fees_monthly = _feature_number(key, val, positive_only=False)
+                condo_fees_monthly = (
+                    parse_monthly_condo_fees({"value": key, "formattedValue": val})
+                    if (key is not None and val is not None)
+                    else parse_monthly_condo_fees(val if val is not None else key)
+                )
             elif uri == "/size":
                 sqm = _feature_number(key, val, positive_only=True)
             elif uri == "/room":
@@ -321,14 +355,23 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
             elif uri == "/elevator":
                 has_elevator = _feature_bool(feat)
             elif uri == "/balcony":
-                has_balcony = _feature_bool(feat)
                 if val and "terrazz" in val.lower():
                     val_folded = fold_italian(val)
-                    if _TERRACE_NEG_RE.search(val_folded) or has_balcony is False:
+                    stripped_raw, neg_count = _TERRACE_NEG_RE.subn("", val_folded)
+                    terrace_neg = neg_count > 0
+                    stripped = stripped_raw.strip(" ,;-/")
+                    if stripped:
+                        balc_flag = parse_bool_flag(stripped)
+                        has_balcony = balc_flag if balc_flag is not None else _feature_bool(feat)
+                    else:
+                        has_balcony = _feature_bool(feat)
+                    if terrace_neg or has_balcony is False:
                         if has_terrace is None:
                             has_terrace = False
-                    elif has_balcony is not False:
+                    else:
                         has_terrace = True
+                else:
+                    has_balcony = _feature_bool(feat)
             elif uri == "/terrace":
                 has_terrace = _feature_bool(feat)
             elif uri == "/garden":
@@ -401,25 +444,36 @@ def parse_subito_ad(ad: dict[str, Any]) -> Listing | None:
     )
 
 
-def parse_subito_json(payload: Any) -> list[Listing]:
-    """Parse a Subito Hades JSON response (or list of ad dicts / single ad dict) into Listings."""
+def _parse_subito_item(ad: dict[str, Any], *, default_url: str | None = None) -> Listing | None:
+    if "subject" in ad or "features" in ad:
+        parsed = parse_subito_ad(ad)
+    else:
+        item = ad if (not default_url or ad.get("url")) else {**ad, "url": default_url}
+        parsed = ApifyActorClient.normalize_item(item, "subito")
+    if parsed is not None and not parsed.url and default_url:
+        parsed = parsed.model_copy(update={"url": default_url})
+    return parsed
+
+
+def parse_subito_json(payload: Any, *, default_url: str | None = None) -> list[Listing]:
+    """Parse a Subito Hades JSON response (or Apify/generic list/dict) into Listings."""
     if isinstance(payload, dict):
         ads = payload.get("ads")
         if isinstance(ads, list):
             return [
                 parsed
                 for ad in ads
-                if isinstance(ad, dict) and (parsed := parse_subito_ad(ad)) is not None
+                if isinstance(ad, dict)
+                and (parsed := _parse_subito_item(ad, default_url=default_url)) is not None
             ]
-        if "urn" in payload or "id" in payload or "features" in payload:
-            parsed = parse_subito_ad(payload)
-            return [parsed] if parsed is not None else []
-        return []
+        parsed = _parse_subito_item(payload, default_url=default_url)
+        return [parsed] if parsed is not None else []
     if isinstance(payload, list):
         return [
             parsed
             for ad in payload
-            if isinstance(ad, dict) and (parsed := parse_subito_ad(ad)) is not None
+            if isinstance(ad, dict)
+            and (parsed := _parse_subito_item(ad, default_url=default_url)) is not None
         ]
     return []
 

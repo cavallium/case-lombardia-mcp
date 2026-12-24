@@ -27,8 +27,8 @@ from case_lombardia_mcp.portals.base import (
     parse_coord,
     parse_floor_info,
     parse_italian_int,
-    parse_italian_number,
     parse_json_ld_listings,
+    parse_monthly_condo_fees,
     parse_positive_number,
 )
 from case_lombardia_mcp.portals.casa import parse_casa_html, parse_casa_json
@@ -379,7 +379,7 @@ def import_from_json(
 
     detected = portal or _detect_portal_from_json(data, url=url)
     if detected == "subito":
-        return parse_subito_json(data)
+        return parse_subito_json(data, default_url=url)
     if detected == "immobiliare":
         return parse_immobiliare_json(data, default_url=url)
     if detected == "idealista":
@@ -519,8 +519,14 @@ def import_manual_listing(data: dict[str, Any]) -> Listing:
         portal_listing_id = f"manual-{digest}"
 
     floor_raw = payload.get("floor_raw")
-    floor_num = payload.get("floor_num")
+    raw_floor_num = payload.get("floor_num")
+    floor_num: float | None = None
     is_top_floor = bool(parse_bool_flag(payload.get("is_top_floor")))
+    if raw_floor_num is not None:
+        parsed_fn, parsed_fn_top = parse_floor_info(raw_floor_num)
+        floor_num = parsed_fn
+        if parsed_fn_top:
+            is_top_floor = True
     if floor_raw is not None:
         parsed_num, parsed_top = parse_floor_info(floor_raw)
         if floor_num is None:
@@ -547,7 +553,7 @@ def import_manual_listing(data: dict[str, Any]) -> Listing:
         title=title,
         description=str(payload.get("description") or "").strip(),
         price_eur=parse_positive_number(payload.get("price_eur")),
-        condo_fees_monthly=parse_italian_number(payload.get("condo_fees_monthly")),
+        condo_fees_monthly=parse_monthly_condo_fees(payload.get("condo_fees_monthly")),
         sqm=parse_positive_number(payload.get("sqm")),
         rooms=parse_italian_int(payload.get("rooms")),
         bathrooms=parse_italian_int(payload.get("bathrooms")),

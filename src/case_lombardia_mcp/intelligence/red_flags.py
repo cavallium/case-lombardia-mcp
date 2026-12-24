@@ -9,10 +9,12 @@ from case_lombardia_mcp.intelligence.normalizer import normalize_ape_class
 from case_lombardia_mcp.lombardia import get_climatic_zone
 from case_lombardia_mcp.models import (
     ApeAssessment,
+    ContractType,
     Listing,
     RedFlag,
     RedFlagSeverity,
     RiskAnalysisResult,
+    merge_red_flags,
 )
 
 # Clause delimiters: strictly bound negation scope to the current clause (DC-11)
@@ -154,11 +156,11 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bmai\s+(?:locat[oa]|affittat[oa]|occupat[oa])\b",
             r"\bsenza\s+inquilin\w*\b",
             r"\bno\s+inquilin\w*\b",
-            r"\blibero\s+(?:subito|al\s+rogito|da\s+subito|immediatamente)\b",
+            r"\bliber[oa]\s+(?:subito|al\s+rogito|da\s+subito|immediatamente)\b",
             r"\b(?:da|per)\s+mettere\s+a\s+reddito\b",
             r"\bmessa\s+a\s+reddito\b",
             r"\bper\s+essere\s+mess[oa]\s+a\s+reddito\b",
-            r"\boccupat[oa]\s+da(?:l|lla|i|lle)?\s+proprietari[oaie]?\b",
+            r"\boccupat[oa]\s+da(?:l|lla|i|lle)?\s+propriet(?:ari[oaie]?|[aà])\b",
         ),
     ),
     _RedFlagRule(
@@ -228,10 +230,11 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\btaverna\s+abitabile\b",
         ),
         clause_negations=_compile(
-            r"\b(?:cantina|box(?:\s+auto)?|garage|post[oi]\s+auto|autorimessa|locale\s+deposito)\s+"
-            r"(?:(?:di\s+(?:circa\s+|ca\.?\s+|c\.a\.?\s+)?\d+(?:[.,]\d+)?\s*(?:mq\.?|m2\.?|m²)|"
-            r"n\.?\s*\d+|nr\.?\s*\d+|pertinenziale|privata|privato|singolo|doppio)\s+)*"
-            r"(?:(?:post[oa]|ubicat[oa]|sitat[oa]|collocat[oa])\s+)?(?:al\s+)?"
+            r"\b(?:cantin[ae]|box(?:\s+auto)?|garage|post[oi]\s+auto|autorimess[ae]|(?:locale\s+)?deposito|taverna(?!\s+abitabile))\s+"
+            r"(?:(?:di\s+(?:propriet[aà]|pertinenza)|"
+            r"di\s+(?:circa\s+|ca\.?\s+|c\.a\.?\s+)?\d+(?:[.,]\d+)?\s*(?:mq\.?|m2\.?|m²)|"
+            r"n\.?\s*\d+|nr\.?\s*\d+|pertinenzial[ei]|privat[oaie]|singol[oa]|doppi[oa]|ampi[oa]|comod[oa])\s+)*"
+            r"(?:(?:post[oaie]|ubicat[oaie]|sitat[oaie]|collocat[oaie])\s+)?(?:al\s+)?"
             r"(?:(?:piano|p\.)\s+)?(?:seminterrato|interrato)\b",
             r"\bnon\s+(?:e|è)\s+(?:un\s+)?seminterrat[oa]\b",
             r"\bno\s+seminterrat[oa]\b",
@@ -358,11 +361,7 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bmonoesposizione\s+nord\b",
             r"\bpiano\s+terra\s+su\s+strada\b",
         ),
-        clause_negations=_compile(
-            r"\bnon\s+(?:e|è)\s+(?:un\s+)?bagno\s+cieco\b",
-            r"\bno\s+bagno\s+cieco\b",
-            r"\bbagno\s+finestrato\b",
-        ),
+        clause_negations=(),
     ),
     _RedFlagRule(
         code="CONDO_WORKS_RISK",
@@ -405,7 +404,7 @@ _RED_FLAG_RULES: tuple[_RedFlagRule, ...] = (
             r"\bconsegna\s+(?:prevista\s+)?(?:nel\s+|a\s+)?202[7-9]\b",
             r"\blibero\s+tra\s+(?:[6-9]|1\d|2\d)\s+mesi\b",
         ),
-        clause_negations=_compile(r"\blibero\s+subito\b"),
+        clause_negations=_compile(r"\bliber[oa]\s+subito\b"),
     ),
 )
 
@@ -453,6 +452,110 @@ def _is_appurtenance_c_cat_match(clause: str, match: re.Match[str]) -> bool:
     )
 
 
+_BLIND_BATH_TRIGGER_RE = re.compile(r"^bagno\s+cieco$", re.IGNORECASE)
+_BLIND_BATH_NEG_RE = re.compile(
+    r"\b(?:bagno\s+finestrato|non\s+(?:e|è)\s+(?:un\s+)?bagno\s+cieco|no\s+bagno\s+cieco)\b",
+    re.IGNORECASE,
+)
+_REV_SEMINTERRATO_AL_RE = re.compile(
+    r"\bal\s+(?:(?:piano|p\.)\s+)?(?:seminterrato|interrato)\b",
+    re.IGNORECASE,
+)
+_REV_SEMINTERRATO_AFTER_APPURT_RE = re.compile(
+    r"^\s*(?:(?:troviamo|si\s+trova|si\s+trovano|[eè]\s+presente|sono\s+presenti|"
+    r"vi\s+[eè]|c['’][eè]|abbiamo|presente|dispone\s+di|di|un['’]?|una|un|il|la|lo|i|gli|le|"
+    r"ampi[oaie]|comod[oaie]|grande|piccol[oa]|singol[oa]|doppi[oa]|locale)\s+){0,6}"
+    r"(?:cantin[ae]|box(?:\s+auto)?|garage|taverna(?!\s+abitabile)|deposito|post[oi]\s+auto|autorimess[ae])\b",
+    re.IGNORECASE,
+)
+_RESIDENTIAL_UNIT_NOUN_RE = re.compile(
+    r"\b(?:appartament\w*|bilocal\w*|trilocal\w*|quadrilocal\w*|monolocal\w*|pentalocal\w*|"
+    r"alloggi\w*|abitazion\w*|loft|mansard\w*|immobile)\b",
+    re.IGNORECASE,
+)
+_APPURT_INTRO_RE = re.compile(
+    r"\b(?:completa(?:no)?\s+la\s+propriet[aà]|pertinenz\w*|dispone|annessa|anness[oi]|corredat[oa])\b",
+    re.IGNORECASE,
+)
+_COMMON_AREA_COMPROPRIETA_RE = re.compile(
+    r"\b(?:cortil[ei]|giardin[oi]|parti\s+comuni|spazi\s+comuni|"
+    r"lastrico(?:\s+solare)?|terrazz[oi]\s+condominial[ei]|are[ae]\s+comun[ei])"
+    r"(?:\s+\w+){0,4}\s+in\s+compropriet[aà]$",
+    re.IGNORECASE,
+)
+_PERSONALIZZARE_TRIGGER_RE = re.compile(r"^da\s+personalizzare$", re.IGNORECASE)
+_PERSONALIZZARE_FINITURE_GUARD_RE = re.compile(
+    r"\bfiniture\s+da\s+personalizzare\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"[.!?;\n]+")
+_NEW_BUILD_CAPITOLATO_RE = re.compile(
+    r"\b(?:nuova\s+costruzione|capitolat[oi])\b",
+    re.IGNORECASE,
+)
+_NEW_BUILD_NEG_OR_ADJ_PREFIX_RE = re.compile(
+    r"(?:^|\s)(?:"
+    r"non\s+(?:[eè]|e'|è'|si\s+tratta\s+di|sono|risulta|ha|presenta)"
+    r"|no|senza|nessun[oa]?"
+    r"|(?:vicin[oaie]|adiacent[ei]|accanto|di\s+fronte|fronte|presso|nei\s+pressi\s+di|a\s+pochi\s+passi\s+da)"
+    r"(?:\s+(?:a|ad|al|alla|allo|ai|agli|alle|da|dal|dalla))?"
+    r")\s+(?:un['’]?\s+|una\s+|un\s+|il\s+|la\s+|lo\s+|del\s+|della\s+|di\s+)?$",
+    re.IGNORECASE,
+)
+_NEW_BUILD_ADJ_SUFFIX_RE = re.compile(
+    r"^\s*(?:accanto|adiacent[ei]|vicin[oa]|di\s+fronte)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_sentences_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split text into sentence spans delimited by `[.!?;\n]+`."""
+    spans: list[tuple[int, int, str]] = []
+    pos = 0
+    for sep in _SENTENCE_SPLIT_RE.finditer(text):
+        if sep.start() > pos:
+            spans.append((pos, sep.start(), text[pos : sep.start()]))
+        pos = sep.end()
+    if pos < len(text):
+        spans.append((pos, len(text), text[pos:]))
+    return spans
+
+
+def _has_affirmative_new_build_in_sentence(sentence: str) -> bool:
+    """Return True if the sentence affirms a new-build or capitolato (excluding negated/adjacent refs)."""
+    for nb_m in _NEW_BUILD_CAPITOLATO_RE.finditer(sentence):
+        prefix = sentence[max(0, nb_m.start() - 48) : nb_m.start()]
+        if _NEW_BUILD_NEG_OR_ADJ_PREFIX_RE.search(prefix):
+            continue
+        suffix = sentence[nb_m.end() : min(len(sentence), nb_m.end() + 24)]
+        if _NEW_BUILD_ADJ_SUFFIX_RE.match(suffix):
+            continue
+        return True
+    return False
+
+
+def _is_seminterrato_reversed_appurtenance(clause: str, match: re.Match[str]) -> bool:
+    """Return True when 'al piano seminterrato/interrato ... <appurtenance>' refers only to a cellar/garage."""
+    if match.group(0).lower().startswith("taverna"):
+        return False
+    for al_m in _REV_SEMINTERRATO_AL_RE.finditer(clause):
+        if al_m.start() <= match.start() <= al_m.end():
+            prefix = clause[: al_m.start()]
+            if _RESIDENTIAL_UNIT_NOUN_RE.search(prefix) and not _APPURT_INTRO_RE.search(prefix):
+                return False
+            after = clause[al_m.end() :]
+            if _REV_SEMINTERRATO_AFTER_APPURT_RE.match(after):
+                return True
+    return False
+
+
+def _is_common_area_comproprieta(clause: str, match: re.Match[str]) -> bool:
+    """Return True when 'comproprietà' only refers to shared common areas (cortile, giardino, parti comuni, ...)."""
+    if not match.group(0).lower().startswith("compropriet"):
+        return False
+    return bool(_COMMON_AREA_COMPROPRIETA_RE.search(clause[: match.end()]))
+
+
 def _is_negated_in_clause(rule: _RedFlagRule, clause: str, local_start: int) -> bool:
     """Evaluate flag-specific and immediate-prefix negations strictly inside the current clause."""
     for neg_pat in rule.clause_negations:
@@ -486,14 +589,24 @@ def detect_red_flags(
     floor_num: float | None = None,
     has_elevator: bool | None = None,
     heating_type: str | None = None,
+    contract_type: ContractType | None = None,
 ) -> list[RedFlag]:
     """Run deterministic clause-bounded Italian red-flag & euphemism detection."""
     combined = " . ".join(part.strip() for part in (title, description) if part and part.strip())
     clauses = _split_clauses_with_spans(combined) if combined else []
+    sentences = _split_sentences_with_spans(combined) if combined else []
+
+    def _sentence_for_offset(offset: int) -> str:
+        for s_start, s_end, sent in sentences:
+            if s_start <= offset < s_end:
+                return sent
+        return ""
 
     findings: dict[str, RedFlag] = {}
 
     for rule in _RED_FLAG_RULES:
+        if rule.code == "OCCUPATO_A_REDDITO" and contract_type == "rent":
+            continue
         matched: RedFlag | None = None
         for c_start, _c_end, clause in clauses:
             for trig in rule.triggers:
@@ -502,6 +615,30 @@ def detect_red_flags(
                         continue
                     if rule.code == "NON_RESIDENTIAL_CAT" and _is_appurtenance_c_cat_match(
                         clause, m
+                    ):
+                        continue
+                    if (
+                        rule.code == "BLIND_BATH_OR_DARK"
+                        and _BLIND_BATH_TRIGGER_RE.match(m.group(0))
+                        and _BLIND_BATH_NEG_RE.search(clause)
+                    ):
+                        continue
+                    if (
+                        rule.code == "SEMINTERRATO_INTERRATO"
+                        and _is_seminterrato_reversed_appurtenance(clause, m)
+                    ):
+                        continue
+                    if rule.code == "QUOTA_INDIVISA" and _is_common_area_comproprieta(clause, m):
+                        continue
+                    if (
+                        rule.code == "FULL_RENOVATION_EUPHEMISM"
+                        and _PERSONALIZZARE_TRIGGER_RE.match(m.group(0))
+                        and (
+                            _PERSONALIZZARE_FINITURE_GUARD_RE.search(clause)
+                            or _has_affirmative_new_build_in_sentence(
+                                _sentence_for_offset(c_start + m.start())
+                            )
+                        )
                     ):
                         continue
                     severity = rule.severity
@@ -578,11 +715,7 @@ def detect_red_flags(
                 score_penalty=8.0,
             )
 
-    severity_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
-    return sorted(
-        findings.values(),
-        key=lambda rf: (severity_rank[rf.severity], -rf.score_penalty, rf.code),
-    )
+    return merge_red_flags(findings.values())
 
 
 # ---------------------------------------------------------------------
@@ -718,6 +851,7 @@ def analyze_listing_risks(
     floor_num: float | None = None,
     has_elevator: bool | None = None,
     heating_type: str | None = None,
+    contract_type: ContractType | None = None,
 ) -> RiskAnalysisResult:
     """Combined deterministic Italian red-flag NLP + APE/EPBD 2024/1275 compliance audit."""
     if listing is not None:
@@ -729,6 +863,7 @@ def analyze_listing_risks(
         floor_num = floor_num if floor_num is not None else listing.floor_num
         has_elevator = has_elevator if has_elevator is not None else listing.has_elevator
         heating_type = heating_type if heating_type is not None else listing.heating_type
+        contract_type = contract_type if contract_type is not None else listing.contract_type
 
     flags = detect_red_flags(
         title=title,
@@ -736,6 +871,7 @@ def analyze_listing_risks(
         floor_num=floor_num,
         has_elevator=has_elevator,
         heating_type=heating_type,
+        contract_type=contract_type,
     )
     ape = assess_ape_epbd(ape_class, provincia=provincia, sqm=sqm)
 

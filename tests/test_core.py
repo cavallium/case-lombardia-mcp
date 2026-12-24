@@ -1962,5 +1962,481 @@ async def test_r3_db_fixes_removed_at_top_floor_price_drops_istat_ckan_red_flags
     assert await db.get_cache("r3-live") == {"v": 1}
 
 
+# ----------------------------------------------------------------------
+# Round 4 Core Hardening Tests (RED -> GREEN)
+# ----------------------------------------------------------------------
+
+
+async def test_r4c1_r4d1_listing_cap_persistence_and_legacy_db_migration(tmp_path: Path) -> None:
+    """R4C-1 / R4D-1: Listing.cap persists via SQLite upsert/hydrate and migrates legacy DBs."""
+    fresh_db = Database(tmp_path / "fresh_cap.db")
+    await fresh_db.init_db()
+
+    # Persist explicit cap without address_raw so hydration must come from SQLite column
+    lid = await fresh_db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="cap-persist-1",
+            url="https://subito.it/cap-persist-1",
+            comune="Milano",
+            cap="20123",
+            address_raw=None,
+        )
+    )
+    loaded = await fresh_db.get_listing(lid)
+    assert loaded is not None
+    assert loaded.cap == "20123"
+
+    # Re-upsert with cap=None preserves existing cap via COALESCE(excluded.cap, listings.cap)
+    await fresh_db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="cap-persist-1",
+            url="https://subito.it/cap-persist-1",
+            comune="Milano",
+            cap=None,
+            address_raw=None,
+        )
+    )
+    preserved = await fresh_db.get_listing(lid)
+    assert preserved is not None
+    assert preserved.cap == "20123"
+
+    # Re-upsert with a new explicit cap updates it
+    await fresh_db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="cap-persist-1",
+            url="https://subito.it/cap-persist-1",
+            comune="Milano",
+            cap="20124",
+            address_raw=None,
+        )
+    )
+    updated = await fresh_db.get_listing(lid)
+    assert updated is not None
+    assert updated.cap == "20124"
+
+    # Legacy DB migration: existing listings table missing 'cap' column
+    legacy_path = tmp_path / "legacy_no_cap.db"
+    conn = sqlite3.connect(legacy_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE listings (
+                listing_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                portal TEXT NOT NULL,
+                portal_listing_id TEXT NOT NULL,
+                url TEXT NOT NULL,
+                cluster_id TEXT,
+                contract_type TEXT NOT NULL,
+                property_type TEXT NOT NULL DEFAULT 'apartment',
+                status TEXT NOT NULL DEFAULT 'active',
+                title TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                price_eur REAL,
+                initial_price_eur REAL,
+                condo_fees_monthly REAL,
+                sqm REAL,
+                rooms INTEGER,
+                bathrooms INTEGER,
+                floor_raw TEXT,
+                floor_num REAL,
+                is_top_floor INTEGER NOT NULL DEFAULT 0,
+                has_elevator INTEGER,
+                ape_class TEXT,
+                condition TEXT,
+                heating_type TEXT,
+                has_balcony INTEGER,
+                has_terrace INTEGER,
+                has_garden INTEGER,
+                has_parking INTEGER,
+                has_ac INTEGER,
+                is_furnished INTEGER,
+                provincia TEXT,
+                comune TEXT,
+                istat_code TEXT,
+                quartiere TEXT,
+                address_raw TEXT,
+                street_norm TEXT,
+                civic_norm TEXT,
+                lat REAL,
+                lon REAL,
+                coord_precision TEXT NOT NULL DEFAULT 'none',
+                is_private_seller INTEGER NOT NULL DEFAULT 0,
+                agency_name TEXT,
+                portal_published_at TEXT,
+                photos_json TEXT NOT NULL DEFAULT '[]',
+                red_flags_json TEXT NOT NULL DEFAULT '[]',
+                raw_payload_json TEXT NOT NULL DEFAULT '{}',
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                removed_at TEXT,
+                UNIQUE(portal, portal_listing_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO listings (
+                portal, portal_listing_id, url, contract_type, first_seen_at, last_seen_at
+            ) VALUES ('subito', 'old-1', 'https://subito.it/old-1', 'sale', '2026-01-01', '2026-01-01')
+            """
+        )
+        conn.commit()
+        pre_cols = {r[1] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
+        assert "cap" not in pre_cols
+    finally:
+        conn.close()
+
+    legacy_db = Database(legacy_path)
+    await legacy_db.init_db()
+    await legacy_db.init_db()  # Idempotent re-init
+
+    conn = sqlite3.connect(legacy_path)
+    try:
+        post_cols = {r[1] for r in conn.execute("PRAGMA table_info(listings)").fetchall()}
+        assert "cap" in post_cols
+    finally:
+        conn.close()
+
+    old_listings = await legacy_db.list_listings()
+    assert len(old_listings) == 1
+    assert old_listings[0].cap is None
+
+    new_lid = await legacy_db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="new-1",
+            url="https://immobiliare.it/new-1",
+            cap="24121",
+        )
+    )
+    migrated = await legacy_db.get_listing(new_lid)
+    assert migrated is not None
+    assert migrated.cap == "24121"
+
+
+async def test_r4d3_r4c5_merge_red_flags_and_db_cluster_hydration(db: Database) -> None:
+    """R4D-3 / R4C-5: Canonical merge_red_flags deduplicates by severity/penalty and sorts deterministically."""
+    from case_lombardia_mcp.models import RED_FLAG_SEVERITY_RANK, merge_red_flags
+
+    assert RED_FLAG_SEVERITY_RANK["CRITICAL"] < RED_FLAG_SEVERITY_RANK["HIGH"]
+    assert RED_FLAG_SEVERITY_RANK["HIGH"] < RED_FLAG_SEVERITY_RANK["MEDIUM"]
+    assert RED_FLAG_SEVERITY_RANK["MEDIUM"] < RED_FLAG_SEVERITY_RANK["INFO"]
+
+    rf_dup_low = RedFlag(
+        code="DUP_SEV", category="legal", severity="MEDIUM", matched_phrase="weak", score_penalty=15.0
+    )
+    rf_dup_high = RedFlag(
+        code="DUP_SEV", category="legal", severity="HIGH", matched_phrase="strong", score_penalty=5.0
+    )
+    rf_pen_low = RedFlag(
+        code="DUP_PEN", category="costs", severity="MEDIUM", matched_phrase="low", score_penalty=3.0
+    )
+    rf_pen_high = RedFlag(
+        code="DUP_PEN", category="costs", severity="MEDIUM", matched_phrase="high", score_penalty=9.0
+    )
+    rf_tie_a = RedFlag(
+        code="CODE_B", category="costs", severity="MEDIUM", matched_phrase="b", score_penalty=9.0
+    )
+    rf_tie_b = RedFlag(
+        code="CODE_A", category="costs", severity="MEDIUM", matched_phrase="a", score_penalty=9.0
+    )
+    rf_crit = RedFlag(
+        code="Z_CRIT", category="legal", severity="CRITICAL", matched_phrase="asta", score_penalty=20.0
+    )
+    rf_info = RedFlag(
+        code="A_INFO", category="misc", severity="INFO", matched_phrase="info", score_penalty=1.0
+    )
+
+    merged = merge_red_flags(
+        [rf_info, rf_dup_low, rf_pen_low, rf_tie_a, rf_tie_b, rf_crit, rf_dup_high, rf_pen_high]
+    )
+    assert [(rf.code, rf.severity, rf.score_penalty) for rf in merged] == [
+        ("Z_CRIT", "CRITICAL", 20.0),
+        ("DUP_SEV", "HIGH", 5.0),
+        ("CODE_A", "MEDIUM", 9.0),
+        ("CODE_B", "MEDIUM", 9.0),
+        ("DUP_PEN", "MEDIUM", 9.0),
+        ("A_INFO", "INFO", 1.0),
+    ]
+
+    # DB cluster hydration delegates to merge_red_flags while preserving active-only filtering
+    await db.upsert_cluster(PropertyCluster(cluster_id="c-r4-rf", comune="Milano", provincia="MI"))
+    await db.upsert_listing(
+        Listing(
+            portal="subito",
+            portal_listing_id="r4-rf-1",
+            url="https://subito.it/r4-rf-1",
+            cluster_id="c-r4-rf",
+            status="active",
+            red_flags=[rf_pen_low, rf_dup_low, rf_tie_a],
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            portal="immobiliare",
+            portal_listing_id="r4-rf-2",
+            url="https://immobiliare.it/r4-rf-2",
+            cluster_id="c-r4-rf",
+            status="active",
+            red_flags=[rf_dup_high, rf_pen_high, rf_tie_b],
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            portal="casa",
+            portal_listing_id="r4-rf-3",
+            url="https://casa.it/r4-rf-3",
+            cluster_id="c-r4-rf",
+            status="removed",
+            red_flags=[rf_crit],
+        )
+    )
+    cl = await db.get_cluster("c-r4-rf", include_listings=True)
+    assert cl is not None
+    assert [(rf.code, rf.severity, rf.score_penalty) for rf in cl.red_flags] == [
+        ("DUP_SEV", "HIGH", 5.0),
+        ("CODE_A", "MEDIUM", 9.0),
+        ("CODE_B", "MEDIUM", 9.0),
+        ("DUP_PEN", "MEDIUM", 9.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Su 3 livelli", (None, False)),
+        ("3 livelli", (None, False)),
+        ("Disposto su 2 livelli", (None, False)),
+        ("Disposta su 2 livelli", (None, False)),
+        ("Edificio di 4 piani", (None, False)),
+        ("Palazzina di 4 piani totali", (None, False)),
+        ("Stabile di 5 piani", (None, False)),
+        ("4 piani totali", (None, False)),
+        ("Attico su 2 livelli", (None, True)),
+        ("3° piano", (3.0, False)),
+        ("piano 3", (3.0, False)),
+        ("2° piano su 3 livelli", (2.0, False)),
+        ("3° piano su 3 livelli", (3.0, False)),
+        ("2° piano in palazzina di 4 piani", (2.0, False)),
+        ("5° piano su 5", (5.0, True)),
+        ("4° piano di 4", (4.0, True)),
+        ("4° piano di 4 piani", (4.0, True)),
+        ("2° piano su 5", (2.0, False)),
+        ("3° piano / 3", (3.0, True)),
+    ],
+)
+def test_r4p10_normalize_floor_count_phrases_and_piano_of_total(
+    raw: str, expected: tuple[float | None, bool]
+) -> None:
+    """R4P-10: Bare level/story counts are not floor numbers; 'N° piano su/di M' detects top floor."""
+    assert normalize_floor(raw) == expected
+
+
+async def test_r4c4_r4c6_r4c7_r4c8_r4c10_r4d8_db_hardening(db: Database) -> None:
+    """R4C-4, R4C-6, R4C-7, R4C-8, R4C-10, R4D-8: pagination, status, seismic dupes, whitespace, OMI comune."""
+    # R4C-4: Deterministic tie-breaking pagination on clusters, listings, and shortlist_items
+    for cid in ("c-tie-b", "c-tie-a", "c-tie-c"):
+        await db.upsert_cluster(PropertyCluster(cluster_id=cid, comune="Milano", provincia="MI"))
+        await db.upsert_shortlist_item(ShortlistItem(cluster_id=cid, status="shortlisted"))
+    lid1 = await db.upsert_listing(
+        Listing(portal="subito", portal_listing_id="t1", url="https://subito.it/t1", cluster_id="c-tie-a", comune="Milano")
+    )
+    lid2 = await db.upsert_listing(
+        Listing(portal="subito", portal_listing_id="t2", url="https://subito.it/t2", cluster_id="c-tie-b", comune="Milano")
+    )
+    lid3 = await db.upsert_listing(
+        Listing(portal="subito", portal_listing_id="t3", url="https://subito.it/t3", cluster_id="c-tie-c", comune="Milano")
+    )
+    tied_ts = "2026-07-01T10:00:00+00:00"
+
+    def _force_tied_timestamps(conn: sqlite3.Connection) -> None:
+        conn.execute("UPDATE property_clusters SET updated_at = ?", (tied_ts,))
+        conn.execute("UPDATE listings SET last_seen_at = ?", (tied_ts,))
+        conn.execute("UPDATE shortlist_items SET updated_at = ?", (tied_ts,))
+
+    await db._run_write(_force_tied_timestamps)
+
+    cluster_pages = [
+        (await db.list_clusters(include_listings=False, limit=1, offset=i))[0].cluster_id
+        for i in range(3)
+    ]
+    assert cluster_pages == ["c-tie-a", "c-tie-b", "c-tie-c"]
+
+    listing_pages = [
+        (await db.list_listings(limit=1, offset=i))[0].listing_id for i in range(3)
+    ]
+    assert listing_pages == sorted([lid1, lid2, lid3])
+
+    shortlist_pages = [
+        (await db.list_shortlist_items(limit=1, offset=i))[0].cluster_id for i in range(3)
+    ]
+    assert shortlist_pages == ["c-tie-a", "c-tie-b", "c-tie-c"]
+
+    # R4C-6: mark_listing_removed rejects 'active' and unknown statuses
+    for bad_status in ("active", "", "deleted", "REMOVED"):
+        with pytest.raises(ValueError, match="status"):
+            await db.mark_listing_removed(listing_id=lid1, status=bad_status)
+    raw_still_active = await db.get_listing_by_portal_id("subito", "t1")
+    assert raw_still_active is not None
+    assert raw_still_active["status"] == "active"
+    assert raw_still_active["removed_at"] is None
+    assert await db.mark_listing_removed(listing_id=lid1, status="relisted") is True
+    assert await db.mark_listing_removed(listing_id=lid2, status="expired") is True
+    assert await db.mark_listing_removed(listing_id=lid3, status="removed") is True
+
+    # R4C-7: float('nan'), non-int floats, and bools raise ValueError in pagination validators
+    for bad_val in (float("nan"), float("inf"), 2.5, True, False):
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_clusters(limit=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_listings(limit=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_price_drops(limit=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="limit"):
+            await db.list_shortlist_items(limit=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="offset"):
+            await db.list_clusters(offset=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="offset"):
+            await db.list_listings(offset=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="offset"):
+            await db.list_price_drops(offset=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="offset"):
+            await db.list_shortlist_items(offset=bad_val)  # type: ignore[arg-type]
+
+    # R4C-8: replace_seismic_comuni handles duplicate cod_istat via INSERT OR REPLACE
+    await db.replace_seismic_comuni(
+        [
+            {"cod_istat": "015146", "comune": "Milano Old", "provincia": "MI", "zona_sismica": "4", "ag_max": 0.04},
+            {"cod_istat": "015146", "comune": "Milano", "provincia": "MI", "zona_sismica": "3", "ag_max": 0.054655},
+        ],
+        source_version="dup-test",
+    )
+    assert await db.count_seismic_comuni() == 1
+    mi_seis = await db.get_seismic_by_istat("015146")
+    assert mi_seis is not None
+    assert mi_seis["comune"] == "Milano"
+    assert mi_seis["zona_sismica"] == "3"
+
+    # R4C-10: Whitespace-only optional filters are ignored instead of filtering everything out
+    await db.replace_omi_quotations(
+        "20261",
+        [
+            {
+                "codice_catastale": "F205",
+                "comune": "Milano",
+                "provincia": "MI",
+                "zona": "B12",
+                "destinazione": "Residenziale",
+                "tipologia": "Abitazioni civili",
+                "stato_conservativo": "NORMALE",
+            }
+        ],
+    )
+    assert (
+        len(
+            await db.query_omi_quotations(
+                codice_catastale="   ",
+                comune="  ",
+                zona="\t",
+                semestre=" ",
+                destinazione="   ",
+            )
+        )
+        == 1
+    )
+    assert (
+        len(
+            await db.list_listings(
+                status="   ",
+                contract_type="  ",
+                cluster_id=" ",
+                portal="\t",
+            )
+        )
+        == 3
+    )
+    assert len(await db.list_shortlist_items(status="   ")) == 3
+    assert len(await db.list_clusters(contract_type="   ", include_listings=False)) == 3
+
+    # R4D-8 / R4T-15: has_omi_zones_for_comune
+    assert await db.has_omi_zones_for_comune("F205") is False
+    assert await db.has_omi_zones_for_comune("") is False
+    assert await db.has_omi_zones_for_comune("   ") is False
+    poly = {"type": "Polygon", "coordinates": [[[9.17, 45.45], [9.21, 45.45], [9.21, 45.48], [9.17, 45.48], [9.17, 45.45]]]}
+    await db.replace_omi_zones_for_comune(
+        "F205",
+        "MI",
+        "20261",
+        [{"codice_catastale": "F205", "zona": "B12", "min_lat": 45.45, "max_lat": 45.48, "min_lon": 9.17, "max_lon": 9.21, "geometry_json": poly}],
+    )
+    assert await db.has_omi_zones_for_comune("F205") is True
+    assert await db.has_omi_zones_for_comune(" f205 ") is True
+    assert await db.has_omi_zones_for_comune("H717") is False
+
+
+@respx.mock
+async def test_r4c12_http_client_case_insensitive_header_merge(
+    db: Database, tmp_db_path: Path
+) -> None:
+    """R4C-12: Default User-Agent and Accept headers are skipped when overridden in any casing."""
+    settings = Settings(db_path=tmp_db_path)
+    captured: list[httpx.Request] = []
+
+    def _capture(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"ok": True}, headers={"Content-Type": "application/json"})
+
+    respx.get("https://api.example.com/hdr").mock(side_effect=_capture)
+    respx.post("https://api.example.com/hdr").mock(side_effect=_capture)
+
+    async with HttpClient(settings=settings, db=db, host_rate_limits={}) as client:
+        await client.request(
+            "GET",
+            "https://api.example.com/hdr",
+            headers={"user-agent": "CustomAgent/1.0"},
+        )
+        await client.get_json(
+            "https://api.example.com/hdr",
+            headers={"accept": "application/geo+json", "USER-AGENT": "UpperAgent/2.0"},
+        )
+        await client.post_json(
+            "https://api.example.com/hdr",
+            headers={"ACCEPT": "application/vnd.custom+json"},
+            json_body={"a": 1},
+        )
+
+    assert len(captured) == 3
+    assert captured[0].headers.get_list("user-agent") == ["CustomAgent/1.0"]
+    assert captured[1].headers.get_list("accept") == ["application/geo+json"]
+    assert captured[1].headers.get_list("user-agent") == ["UpperAgent/2.0"]
+    assert captured[2].headers.get_list("accept") == ["application/vnd.custom+json"]
+    assert captured[2].headers.get_list("user-agent") == [USER_AGENT]
+
+
+def test_r4c13_r4d12_normalize_province_code_and_climatic_zone() -> None:
+    """R4C-13 / R4D-12: Canonical normalize_province_code and simplified get_climatic_zone."""
+    from case_lombardia_mcp.lombardia import normalize_province_code
+
+    assert normalize_province_code(None) is None
+    assert normalize_province_code("") is None
+    assert normalize_province_code("   ") is None
+    assert normalize_province_code("mi") == "MI"
+    assert normalize_province_code("Milano") == "MI"
+    assert normalize_province_code("Monza e della Brianza") == "MB"
+    assert normalize_province_code("Provincia di Sondrio") == "SO"
+    assert normalize_province_code(" to ") == "TO"
+    assert lookup_lombardia_comune("Salò", provincia="Brescia") == ("BS", "017170")
+    assert lookup_lombardia_comune("Salò", provincia="   ") == ("BS", "017170")
+    assert get_climatic_zone("SO") == "F"
+    assert get_climatic_zone("Sondrio") == "F"
+    assert get_climatic_zone("MI") == "E"
+    assert get_climatic_zone("ZZ") == "E"
+    assert get_climatic_zone(None) == "E"
+
+
+
 
 

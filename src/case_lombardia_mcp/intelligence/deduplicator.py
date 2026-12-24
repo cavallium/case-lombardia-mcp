@@ -21,7 +21,7 @@ from case_lombardia_mcp.intelligence.normalizer import (
     tokenize_italian,
 )
 from case_lombardia_mcp.intelligence.red_flags import detect_red_flags
-from case_lombardia_mcp.models import Listing, PropertyCluster, RedFlag
+from case_lombardia_mcp.models import Listing, PropertyCluster, RedFlag, merge_red_flags
 from case_lombardia_mcp.shared_utils import normalize_ape_class, normalize_floor
 
 # Stage 2 signal weights (sum = 1.00)
@@ -511,14 +511,14 @@ class DeduplicationEngine:
                         break
                     if pk is not None and pk in confirmed:
                         continue
-                    ps = pair_cache.get((lo, hi))
-                    if ps is None:
+                    pair_ps: PairScore | None = pair_cache.get((lo, hi))
+                    if pair_ps is None:
                         if not self.passes_blocking(ordered[lo], ordered[hi]):
                             can_merge = False
                             break
-                        ps = self.score_pair(ordered[lo], ordered[hi])
-                        pair_cache[(lo, hi)] = ps
-                    if not ps.can_auto_merge:
+                        pair_ps = self.score_pair(ordered[lo], ordered[hi])
+                        pair_cache[(lo, hi)] = pair_ps
+                    if not pair_ps.can_auto_merge:
                         can_merge = False
                         break
                 if not can_merge:
@@ -652,6 +652,7 @@ class DeduplicationEngine:
                     floor_num=listing.floor_num,
                     has_elevator=listing.has_elevator,
                     heating_type=listing.heating_type,
+                    contract_type=listing.contract_type,
                 )
                 if run_red_flags
                 else None
@@ -895,20 +896,24 @@ class DeduplicationEngine:
                     continue
                 cid_a = listing_to_cid.get(la.listing_id)
                 cid_b = listing_to_cid.get(lb.listing_id)
-                if ps.match_type == "possible_duplicate" and cid_a and cid_b:
+                if (
+                    cid_a
+                    and cid_b
+                    and cid_a != cid_b
+                    and ps.match_type in ("possible_duplicate", "auto_merged")
+                ):
                     entry = {
                         "listing_id_a": min(la.listing_id, lb.listing_id),
                         "listing_id_b": max(la.listing_id, lb.listing_id),
-                        "other_cluster_id": cid_b if cid_a != cid_b else None,
+                        "other_cluster_id": cid_b,
                         "confidence": ps.score,
                         "vetoes": ps.vetoes_applied,
                         "signals": ps.signals,
                     }
                     possible_dups_by_cid[cid_a].append(entry)
-                    if cid_b != cid_a:
-                        entry_b = dict(entry)
-                        entry_b["other_cluster_id"] = cid_a
-                        possible_dups_by_cid[cid_b].append(entry_b)
+                    entry_b = dict(entry)
+                    entry_b["other_cluster_id"] = cid_a
+                    possible_dups_by_cid[cid_b].append(entry_b)
 
             existing_clusters_by_cid = {
                 cl.cluster_id: cl for cl in await self._load_all_clusters(contract_type=ctype)
@@ -1087,7 +1092,7 @@ class DeduplicationEngine:
                         mtype,
                         {"signals": ps.signals, "vetoes": ps.vetoes_applied},
                     )
-                elif ps.match_type == "possible_duplicate":
+                elif cid_b and ps.match_type in ("possible_duplicate", "auto_merged"):
                     await db.upsert_cluster_match(
                         cid_a,
                         la.listing_id,
@@ -1120,8 +1125,8 @@ class DeduplicationEngine:
         for cid in dict.fromkeys(affected_cluster_ids):
             hydrated = await db.get_cluster(cid, include_listings=True)
             if hydrated is not None:
-                # Attach deduplicated red flags across active listings
-                rf_by_code: dict[str, RedFlag] = {}
+                # Attach deduplicated red flags across active listings (highest severity wins)
+                collected_rfs: list[RedFlag] = []
                 for item in hydrated.listings:
                     if item.status != "active":
                         continue
@@ -1133,10 +1138,11 @@ class DeduplicationEngine:
                             floor_num=item.floor_num,
                             has_elevator=item.has_elevator,
                             heating_type=item.heating_type,
+                            contract_type=item.contract_type,
                         )
-                    for rf in rfs or []:
-                        rf_by_code.setdefault(rf.code, rf)
-                hydrated.red_flags = list(rf_by_code.values())
+                    if rfs:
+                        collected_rfs.extend(rfs)
+                hydrated.red_flags = merge_red_flags(collected_rfs)
                 results.append(hydrated)
         return results
 
@@ -1157,12 +1163,19 @@ class DeduplicationEngine:
         pid_norm = portal_listing_id.strip() if portal_listing_id is not None else None
 
         target_cluster_id: str | None = None
+        resolved_listing_id: int | None = listing_id
+        target_contract_type: str | None = None
         if listing_id is not None:
             existing = await db.get_listing(listing_id)
-            target_cluster_id = existing.cluster_id if existing else None
+            if existing is not None:
+                target_cluster_id = existing.cluster_id
+                target_contract_type = existing.contract_type
         elif portal_norm and pid_norm:
             row = await db.get_listing_by_portal_id(portal_norm, pid_norm)
-            target_cluster_id = row["cluster_id"] if row else None
+            if row:
+                target_cluster_id = row["cluster_id"]
+                resolved_listing_id = int(row["listing_id"])
+                target_contract_type = str(row["contract_type"]) if row.get("contract_type") else None
 
         ok = await db.mark_listing_removed(
             listing_id=listing_id,
@@ -1173,16 +1186,28 @@ class DeduplicationEngine:
         if not ok:
             return False
 
+        cluster_emptied = False
         if target_cluster_id:
             cl = await db.get_cluster(target_cluster_id, include_listings=True)
             if cl is not None:
+                if target_contract_type is None:
+                    target_contract_type = cl.contract_type
                 active = [x for x in cl.listings if x.status == "active"]
                 if active:
+                    remaining_dups = [
+                        dup
+                        for dup in cl.possible_duplicates
+                        if resolved_listing_id is None
+                        or (
+                            dup.get("listing_id_a") != resolved_listing_id
+                            and dup.get("listing_id_b") != resolved_listing_id
+                        )
+                    ]
                     rebuilt = self._build_canonical_cluster(
                         cluster_id=target_cluster_id,
                         active_listings=active,
                         relisting_history=cl.relisting_history,
-                        possible_duplicates=cl.possible_duplicates,
+                        possible_duplicates=remaining_dups,
                         earliest_seen_at=cl.earliest_seen_at,
                         last_seen_at=cl.last_seen_at,
                         listing_red_flags={},
@@ -1190,11 +1215,40 @@ class DeduplicationEngine:
                     )
                     await db.upsert_cluster(rebuilt)
                 else:
+                    cluster_emptied = True
                     cl.active_listing_cnt = 0
                     cl.agency_cnt = 0
                     cl.portal_cnt = 0
                     cl.possible_duplicates = []
                     await db.upsert_cluster(cl)
+
+        # Prune stale possible_duplicates entries referencing the removed listing or emptied cluster from peer clusters
+        if resolved_listing_id is not None or (cluster_emptied and target_cluster_id):
+            peer_clusters = await self._load_all_clusters(contract_type=target_contract_type)
+            for peer in peer_clusters:
+                if peer.cluster_id == target_cluster_id or not peer.possible_duplicates:
+                    continue
+                filtered_dups = [
+                    dup
+                    for dup in peer.possible_duplicates
+                    if not (
+                        (
+                            resolved_listing_id is not None
+                            and (
+                                dup.get("listing_id_a") == resolved_listing_id
+                                or dup.get("listing_id_b") == resolved_listing_id
+                            )
+                        )
+                        or (
+                            cluster_emptied
+                            and target_cluster_id is not None
+                            and dup.get("other_cluster_id") == target_cluster_id
+                        )
+                    )
+                ]
+                if len(filtered_dups) != len(peer.possible_duplicates):
+                    peer.possible_duplicates = filtered_dups
+                    await db.upsert_cluster(peer)
         return True
 
     async def set_user_match_override(
@@ -1291,10 +1345,15 @@ class DeduplicationEngine:
         quartiere = next((x.quartiere for x in active_listings if x.quartiere), None)
         cap = next((x.cap for x in active_listings if x.cap), None)
 
-        rf_by_code: dict[str, RedFlag] = {}
-        for x in active_listings:
-            for rf in listing_red_flags.get(x.listing_id or -1, []):
-                rf_by_code.setdefault(rf.code, rf)
+        merged_rfs = merge_red_flags(
+            rf
+            for x in active_listings
+            for rf in (
+                listing_red_flags[x.listing_id]
+                if (x.listing_id is not None and x.listing_id in listing_red_flags)
+                else x.red_flags
+            )
+        )
 
         return PropertyCluster(
             cluster_id=cluster_id,
@@ -1333,5 +1392,5 @@ class DeduplicationEngine:
             last_seen_at=last_seen_at,
             relisting_history=relisting_history,
             possible_duplicates=possible_duplicates,
-            red_flags=list(rf_by_code.values()),
+            red_flags=merged_rfs,
         )

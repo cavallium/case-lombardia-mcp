@@ -19,6 +19,8 @@ from case_lombardia_mcp.portals.base import (
     ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    as_dict,
+    dedup_listings_by_id,
     first_present,
     has_explicit_civic,
     normalize_contract_type,
@@ -29,8 +31,8 @@ from case_lombardia_mcp.portals.base import (
     parse_coord,
     parse_floor_info,
     parse_italian_int,
-    parse_italian_number,
     parse_json_ld_listings,
+    parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
 )
@@ -100,9 +102,9 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
     if not url and str(raw_id).isdigit():
         url = f"https://www.casa.it/immobili/{raw_id}/"
 
-    geo = obj.get("geo") if isinstance(obj.get("geo"), dict) else {}
-    geo_info = obj.get("geoInfos") if isinstance(obj.get("geoInfos"), dict) else {}
-    features = obj.get("features") if isinstance(obj.get("features"), dict) else {}
+    geo = as_dict(obj.get("geo"))
+    geo_info = as_dict(obj.get("geoInfos"))
+    features = as_dict(obj.get("features"))
 
     lat = parse_coord(
         first_present(obj.get("lat"), obj.get("latitude"), geo.get("lat"), geo_info.get("lat")),
@@ -186,7 +188,7 @@ def _parse_casa_obj(obj: dict[str, Any], *, default_url: str | None = None) -> L
         title=str(obj.get("title") or "").strip(),
         description=str(obj.get("description") or "").strip(),
         price_eur=price_eur,
-        condo_fees_monthly=parse_italian_number(
+        condo_fees_monthly=parse_monthly_condo_fees(
             first_present(
                 obj.get("condoFees"), obj.get("speseCondominiali"), features.get("condoFees")
             )
@@ -273,7 +275,7 @@ def parse_casa_json(payload: Any, *, default_url: str | None = None) -> list[Lis
                 parsed = _parse_casa_obj(item, default_url=default_url)
                 if parsed is not None:
                     listings.append(parsed)
-            return listings
+            return dedup_listings_by_id(listings)
         parsed = _parse_casa_obj(payload, default_url=default_url) or ApifyActorClient.normalize_item(
             payload, "casa"
         )
@@ -288,7 +290,7 @@ def parse_casa_json(payload: Any, *, default_url: str | None = None) -> list[Lis
             )
             if parsed is not None:
                 listings.append(parsed)
-    return listings
+    return dedup_listings_by_id(listings)
 
 
 def _extract_initial_state_json(html: str) -> dict[str, Any] | None:

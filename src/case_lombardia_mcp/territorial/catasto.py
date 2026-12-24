@@ -12,13 +12,17 @@ from bs4 import BeautifulSoup
 
 from case_lombardia_mcp.db import Database
 from case_lombardia_mcp.geo_math import (
-    point_in_geojson,
+    point_in_ring,
     utm32n_to_wgs84,
     validate_lombardia_coords,
     wgs84_to_utm32n,
 )
 from case_lombardia_mcp.http_client import HttpClient, RedactedHttpError
-from case_lombardia_mcp.lombardia import ATTRIBUTIONS, OMI_PROVINCE_BBOXES, resolve_province
+from case_lombardia_mcp.lombardia import (
+    ATTRIBUTIONS,
+    OMI_PROVINCE_BBOXES,
+    normalize_province_code,
+)
 from case_lombardia_mcp.models import CadastreInfo
 
 logger = logging.getLogger(__name__)
@@ -105,16 +109,6 @@ def _safe_float(value: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def _norm_provincia(raw: Any) -> str | None:
-    if not raw:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    info = resolve_province(text)
-    return info.sigla if info is not None else text.upper()
-
-
 def build_getmap_url(
     lat: float,
     lon: float,
@@ -154,17 +148,17 @@ def _extract_kv_pairs_from_html(soup: BeautifulSoup) -> list[tuple[str, str]]:
         if len(first_ths) >= 2 and not first_tds and len(rows) >= 2:
             headers = [th.get_text(" ", strip=True) for th in first_ths]
             for row in rows[1:]:
-                cells = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
-                for hdr, val in zip(headers, cells, strict=False):
+                cell_texts = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
+                for hdr, val in zip(headers, cell_texts, strict=False):
                     if hdr and val:
                         pairs.append((hdr, val))
             continue
 
         for row in rows:
-            cells = row.find_all(["th", "td"])
-            if len(cells) >= 2:
-                key = cells[0].get_text(" ", strip=True)
-                val = cells[1].get_text(" ", strip=True)
+            cell_tags = row.find_all(["th", "td"])
+            if len(cell_tags) >= 2:
+                key = cell_tags[0].get_text(" ", strip=True)
+                val = cell_tags[1].get_text(" ", strip=True)
                 if key and val:
                     pairs.append((key, val))
     return pairs
@@ -189,13 +183,19 @@ def parse_ade_getfeatureinfo_html(html: str) -> dict[str, Any]:
     if not html or not html.strip():
         return result
 
-    if "<ServiceException" in html or "ServiceExceptionReport" in html:
+    html_lower = html.lower()
+    if "serviceexception" in html_lower or "exceptionreport" in html_lower:
         result["service_exception"] = True
         soup_err = BeautifulSoup(html, "html.parser")
-        exc_el = soup_err.find("serviceexception")
-        result["error_message"] = (
-            exc_el.get_text(" ", strip=True) if exc_el else "WMS ServiceException"
+        exc_el = (
+            soup_err.find("serviceexception")
+            or soup_err.find("ows:exceptiontext")
+            or soup_err.find("exceptiontext")
+            or soup_err.find("ows:exception")
+            or soup_err.find("exception")
         )
+        msg = exc_el.get_text(" ", strip=True) if exc_el else ""
+        result["error_message"] = msg or "WMS ServiceException"
         return result
 
     soup = BeautifulSoup(html, "html.parser")
@@ -288,7 +288,7 @@ def parse_ade_getfeatureinfo_html(html: str) -> dict[str, Any]:
 
 def _choose_rl_layers(lat: float, lon: float, provincia: str | None) -> tuple[int, int]:
     """Select primary and fallback RL catastoRL layer IDs (16 standard, 17 for PV/SO)."""
-    norm_prov = _norm_provincia(provincia)
+    norm_prov = normalize_province_code(provincia)
     if norm_prov in ("PV", "SO"):
         return (17, 16)
 
@@ -333,30 +333,113 @@ def _sanitize_ring(raw_ring: Any) -> list[list[float]] | None:
 
 
 def _ring_signed_area(ring: list[Any]) -> float:
-    """Shoelace signed area in WGS84 (lon, lat): < 0 is clockwise (ArcGIS exterior), > 0 is CCW (hole)."""
-    if len(ring) < 3:
-        return 0.0
-    area2 = 0.0
-    n = len(ring)
-    for i in range(n):
-        p1 = ring[i]
-        p2 = ring[(i + 1) % n]
-        if not (
-            isinstance(p1, (list, tuple))
-            and isinstance(p2, (list, tuple))
-            and len(p1) >= 2
-            and len(p2) >= 2
-        ):
+    """Shoelace signed area in WGS84 (lon, lat): < 0 is CW (ArcGIS exterior / GeoJSON hole), > 0 is CCW.
+
+    Shifts vertices relative to the first valid vertex to avoid float64 cancellation on
+    Lombardia WGS84 coordinates.
+    """
+    pts: list[tuple[float, float]] = []
+    for p in ring:
+        if not isinstance(p, (list, tuple)) or len(p) < 2:
             continue
-        area2 += float(p1[0]) * float(p2[1]) - float(p2[0]) * float(p1[1])
+        x_raw, y_raw = p[0], p[1]
+        if isinstance(x_raw, bool) or isinstance(y_raw, bool):
+            continue
+        try:
+            x, y = float(x_raw), float(y_raw)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(x) and math.isfinite(y):
+            pts.append((x, y))
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    x0, y0 = pts[0]
+    area2 = 0.0
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        area2 += (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
     return 0.5 * area2
 
 
+def _ensure_ccw(ring: list[list[float]], signed_area: float) -> list[list[float]]:
+    """Return ring oriented counter-clockwise (RFC 7946 §3.1.6 exterior, signed area > 0)."""
+    return list(reversed(ring)) if signed_area < 0 else list(ring)
+
+
+def _ensure_cw(ring: list[list[float]], signed_area: float) -> list[list[float]]:
+    """Return ring oriented clockwise (RFC 7946 §3.1.6 hole, signed area < 0)."""
+    return list(reversed(ring)) if signed_area > 0 else list(ring)
+
+
+def _ring_interior_point(ring: list[list[float]]) -> tuple[float, float] | None:
+    """Return a (lon, lat) point inside `ring` (area centroid if inside, else convex-ear centroid)."""
+    verts = ring[:-1] if len(ring) >= 2 and ring[0] == ring[-1] else ring
+    n = len(verts)
+    if n < 3:
+        return None
+    x0, y0 = verts[0][0], verts[0][1]
+    area2 = 0.0
+    cx_num = 0.0
+    cy_num = 0.0
+    for i in range(n):
+        dx1, dy1 = verts[i][0] - x0, verts[i][1] - y0
+        dx2, dy2 = verts[(i + 1) % n][0] - x0, verts[(i + 1) % n][1] - y0
+        cross = dx1 * dy2 - dx2 * dy1
+        area2 += cross
+        cx_num += (dx1 + dx2) * cross
+        cy_num += (dy1 + dy2) * cross
+    if abs(area2) > 1e-15:
+        cx = x0 + cx_num / (3.0 * area2)
+        cy = y0 + cy_num / (3.0 * area2)
+        if point_in_ring(cy, cx, ring):
+            return (cx, cy)
+    # Fallback for concave rings whose centroid lies outside the ring itself
+    for i in range(n):
+        p_prev = verts[(i - 1) % n]
+        p_curr = verts[i]
+        p_next = verts[(i + 1) % n]
+        cross = (p_curr[0] - p_prev[0]) * (p_next[1] - p_prev[1]) - (
+            p_curr[1] - p_prev[1]
+        ) * (p_next[0] - p_prev[0])
+        if cross * area2 > 0:
+            tx = (p_prev[0] + p_curr[0] + p_next[0]) / 3.0
+            ty = (p_prev[1] + p_curr[1] + p_next[1]) / 3.0
+            if point_in_ring(ty, tx, ring):
+                return (tx, ty)
+    return None
+
+
+def _ring_contained_in(
+    inner: list[list[float]],
+    inner_abs_area: float,
+    outer: list[list[float]],
+    outer_abs_area: float,
+) -> bool:
+    """Return True iff `inner` is strictly smaller than and contained in/on `outer`."""
+    if inner_abs_area >= outer_abs_area:
+        return False
+    verts = inner[:-1] if len(inner) >= 2 and inner[0] == inner[-1] else inner
+    for lon, lat in verts:
+        if not point_in_ring(lat, lon, outer):
+            return False
+    n = len(verts)
+    for i in range(n):
+        lon1, lat1 = verts[i]
+        lon2, lat2 = verts[(i + 1) % n]
+        if not point_in_ring((lat1 + lat2) * 0.5, (lon1 + lon2) * 0.5, outer):
+            return False
+    interior = _ring_interior_point(inner)
+    return not (interior is not None and not point_in_ring(interior[1], interior[0], outer))
+
+
 def _arcgis_rings_to_geojson(geometry: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Convert ArcGIS JSON rings into GeoJSON Polygon or MultiPolygon using ring signed area.
+    """Convert ArcGIS JSON rings into RFC 7946 §3.1.6 GeoJSON Polygon or MultiPolygon.
 
     In ArcGIS REST JSON, clockwise rings (signed area < 0) are exterior rings and
-    counter-clockwise rings (signed area > 0) are interior holes.
+    counter-clockwise rings (signed area > 0) are interior holes. Output rings are
+    normalized to RFC 7946 §3.1.6 (CCW exterior = positive area, CW hole = negative area).
     """
     if not geometry or not isinstance(geometry, dict):
         return None
@@ -377,34 +460,64 @@ def _arcgis_rings_to_geojson(geometry: dict[str, Any] | None) -> dict[str, Any] 
     if not valid_rings:
         return None
     if len(valid_rings) == 1:
-        return {"type": "Polygon", "coordinates": [valid_rings[0][0]]}
+        ring0, area0 = valid_rings[0]
+        return {"type": "Polygon", "coordinates": [_ensure_ccw(ring0, area0)]}
 
     exteriors: list[tuple[list[list[float]], float]] = []
-    holes: list[list[list[float]]] = []
+    holes: list[tuple[list[list[float]], float]] = []
     for ring, area in valid_rings:
         if area < 0:
-            exteriors.append((ring, abs(area)))
+            exteriors.append((ring, area))
         else:
-            holes.append(ring)
+            holes.append((ring, area))
 
     if not exteriors:
-        # Fallback if all rings have positive signed area (non-ArcGIS CCW orientation)
-        return {"type": "Polygon", "coordinates": [r for r, _ in valid_rings]}
+        # All rings are CCW (non-ArcGIS orientation): resolve exteriors vs holes via even-odd containment.
+        n_rings = len(valid_rings)
+        abs_areas = [abs(a) for _, a in valid_rings]
+        depths = [0] * n_rings
+        for i in range(n_rings):
+            ri, ai = valid_rings[i][0], abs_areas[i]
+            for j in range(n_rings):
+                if i == j:
+                    continue
+                if _ring_contained_in(ri, ai, valid_rings[j][0], abs_areas[j]):
+                    depths[i] += 1
+        ext_entries = [
+            (valid_rings[i][0], valid_rings[i][1], abs_areas[i])
+            for i in range(n_rings)
+            if depths[i] % 2 == 0
+        ]
+        hole_entries = [
+            (valid_rings[i][0], valid_rings[i][1], abs_areas[i])
+            for i in range(n_rings)
+            if depths[i] % 2 == 1
+        ]
+        ext_entries.sort(key=lambda item: item[2])
+        polygons: list[list[list[list[float]]]] = [
+            [_ensure_ccw(ext, ext_area)] for ext, ext_area, _ in ext_entries
+        ]
+        for h_ring, h_area, h_abs in hole_entries:
+            for idx, (ext, _, ext_abs) in enumerate(ext_entries):
+                if _ring_contained_in(h_ring, h_abs, ext, ext_abs):
+                    polygons[idx].append(_ensure_cw(h_ring, h_area))
+                    break
+        if not polygons:
+            return None
+        if len(polygons) == 1:
+            return {"type": "Polygon", "coordinates": polygons[0]}
+        return {"type": "MultiPolygon", "coordinates": polygons}
 
     # Sort exteriors by ascending area so island-in-hole topologies attach holes to the smallest containing exterior.
-    exteriors.sort(key=lambda item: item[1])
+    exteriors.sort(key=lambda item: abs(item[1]))
 
-    polygons: list[list[list[list[float]]]] = [[ext] for ext, _ in exteriors]
-    for hole in holes:
-        assigned = False
-        h_lon, h_lat = hole[0][0], hole[0][1]
-        for poly in polygons:
-            if point_in_geojson(h_lat, h_lon, {"type": "Polygon", "coordinates": [poly[0]]}):
-                poly.append(hole)
-                assigned = True
+    polygons = [[_ensure_ccw(ext, ext_area)] for ext, ext_area in exteriors]
+    for hole, hole_area in holes:
+        hole_abs = abs(hole_area)
+        for idx, (ext, ext_area) in enumerate(exteriors):
+            if _ring_contained_in(hole, hole_abs, ext, abs(ext_area)):
+                polygons[idx].append(_ensure_cw(hole, hole_area))
                 break
-        if not assigned:
-            polygons[0].append(hole)
 
     if len(polygons) == 1:
         return {"type": "Polygon", "coordinates": polygons[0]}
@@ -425,9 +538,24 @@ def _convert_utm32n_features_to_wgs84(features: list[dict[str, Any]]) -> list[di
                     continue
                 new_ring: list[list[float]] = []
                 for pt in ring:
-                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                        pt_lat, pt_lon = utm32n_to_wgs84(float(pt[0]), float(pt[1]))
-                        new_ring.append([pt_lon, pt_lat])
+                    if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                        continue
+                    e_raw, n_raw = pt[0], pt[1]
+                    if isinstance(e_raw, bool) or isinstance(n_raw, bool):
+                        continue
+                    try:
+                        easting, northing = float(e_raw), float(n_raw)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(easting) and math.isfinite(northing)):
+                        continue
+                    try:
+                        pt_lat, pt_lon = utm32n_to_wgs84(easting, northing)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not (math.isfinite(pt_lat) and math.isfinite(pt_lon)):
+                        continue
+                    new_ring.append([pt_lon, pt_lat])
                 if new_ring:
                     new_rings.append(new_ring)
             new_feat = dict(feat)
@@ -613,7 +741,7 @@ class CatastoService:
         lat, lon = validate_lombardia_coords(
             lat, lon, allow_border_override=allow_border_override
         )
-        prov_key = (provincia or "").strip().upper()
+        prov_key = normalize_province_code(provincia) or ""
         cache_key = f"v1:catasto:parcel:{lat:.5f},{lon:.5f}:{prov_key}"
         cached = await self.db.get_cache(cache_key)
         if isinstance(cached, dict):
@@ -736,7 +864,8 @@ class CatastoService:
                     info.geometry_stale_or_split = True
                     if rl_belfiore and rl_belfiore == (info.codice_belfiore or "").upper():
                         info.comune = attrs.get("NOME_COMUNE") or None
-                        info.provincia = _norm_provincia(attrs.get("PROVINCIA"))
+                        raw_prov = attrs.get("PROVINCIA")
+                        info.provincia = normalize_province_code(str(raw_prov) if raw_prov else None)
                     if ATTRIBUTIONS["rl_catasto"] not in info.attributions:
                         info.attributions.append(ATTRIBUTIONS["rl_catasto"])
                     if "rl_parcel_geometry_mismatch" not in info.degraded_features:
@@ -750,7 +879,8 @@ class CatastoService:
                         num_rl = _norm_particella(attrs.get("NUMERO"))
                         info.particella = num_rl or None
                     info.comune = attrs.get("NOME_COMUNE") or None
-                    info.provincia = _norm_provincia(attrs.get("PROVINCIA"))
+                    raw_prov = attrs.get("PROVINCIA")
+                    info.provincia = normalize_province_code(str(raw_prov) if raw_prov else None)
                     info.desc_qualita = attrs.get("DESC_QUALITA") or None
                     info.parcel_area_sqm = _safe_float(attrs.get("Shape_Area"))
                     info.parcel_perimeter_m = _safe_float(attrs.get("Shape_Length"))

@@ -72,16 +72,16 @@ Inspect a live Subito URN (auto-ingested) or a tracked cluster/listing in SQLite
 | `action` | `"inspect" \| "list_clusters" \| "price_drops" \| "price_spreads" \| "possible_duplicates" \| "mark_removed"` | `"inspect"` | Operation to run. |
 | `subito_urn` | `str \| None` | `None` | Live Subito URN (`id:ad:<item_id>:list:<list_id>`) for `action="inspect"`. |
 | `cluster_id` | `str \| None` | `None` | Cluster ID for `action="inspect"`. |
-| `listing_id` | `int \| None` | `None` | Listing DB ID for `action="inspect"` or `"mark_removed"`. |
+| `listing_id` | `int \| None` | `None` | Listing DB ID for `action="inspect"` or `"mark_removed"` (must be a non-bool integer when provided). |
 | `portal` | `str \| None` | `None` | Portal name paired with `portal_listing_id`. |
 | `portal_listing_id` | `str \| None` | `None` | Portal-specific listing ID paired with `portal`. |
 | `comune` | `str \| None` | `None` | Municipality filter (accent-insensitive, blank whitespace ignored; honored across `list_clusters`, `price_drops`, `price_spreads`, `possible_duplicates`). |
-| `provincia` | `str \| None` | `None` | Province filter (accepts 2-letter sigla, full name like `"Milano"` / `"Monza e della Brianza"`, or ISTAT code via `resolve_province()`; honored across all list/report sub-actions). |
+| `provincia` | `str \| None` | `None` | Province filter (accepts 2-letter sigla, full name like `"Milano"` / `"Monza e della Brianza"`, or ISTAT code via `normalize_province_code()`; honored across all list/report sub-actions). |
 | `contract_type` | `ContractType \| None` | `None` | Contract type filter (`"sale" \| "rent"`). |
-| `min_price` | `float \| None` | `None` | Minimum price filter (EUR). |
-| `max_price` | `float \| None` | `None` | Maximum price filter (EUR). |
+| `min_price` | `float \| None` | `None` | Minimum price filter (EUR; finite non-bool `>= 0` when provided, must be `<= max_price`). |
+| `max_price` | `float \| None` | `None` | Maximum price filter (EUR; finite non-bool `>= 0` when provided, must be `>= min_price`). |
 | `min_spread_pct` | `float` | `0.0` | Minimum percentage spread for `action="price_spreads"` (must be finite, non-bool). |
-| `removed_status` | `"removed" \| "expired"` | `"removed"` | Target status for `action="mark_removed"`. |
+| `removed_status` | `"removed" \| "expired"` | `"removed"` | Target status for `action="mark_removed"` (validated against `"removed"` or `"expired"`). |
 | `limit` | `int` (`>= 1`) | `50` | Maximum items to return. |
 
 ### Return Fields
@@ -100,10 +100,10 @@ Inspect a live Subito URN (auto-ingested) or a tracked cluster/listing in SQLite
 - `action="price_drops"`: `action`, `count`, `price_drops` (filtered directly in SQL with deterministic `observed_at DESC, snapshot_id DESC` ordering).
 - `action="price_spreads"`: `action`, `count`, `clusters` (paginates all active matching clusters with `active_listing_cnt > 0`, sorts globally by spread descending, and returns top `limit`).
 - `action="possible_duplicates"`: `action`, `count`, `clusters` (paginates across all matching clusters without silent 150-row truncation).
-- `action="mark_removed"`: `action`, `updated`, `status`, `listing_id`, `portal`, `portal_listing_id`.
+- `action="mark_removed"`: `action`, `updated`, `status`, `listing_id`, `portal` (normalized lower-stripped when provided), `portal_listing_id` (stripped when provided).
 
 ### Errors
-- `ToolError` if `action` is unknown, `limit < 1`, `min_spread_pct` is non-finite (`NaN`/`Inf`) or boolean, `subito_urn` or `cluster_id` is explicitly passed as blank whitespace, only one of `portal` / `portal_listing_id` is provided (or either is blank), invalid Subito URN format, or missing identifier on `mark_removed`.
+- `ToolError` if `action` is unknown, `limit < 1`, `min_spread_pct` is non-finite (`NaN`/`Inf`) or boolean, `min_price` or `max_price` is negative/non-finite/boolean or `min_price > max_price`, `listing_id` is non-int/boolean, `removed_status` is not `"removed"` or `"expired"` on `mark_removed`, `subito_urn` or `cluster_id` is explicitly passed as blank whitespace, only one of `portal` / `portal_listing_id` is provided (or either is blank), invalid Subito URN format, or missing identifier on `mark_removed`.
 
 ---
 
@@ -148,6 +148,9 @@ Resolve Lombardia provinces, Subito municipality/ISTAT IDs and Milano zones, Imm
 ### Return Fields
 - `provincia`, `comune`, `zone`, `subito`, `immobiliare_matches`, `milano_zones`, `all_provinces`, `search_urls` (`subito`, `immobiliare`, `idealista`, `casa`).
 
+### Errors
+- `ToolError` on invalid `contract_type` or `property_type` enum values, or unexpected redacted transport/validation errors. (Upstream Subito/Immobiliare lookup failures degrade gracefully into `subito["error"]` or empty `immobiliare_matches` while still returning canonical `search_urls`.)
+
 ---
 
 ## 5. `catasto_lookup_parcel`
@@ -188,8 +191,8 @@ Retrieve Lombardia OMI 2026/1 EUR/m² sale & rent valuation bands, zone polygon 
 | `contract_type` | `ContractType` (`"sale" \| "rent"`) | `"sale"` | Selects OMI sale bands (`compr_min`/`compr_max`) vs rental bands (`loc_min`/`loc_max`) for `fair_price_ratio` and `fairness_verdict`. |
 | `destinazione` | `str` | `"Residenziale"` | OMI destination filter. |
 | `tipologia` | `str \| None` | `None` | OMI typology filter (e.g. `"Abitazioni civili"`). |
-| `asking_price_eur` | `float \| None` | `None` | Asking total sale price (EUR) or monthly rent (EUR/month). |
-| `sqm` | `float \| None` | `None` | Commercial surface area (m²). |
+| `asking_price_eur` | `float \| None` | `None` | Asking total sale price (EUR) or monthly rent (EUR/month); must be a finite positive non-bool number when provided. |
+| `sqm` | `float \| None` | `None` | Commercial surface area (m²); must be a finite positive non-bool number when provided. |
 | `semestre` | `str \| None` | `None` | Specific OMI semester (e.g. `"20261"`). Defaults to latest available. |
 | `allow_border_override` | `bool` | `False` | Allow extended border bounding box. |
 
@@ -197,7 +200,7 @@ Retrieve Lombardia OMI 2026/1 EUR/m² sale & rent valuation bands, zone polygon 
 - `semestre`, `contract_type`, `codice_catastale`, `codice_istat`, `comune`, `provincia`, `prov_omi`, `zona`, `fascia`, `descrizione_zona`, `link_zona`, `match_method`, `bands` (`list[OmiBand]`), `asking_price_eur`, `sqm`, `asking_price_per_sqm`, `omi_mid_eur_sqm`, `fair_price_ratio`, `fairness_verdict`, `degraded_features`, `attributions`.
 
 ### Errors
-- `ToolError` on providing only one of `lat`/`lon`, invalid or out-of-Lombardia `(lat, lon)`, missing location identifiers, or invalid `contract_type`. (An unrecognized or non-Lombardia `provincia` does not raise; it is normalized to uppercase with `prov_omi=None`.)
+- `ToolError` on providing only one of `lat`/`lon`, invalid or out-of-Lombardia `(lat, lon)`, missing location identifiers, invalid `contract_type`, or non-finite/`<= 0`/boolean `asking_price_eur` or `sqm`. (An unrecognized or non-Lombardia `provincia` does not raise; it is normalized to uppercase with `prov_omi=None`.)
 
 ---
 
@@ -238,14 +241,14 @@ Forward or reverse geocode an address or coordinate pair in Lombardia (Google Ma
 | `lat` | `float \| None` | `None` | Latitude for reverse geocoding. |
 | `lon` | `float \| None` | `None` | Longitude for reverse geocoding. |
 | `structured` | `dict[str, str] \| None` | `None` | Structured Nominatim fields (`street`, `city`, `county`, `postalcode`, `state`, `country`). Always routes to Nominatim (even when `GOOGLE_MAPS_API_KEY` is configured). Empty `{}` falls through to reverse geocoding when `(lat, lon)` are provided. |
-| `limit` | `int` (`>= 1`) | `3` | Maximum forward geocode candidates (capped at `10` for Nominatim). |
+| `limit` | `int` (`>= 1`, non-bool) | `3` | Maximum forward geocode candidates (capped at `10` for Nominatim; booleans and fractional floats rejected). |
 | `allow_border_override` | `bool` | `False` | Allow extended border bounding box. |
 
 ### Return Fields
 - `mode` (`"forward" | "reverse"`), `count`, `results` (`list[GeoPoint]`).
 
 ### Errors
-- `ToolError` if `limit < 1`, if neither forward input nor `(lat, lon)` is provided, if `structured` contains no recognized Nominatim keys, or if coordinates fall outside Lombardia.
+- `ToolError` if `limit < 1` or `limit` is a boolean/non-integer, if `lat`/`lon` are booleans or fall outside Lombardia, if neither forward input nor `(lat, lon)` is provided, or if `structured` contains no recognized Nominatim keys.
 
 ---
 
@@ -259,7 +262,7 @@ Audit nearby amenities, road/rail/industrial noise sources, static 5-airport cor
 |---|---|---|---|
 | `lat` | `float` | *(required)* | WGS84 latitude in Lombardia. |
 | `lon` | `float` | *(required)* | WGS84 longitude in Lombardia. |
-| `radius_m` | `int` | `700` | Audit search radius in meters (silently clamped to `[150, 1500]` m for Overpass and `[100, 1500]` m for Google Places). |
+| `radius_m` | `int` | `700` | Audit search radius in meters (silently clamped to `[150, 1500]` m for both Overpass and Google Places). |
 | `include_ratings` | `bool` | `False` | When `GOOGLE_MAPS_API_KEY` is configured, fetches Google Places ratings and populates `rated_places` (top 20 nearest rated venues). |
 | `allow_border_override` | `bool` | `False` | Allow extended border bounding box. |
 
@@ -351,12 +354,12 @@ Compute Italian closing costs (Imposta di Registro 2%/9% on 115.5x/126x rendita 
 |---|---|---|---|
 | `price_eur` | `float` | *(required)* | Asking purchase price or monthly rent (EUR, finite `> 0`). |
 | `contract_type` | `ContractType` | `"sale"` | `"sale"` or `"rent"`. |
-| `prima_casa` | `bool` | `True` | First-home tax relief eligibility (for `is_luxury=True`, purchase reliefs do not apply and IMU follows L. 160/2019 `min(imu_rate_pct, 0.6%) - €200/yr`). |
+| `prima_casa` | `bool` | `True` | First-home tax relief eligibility (uses fixed default `1.06%` statutory IMU rate for second homes; for `is_luxury=True`, purchase reliefs do not apply and `prima_casa` IMU follows L. 160/2019 capped at `0.6%` minus `€200/yr` detrazione). |
 | `seller_type` | `"private" \| "builder"` | `"private"` | Private seller (Registro) vs builder/VAT (IVA). |
 | `is_luxury` | `bool` | `False` | Luxury cadastral category (`A/1`, `A/8`, `A/9`). |
 | `rendita_catastale` | `float \| None` | `None` | Official cadastral income (estimated if omitted). |
-| `provincia` | `str \| None` | `"MI"` | Lombardia province sigla (for climatic zone / energy cost estimate). |
-| `comune` | `str \| None` | `None` | Municipality name. |
+| `provincia` | `str \| None` | `None` | Lombardia province sigla (for climatic zone / energy cost estimate; inferred from `comune` via `lookup_lombardia_comune` when omitted, falling back to `"MI"` only when both `provincia` and `comune` are omitted). |
+| `comune` | `str \| None` | `None` | Municipality name (used to infer `provincia` / climatic zone when `provincia` is omitted). |
 | `sqm` | `float \| None` | `None` | Floor area (m²). |
 | `ape_class` | `str \| None` | `None` | APE class (`A4..G`). |
 | `condo_fees_monthly` | `float` | `0.0` | Monthly condominium fees (EUR). |
@@ -376,7 +379,7 @@ Compute Italian closing costs (Imposta di Registro 2%/9% on 115.5x/126x rendita 
 - `contract_type`, `price_eur`, `prima_casa`, `seller_type`, `valore_catastale`, `valore_catastale_estimated`, `upfront_breakdown`, `total_upfront_costs_eur`, `total_cash_required_eur`, `loan_amount_eur`, `ltv_pct`, `ltv_warning`, `base_tan_pct`, `term_years`, `monthly_mortgage_eur`, `total_interest_eur`, `stress_tests`, `monthly_all_in_eur`, `monthly_breakdown`, `tco_1yr_eur`, `tco_5yr_eur`, `tco_10yr_eur`, `buy_vs_rent`, `warnings`.
 
 ### Errors
-- `ToolError` on non-finite (`NaN`/`Inf`) or out-of-range numeric inputs.
+- `ToolError` on invalid enum values (`contract_type` not in `"sale" | "rent"`, `seller_type` not in `"private" | "builder"`), boolean or non-finite (`NaN`/`Inf`) numeric inputs, non-positive `price_eur`, negative numeric inputs, `down_payment_eur > price_eur`, `down_payment_pct` outside `0..100`, non-integer/boolean or out-of-range `term_years` (`1..100` when `loan_amount > 0`), or non-integer/boolean or out-of-range `deposit_months` (`0..24`).
 
 ---
 
@@ -390,8 +393,8 @@ Create, update, inspect, list, or delete named picky-buyer profiles stored in SQ
 |---|---|---|---|
 | `action` | `"save" \| "get" \| "list" \| "delete" \| "create_default"` | `"list"` | CRUD operation. Note: `action="create_default"` applies only `profile_id`, `name`, and `contract_type` (`is_default` is always `True`; `hard_rules`, `soft_weights`, `commute_pois`, and `financial_ctx` are initialized from the built-in template — use `action="save"` to customize them). |
 | `profile_id` | `str \| None` | `None` | Unique profile identifier (required non-empty for `save`/`delete`; optional for `get`/`create_default`). |
-| `name` | `str \| None` | `None` | Human-readable profile name. |
-| `contract_type` | `ContractType \| None` | `None` | `"sale"` or `"rent"`; preserved on partial `save` updates. |
+| `name` | `str \| None` | `None` | Human-readable profile name (stripped; whitespace-only values fall back cleanly to existing/default name or `profile_id`). |
+| `contract_type` | `ContractType \| None` | `None` | `"sale"` or `"rent"`; selects which default profile to fetch or build ephemerally on `action="get"` when `profile_id=None` (defaults to `"sale"`), sets the template on `create_default`, and is preserved on partial `save` updates. |
 | `is_default` | `bool \| None` | `None` | Default flag; preserved on partial `save` updates (always `True` on `create_default`). |
 | `hard_rules` | `dict[str, Any] \| None` | `None` | Hard dealbreaker thresholds (merged on `save`). |
 | `soft_weights` | `dict[str, float] \| None` | `None` | Soft dimension weights (merged on `save`; values must be finite non-negative non-bool numbers). |
@@ -421,12 +424,12 @@ Evaluate and deterministically rank tracked active property clusters (0–100) o
 | Parameter | Type / Allowed Values | Default | Description |
 |---|---|---|---|
 | `profile_id` | `str \| None` | `None` | Saved `BuyerProfile` ID (uses default profile when omitted). |
-| `contract_type` | `ContractType \| None` | `None` | Optional contract type filter override. |
+| `contract_type` | `ContractType \| None` | `None` | Optional contract type filter override; when omitted (`None`), defaults to `profile.contract_type` (or `"sale"` when no `profile_id` is passed and no default profile is saved). |
 | `cluster_ids` | `list[str] \| None` | `None` | Explicit subset of cluster IDs to evaluate (deduplicated preserving order). Passing explicit `cluster_ids=[]` evaluates `0` clusters (`total_evaluated=0, ranked=[]`). When `None` (omitted), paginates all active matching clusters (`active_listing_cnt > 0`). |
 | `comune` | `str \| None` | `None` | Municipality filter (when `cluster_ids` is omitted). |
-| `provincia` | `str \| None` | `None` | Province filter (when `cluster_ids` is omitted; accepts sigla, full name like `"Milano"` / `"Monza e della Brianza"`, or ISTAT code via `resolve_province()`). |
+| `provincia` | `str \| None` | `None` | Province filter (when `cluster_ids` is omitted; accepts sigla, full name like `"Milano"` / `"Monza e della Brianza"`, or ISTAT code via `normalize_province_code()`). |
 | `include_failed` | `bool` | `True` | Include clusters that failed hard dealbreakers (`composite_score = 0.0`). |
-| `enrich_live` | `bool` | `False` | Also fetch live OMI (using `cluster.contract_type`), hydro, seismic, neighborhood, and commute data per cluster. Capped at `50` clusters per call to bound live API usage (sets `truncated=True` + warning if more clusters matched). |
+| `enrich_live` | `bool` | `False` | Also fetch live OMI (using `cluster.contract_type`), hydro, seismic, neighborhood, and commute data per cluster (propagating per-result `degraded_features`; when coordinates are missing, records `"coordinates_unavailable"` and still runs municipality-based OMI and seismic checks when `cluster.comune` is available). Capped at `50` clusters per call to bound live API usage (sets `truncated=True` + warning if more clusters matched). |
 | `commute_mode` | `str` (runtime-validated case-insensitively to `CommuteMode`: `"drive" \| "bike" \| "walk"`) | `"drive"` | Validated unconditionally even when `enrich_live=False`; rejects `"transit"` and transit aliases (`public_transit`, `public_transport`, `tpl`, `train`, `bus`, `metro`, `subway`, `tram`, `rail`) with a `ToolError` pointing to `tpl-lombardia-mcp`. |
 | `limit` | `int` (`>= 1`) | `50` | Maximum ranked results to return. |
 
@@ -461,7 +464,7 @@ Manage saved property shortlist statuses, ratings, rejection reasons, notes, and
 - `action="remove"`: `action`, `cluster_id`, `removed`.
 
 ### Errors
-- `ToolError` if `cluster_id` is blank or nonexistent on `save`, or if `user_rating` is outside `1..5` / boolean.
+- `ToolError` if `action` is unknown, if `cluster_id` is blank or nonexistent on `save`, or if `user_rating` is outside `1..5` / boolean.
 
 ---
 
@@ -493,9 +496,9 @@ Execute the 3-stage concurrent property due-diligence DAG with per-branch timeou
 | `heating_type` | `str \| None` | `None` | Heating type override. |
 | `condo_fees_monthly` | `float \| None` | `None` | Monthly condominium fees override (EUR). |
 | `profile_id` | `str \| None` | `None` | Saved `BuyerProfile` ID for Stage 3 scoring and default `commute_pois`/`financial_ctx` (blank/whitespace raises `ToolError`; non-empty missing ID degrades gracefully via `profile_not_found:<id>` in `degraded_features`). |
-| `commute_pois` | `list[dict[str, Any]] \| None` | `None` | Commute destinations override (`name`, finite `lat`, finite `lon`). |
+| `commute_pois` | `list[dict[str, Any]] \| None` | `None` | Commute destinations override (`name`, finite `lat`, finite `lon`). When omitted (`None`), falls back to `profile.commute_pois`; passing explicit `[]` disables commute routing even if the profile defines POIs. |
 | `commute_mode` | `str` (runtime-validated case-insensitively to `CommuteMode`: `"drive" \| "bike" \| "walk"`) | `"drive"` | Travel mode. Rejects `"transit"` and transit aliases (`public_transit`, `public_transport`, `tpl`, `train`, `bus`, `metro`, `subway`, `tram`, `rail`) with a `ToolError` pointing to `tpl-lombardia-mcp`. |
-| `radius_m` | `int` | `700` | Neighborhood audit radius in meters (silently clamped to `[150, 1500]` m for Overpass and `[100, 1500]` m for Google Places). |
+| `radius_m` | `int` | `700` | Neighborhood audit radius in meters (silently clamped to `[150, 1500]` m for both Overpass and Google Places). |
 | `hydro_radius_m` | `int` | `50` | Hydro hazard query radius in meters (silently clamped to `[30, 500]` m). |
 | `include_radon` | `bool` | `True` | Include RL PRIM radon check. |
 | `prima_casa` | `bool \| None` | `None` | Override; falls back to `profile.financial_ctx["prima_casa"]`, then `True`. |
@@ -523,11 +526,14 @@ Report active providers, boolean-only configuration status for all 10 environmen
 
 | Parameter | Type / Allowed Values | Default | Description |
 |---|---|---|---|
-| `sync_omi_all` | `bool` | `False` | Trigger OMI dataset sync across all Lombardia OMI provinces. |
-| `refresh_seismic` | `bool` | `False` | Refresh seismic classification table from live sources. |
-| `force_sync` | `bool` | `False` | Force dataset refresh even if within TTL. |
+| `sync_omi_all` | `bool` | `False` | Trigger OMI dataset sync across all Lombardia OMI provinces (also purges expired `api_cache` rows). |
+| `refresh_seismic` | `bool` | `False` | Refresh seismic classification table from live sources (also purges expired `api_cache` rows). |
+| `force_sync` | `bool` | `False` | Force dataset refresh even if within TTL (also triggers expired `api_cache` purge when set). |
 
 ### Return Fields
 - `server` (`"case-lombardia-mcp"`), `version`.
 - `configured_env_vars`: Booleans ONLY for all 10 env vars (`CASE_LOMBARDIA_DB_PATH`, `CASE_LOMBARDIA_IMPORT_DIR`, `GOOGLE_MAPS_API_KEY`, `IDEALISTA_API_KEY`, `IDEALISTA_API_SECRET`, `APIFY_TOKEN`, `APIFY_MAX_CHARGE_USD`, `IMMOBILIARE_APIFY_ACTOR`, `IDEALISTA_APIFY_ACTOR`, `CASA_APIFY_ACTOR`).
-- `capabilities`, `active_providers` (`portals`, `territorial`, `maps`), `excluded_sibling_mcps`, `database`, `sync_results`.
+- `capabilities`, `active_providers` (`portals`, `territorial`, `maps`), `excluded_sibling_mcps`, `database`, `sync_results` (includes `"expired_cache_purged"` count whenever any sync flag — `sync_omi_all`, `refresh_seismic`, or `force_sync` — is `True`).
+
+### Errors
+- `ToolError` on invalid parameter types or secret-redacted upstream HTTP/transport failures (`RedactedHttpError`) or database integrity/validation errors during optional sync operations.

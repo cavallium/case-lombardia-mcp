@@ -31,7 +31,7 @@ from case_lombardia_mcp.intelligence import (
     calculate_tco_mortgage,
     detect_red_flags,
 )
-from case_lombardia_mcp.lombardia import resolve_province
+from case_lombardia_mcp.lombardia import normalize_province_code
 from case_lombardia_mcp.maps import MapsService, validate_commute_mode
 from case_lombardia_mcp.models import (
     BuyerProfile,
@@ -56,6 +56,7 @@ from case_lombardia_mcp.models import (
     SearchQuery,
     SeismicHazard,
     TcoMortgageResult,
+    merge_red_flags,
 )
 from case_lombardia_mcp.portals import (
     ImportParseError,
@@ -73,6 +74,9 @@ from case_lombardia_mcp.shared_utils import (
     combine_risk_tiers,
     dedupe_preserve,
     seismic_to_tier,
+    validate_finite_float,
+    validate_non_negative_float,
+    validate_positive_float,
 )
 from case_lombardia_mcp.territorial import TerritorialService
 
@@ -102,30 +106,6 @@ _VALID_INSPECT_ACTIONS: frozenset[str] = frozenset(
         "mark_removed",
     }
 )
-
-
-def _normalize_provincia_filter(provincia: str | None) -> str | None:
-    """Normalize a province filter via resolve_province(), falling back to upper-stripped."""
-    if provincia is None:
-        return None
-    cleaned = provincia.strip()
-    if not cleaned:
-        return None
-    info = resolve_province(cleaned)
-    return info.sigla if info is not None else cleaned.upper()
-
-
-def _validate_finite_float(name: str, value: Any) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{name} must be a finite number, got {value!r}")
-    return float(value)
-
-
-def _validate_positive_finite_float(name: str, value: Any) -> float:
-    val = _validate_finite_float(name, value)
-    if val <= 0:
-        raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    return val
 
 
 def _merge_manual_defaults(
@@ -179,10 +159,18 @@ def analyze_cluster_risks(
     floor_num: float | None = None,
     has_elevator: bool | None = None,
     heating_type: str | None = None,
+    include_inactive_fallback: bool = True,
 ) -> RiskAnalysisResult:
     """Aggregate deduplicated red flags across ALL active listings in a cluster + APE/EPBD audit."""
-    rf_by_code: dict[str, RedFlag] = {}
-    sources = [x for x in cluster.listings if x.status == "active"] or list(cluster.listings)
+    collected: list[RedFlag] = []
+    active_sources = [x for x in cluster.listings if x.status == "active"]
+    if active_sources:
+        sources = active_sources
+    elif include_inactive_fallback:
+        sources = list(cluster.listings)
+    else:
+        sources = []
+
     if sources:
         for item in sources:
             eff_floor = (
@@ -200,35 +188,41 @@ def analyze_cluster_risks(
                 if heating_type is not None
                 else (item.heating_type or cluster.heating_type)
             )
-            for rf in detect_red_flags(
-                title=item.title,
-                description=item.description,
-                floor_num=eff_floor,
-                has_elevator=eff_elev,
-                heating_type=eff_heat,
-            ):
-                rf_by_code.setdefault(rf.code, rf)
-    else:
-        for rf in detect_red_flags(
-            title=cluster.canonical_title,
-            description="",
-            floor_num=floor_num if floor_num is not None else cluster.floor_num,
-            has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
-            heating_type=heating_type if heating_type is not None else cluster.heating_type,
-        ):
-            rf_by_code.setdefault(rf.code, rf)
+            collected.extend(
+                detect_red_flags(
+                    title=item.title,
+                    description=item.description,
+                    floor_num=eff_floor,
+                    has_elevator=eff_elev,
+                    heating_type=eff_heat,
+                    contract_type=item.contract_type,
+                )
+            )
+    elif include_inactive_fallback or (not cluster.listings and cluster.active_listing_cnt > 0):
+        collected.extend(
+            detect_red_flags(
+                title=cluster.canonical_title,
+                description="",
+                floor_num=floor_num if floor_num is not None else cluster.floor_num,
+                has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
+                heating_type=heating_type if heating_type is not None else cluster.heating_type,
+                contract_type=cluster.contract_type,
+            )
+        )
 
     if extra_title.strip() or extra_description.strip():
-        for rf in detect_red_flags(
-            title=extra_title,
-            description=extra_description,
-            floor_num=floor_num if floor_num is not None else cluster.floor_num,
-            has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
-            heating_type=heating_type if heating_type is not None else cluster.heating_type,
-        ):
-            rf_by_code.setdefault(rf.code, rf)
+        collected.extend(
+            detect_red_flags(
+                title=extra_title,
+                description=extra_description,
+                floor_num=floor_num if floor_num is not None else cluster.floor_num,
+                has_elevator=has_elevator if has_elevator is not None else cluster.has_elevator,
+                heating_type=heating_type if heating_type is not None else cluster.heating_type,
+                contract_type=cluster.contract_type,
+            )
+        )
 
-    flags = list(rf_by_code.values())
+    flags = merge_red_flags(collected)
     eff_ape = ape_class if ape_class is not None else cluster.ape_class
     eff_prov = provincia if provincia is not None else cluster.provincia
     eff_sqm = sqm if sqm is not None else cluster.sqm
@@ -247,7 +241,10 @@ def analyze_cluster_risks(
 
 def _hydrate_cluster_red_flags(cluster: PropertyCluster) -> PropertyCluster:
     """Attach deduplicated red flags from all active listings onto a PropertyCluster."""
-    cluster.red_flags = analyze_cluster_risks(cluster).red_flags
+    cluster.red_flags = analyze_cluster_risks(
+        cluster,
+        include_inactive_fallback=False,
+    ).red_flags
     return cluster
 
 
@@ -268,7 +265,7 @@ def _parse_fctx_bool(raw: Any, default: bool) -> bool:
         return default
     if isinstance(raw, bool):
         return raw
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+    if isinstance(raw, (int, float)):
         if math.isfinite(raw) and raw in (0, 1):
             return bool(raw)
         return default
@@ -587,16 +584,40 @@ class CaseLombardiaOrchestrator:
                 f"{', '.join(sorted(_VALID_INSPECT_ACTIONS))}."
             )
         _validate_limit(limit)
-        min_spread_pct = _validate_finite_float("min_spread_pct", min_spread_pct)
+        min_spread_pct = validate_finite_float("min_spread_pct", min_spread_pct)
+        if min_price is not None:
+            min_price = validate_non_negative_float("min_price", min_price)
+        if max_price is not None:
+            max_price = validate_non_negative_float("max_price", max_price)
+        if min_price is not None and max_price is not None and min_price > max_price:
+            raise ValueError(
+                f"min_price ({min_price}) must be <= max_price ({max_price})."
+            )
+        if listing_id is not None and (
+            isinstance(listing_id, bool) or not isinstance(listing_id, int)
+        ):
+            raise ValueError(f"listing_id must be an integer, got {listing_id!r}")
         clean_comune = comune.strip() if comune and comune.strip() else None
-        norm_provincia = _normalize_provincia_filter(provincia)
+        norm_provincia = normalize_province_code(provincia)
         await self.initialize()
 
         if action == "mark_removed":
+            if removed_status not in ("removed", "expired"):
+                raise ValueError(
+                    f"removed_status must be 'removed' or 'expired', got {removed_status!r}"
+                )
+            norm_portal = (
+                portal.strip().lower() if isinstance(portal, str) and portal.strip() else None
+            )
+            norm_plid = (
+                portal_listing_id.strip()
+                if isinstance(portal_listing_id, str) and portal_listing_id.strip()
+                else None
+            )
             ok = await self.deduplicator.mark_listing_removed(
                 listing_id=listing_id,
-                portal=portal,
-                portal_listing_id=portal_listing_id,
+                portal=norm_portal,
+                portal_listing_id=norm_plid,
                 status=removed_status,
             )
             return {
@@ -604,8 +625,8 @@ class CaseLombardiaOrchestrator:
                 "updated": ok,
                 "status": removed_status,
                 "listing_id": listing_id,
-                "portal": portal,
-                "portal_listing_id": portal_listing_id,
+                "portal": norm_portal,
+                "portal_listing_id": norm_plid,
             }
 
         if action == "price_drops":
@@ -758,17 +779,17 @@ class CaseLombardiaOrchestrator:
 
         clean_cluster_id = cluster_id.strip() if cluster_id else ""
         if clean_cluster_id:
-            cl = await self.db.get_cluster(clean_cluster_id, include_listings=True)
-            if cl is None:
+            inspected_cl = await self.db.get_cluster(clean_cluster_id, include_listings=True)
+            if inspected_cl is None:
                 return {
                     "action": "inspect",
                     "mode": "cluster",
                     "found": False,
                     "cluster_id": clean_cluster_id,
                 }
-            cl = _hydrate_cluster_red_flags(cl)
+            inspected_cl = _hydrate_cluster_red_flags(inspected_cl)
             snapshots_by_listing: dict[str, list[dict[str, Any]]] = {}
-            for item in cl.listings:
+            for item in inspected_cl.listings:
                 if item.listing_id is not None:
                     snapshots_by_listing[str(item.listing_id)] = (
                         await self.db.get_listing_snapshots(item.listing_id)
@@ -779,7 +800,7 @@ class CaseLombardiaOrchestrator:
                 "action": "inspect",
                 "mode": "cluster",
                 "found": True,
-                "cluster": cl.model_dump(),
+                "cluster": inspected_cl.model_dump(),
                 "snapshots_by_listing": snapshots_by_listing,
                 "matches": matches,
                 "shortlist": shortlist_item.model_dump() if shortlist_item else None,
@@ -819,6 +840,7 @@ class CaseLombardiaOrchestrator:
                 floor_num=listing.floor_num,
                 has_elevator=listing.has_elevator,
                 heating_type=listing.heating_type,
+                contract_type=listing.contract_type,
             )
             return {
                 "action": "inspect",
@@ -887,7 +909,9 @@ class CaseLombardiaOrchestrator:
             }
 
         if source_type == "subito_urn":
-            target = (url or (content if isinstance(content, str) else "") or "").strip()
+            target = (url.strip() if isinstance(url, str) else "") or (
+                content.strip() if isinstance(content, str) else ""
+            )
             if not target:
                 raise ImportSecurityError(
                     "Provide a full Subito URN ('id:ad:<item_id>:list:<list_id>')."
@@ -962,6 +986,7 @@ class CaseLombardiaOrchestrator:
                     floor_num=item.floor_num,
                     has_elevator=item.has_elevator,
                     heating_type=item.heating_type,
+                    contract_type=item.contract_type,
                 )
                 if flags:
                     item.red_flags = list(flags)
@@ -1001,7 +1026,7 @@ class CaseLombardiaOrchestrator:
         enrich_live: bool = False,
         commute_mode: str = "drive",
     ) -> tuple[EvaluationContext, list[str]]:
-        risk = analyze_cluster_risks(cluster)
+        risk = analyze_cluster_risks(cluster, include_inactive_fallback=False)
         cluster_degraded: list[str] = []
 
         tco: TcoMortgageResult | None = None
@@ -1020,7 +1045,7 @@ class CaseLombardiaOrchestrator:
                     contract_type=cluster.contract_type,
                     prima_casa=eff_prima_casa,
                     seller_type=eff_seller_type,
-                    provincia=cluster.provincia or "MI",
+                    provincia=cluster.provincia,
                     comune=cluster.comune or None,
                     sqm=cluster.sqm,
                     ape_class=cluster.ape_class,
@@ -1039,86 +1064,122 @@ class CaseLombardiaOrchestrator:
         neigh_val: NeighborhoodAudit | None = None
         commute_val: CommuteMatrixResult | None = None
 
-        if enrich_live and cluster.lat is not None and cluster.lon is not None:
-            valid_mode = validate_commute_mode(commute_mode)
-            branch_names: list[str] = ["omi", "hydro", "seismic", "neighborhood"]
-            tasks: list[Coroutine[Any, Any, Any]] = [
-                self._run_timed(
-                    self.territorial.get_valuation(
-                        lat=cluster.lat,
-                        lon=cluster.lon,
-                        comune=cluster.comune or None,
-                        provincia=cluster.provincia,
-                        contract_type=cluster.contract_type,
-                        asking_price_eur=cluster.min_price_eur,
-                        sqm=cluster.sqm,
-                    ),
-                    self.branch_timeouts["omi"],
-                ),
-                self._run_timed(
-                    self.territorial.assess_hydro(cluster.lat, cluster.lon),
-                    self.branch_timeouts["hydro"],
-                ),
-                self._run_timed(
-                    self.territorial.assess_seismic(
-                        lat=cluster.lat,
-                        lon=cluster.lon,
-                        comune=cluster.comune or None,
-                        provincia=cluster.provincia,
-                    ),
-                    self.branch_timeouts["seismic"],
-                ),
-                self._run_timed(
-                    self.maps.neighborhood_audit(cluster.lat, cluster.lon),
-                    self.branch_timeouts["neighborhood"],
-                ),
-            ]
-            if profile.commute_pois:
-                branch_names.append("commute")
-                tasks.append(
-                    self._run_timed(
-                        self.maps.commute_matrix(
-                            cluster.lat,
-                            cluster.lon,
-                            profile.commute_pois,
-                            mode=valid_mode,
-                        ),
-                        self.branch_timeouts["commute"],
-                    )
-                )
+        if enrich_live:
+            branch_names: list[str] = []
+            tasks: list[Coroutine[Any, Any, Any]] = []
+            clean_comune = (
+                cluster.comune.strip() if cluster.comune and cluster.comune.strip() else None
+            )
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in results:
-                if isinstance(res, BaseException) and not isinstance(res, Exception):
-                    raise res
-            for name, res in zip(branch_names, results, strict=True):
-                if isinstance(res, TimeoutError):
-                    logger.warning(
-                        "score_and_rank live enrichment branch %s timed out for cluster %s",
-                        name,
-                        cluster.cluster_id,
+            if cluster.lat is not None and cluster.lon is not None:
+                valid_mode = validate_commute_mode(commute_mode)
+                branch_names = ["omi", "hydro", "seismic", "neighborhood"]
+                tasks = [
+                    self._run_timed(
+                        self.territorial.get_valuation(
+                            lat=cluster.lat,
+                            lon=cluster.lon,
+                            comune=clean_comune,
+                            provincia=cluster.provincia,
+                            contract_type=cluster.contract_type,
+                            asking_price_eur=cluster.min_price_eur,
+                            sqm=cluster.sqm,
+                        ),
+                        self.branch_timeouts["omi"],
+                    ),
+                    self._run_timed(
+                        self.territorial.assess_hydro(cluster.lat, cluster.lon),
+                        self.branch_timeouts["hydro"],
+                    ),
+                    self._run_timed(
+                        self.territorial.assess_seismic(
+                            lat=cluster.lat,
+                            lon=cluster.lon,
+                            comune=clean_comune,
+                            provincia=cluster.provincia,
+                        ),
+                        self.branch_timeouts["seismic"],
+                    ),
+                    self._run_timed(
+                        self.maps.neighborhood_audit(cluster.lat, cluster.lon),
+                        self.branch_timeouts["neighborhood"],
+                    ),
+                ]
+                if profile.commute_pois:
+                    branch_names.append("commute")
+                    tasks.append(
+                        self._run_timed(
+                            self.maps.commute_matrix(
+                                cluster.lat,
+                                cluster.lon,
+                                profile.commute_pois,
+                                mode=valid_mode,
+                            ),
+                            self.branch_timeouts["commute"],
+                        )
                     )
-                    cluster_degraded.append(f"{name}_timeout")
-                    continue
-                if isinstance(res, Exception):
-                    logger.warning(
-                        "score_and_rank live enrichment branch %s failed for cluster %s: %s",
-                        name,
-                        cluster.cluster_id,
-                        res,
-                    )
-                    cluster_degraded.append(f"{name}_failed:{type(res).__name__}")
-                    continue
-                if name == "omi" and isinstance(res, OmiValuation):
-                    omi_val = res
-                elif name == "hydro" and isinstance(res, HydroHazard):
-                    hydro_val = res
-                elif name == "seismic" and isinstance(res, SeismicHazard):
-                    seismic_val = res
-                elif name == "neighborhood" and isinstance(res, NeighborhoodAudit):
-                    neigh_val = res
-                elif name == "commute" and isinstance(res, CommuteMatrixResult):
-                    commute_val = res
+            else:
+                cluster_degraded.append("coordinates_unavailable")
+                if clean_comune:
+                    branch_names = ["omi", "seismic"]
+                    tasks = [
+                        self._run_timed(
+                            self.territorial.get_valuation(
+                                comune=clean_comune,
+                                provincia=cluster.provincia,
+                                contract_type=cluster.contract_type,
+                                asking_price_eur=cluster.min_price_eur,
+                                sqm=cluster.sqm,
+                            ),
+                            self.branch_timeouts["omi"],
+                        ),
+                        self._run_timed(
+                            self.territorial.assess_seismic(
+                                comune=clean_comune,
+                                provincia=cluster.provincia,
+                            ),
+                            self.branch_timeouts["seismic"],
+                        ),
+                    ]
+
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for res in results:
+                    if isinstance(res, BaseException) and not isinstance(res, Exception):
+                        raise res
+                for name, res in zip(branch_names, results, strict=True):
+                    if isinstance(res, TimeoutError):
+                        logger.warning(
+                            "score_and_rank live enrichment branch %s timed out for cluster %s",
+                            name,
+                            cluster.cluster_id,
+                        )
+                        cluster_degraded.append(f"{name}_timeout")
+                        continue
+                    if isinstance(res, Exception):
+                        logger.warning(
+                            "score_and_rank live enrichment branch %s failed for cluster %s: %s",
+                            name,
+                            cluster.cluster_id,
+                            res,
+                        )
+                        cluster_degraded.append(f"{name}_failed:{type(res).__name__}")
+                        continue
+                    if name == "omi" and isinstance(res, OmiValuation):
+                        omi_val = res
+                        cluster_degraded.extend(res.degraded_features)
+                    elif name == "hydro" and isinstance(res, HydroHazard):
+                        hydro_val = res
+                        cluster_degraded.extend(res.degraded_features)
+                    elif name == "seismic" and isinstance(res, SeismicHazard):
+                        seismic_val = res
+                        cluster_degraded.extend(res.degraded_features)
+                    elif name == "neighborhood" and isinstance(res, NeighborhoodAudit):
+                        neigh_val = res
+                        cluster_degraded.extend(res.degraded_features)
+                    elif name == "commute" and isinstance(res, CommuteMatrixResult):
+                        commute_val = res
+                        cluster_degraded.extend(res.degraded_features)
 
         return (
             EvaluationContext(
@@ -1151,7 +1212,7 @@ class CaseLombardiaOrchestrator:
         _validate_limit(limit)
         validate_commute_mode(commute_mode)
         clean_comune = comune.strip() if comune and comune.strip() else None
-        norm_provincia = _normalize_provincia_filter(provincia)
+        norm_provincia = normalize_province_code(provincia)
         await self.initialize()
 
         profile: BuyerProfile | None = None
@@ -1289,11 +1350,9 @@ class CaseLombardiaOrchestrator:
         if cluster_id is not None and not cluster_id.strip():
             raise ValueError("cluster_id must not be blank.")
         if asking_price_eur is not None:
-            asking_price_eur = _validate_positive_finite_float(
-                "asking_price_eur", asking_price_eur
-            )
+            asking_price_eur = validate_positive_float("asking_price_eur", asking_price_eur)
         if sqm is not None:
-            sqm = _validate_positive_finite_float("sqm", sqm)
+            sqm = validate_positive_float("sqm", sqm)
 
         clean_cluster_id = cluster_id.strip() if cluster_id else ""
         clean_address = address.strip() if address else ""
@@ -1307,6 +1366,9 @@ class CaseLombardiaOrchestrator:
         caller_title = title
         caller_description = description
         caller_asking_price_override = asking_price_eur is not None
+        caller_floor_num = floor_num
+        caller_has_elevator = has_elevator
+        caller_heating_type = heating_type
 
         degraded: list[str] = []
         attributions: list[str] = []
@@ -1358,9 +1420,12 @@ class CaseLombardiaOrchestrator:
             if profile is None:
                 degraded.append(f"profile_not_found:{clean_profile_id}")
 
-        active_pois: list[dict[str, Any]] = list(commute_pois or [])
-        if not active_pois and profile is not None and profile.commute_pois:
+        if commute_pois is not None:
+            active_pois: list[dict[str, Any]] = list(commute_pois)
+        elif profile is not None and profile.commute_pois:
             active_pois = list(profile.commute_pois)
+        else:
+            active_pois = []
         if active_pois:
             validate_commute_destinations(active_pois)
 
@@ -1513,13 +1578,19 @@ class CaseLombardiaOrchestrator:
                 if isinstance(res, BaseException) and not isinstance(res, Exception):
                     raise res
 
+            seismic_branch_err: str | None = None
             for (name, _), res in zip(branches, raw_results, strict=True):
                 if isinstance(res, TimeoutError):
                     degraded.append(f"{name}_timeout")
+                    if name == "seismic":
+                        seismic_branch_err = "seismic_timeout"
                     continue
                 if isinstance(res, Exception):
                     logger.warning("Dossier Stage 2 branch %s failed: %s", name, res)
-                    degraded.append(f"{name}_failed:{type(res).__name__}")
+                    err_tag = f"{name}_failed:{type(res).__name__}"
+                    degraded.append(err_tag)
+                    if name == "seismic":
+                        seismic_branch_err = err_tag
                     continue
 
                 if name == "catasto" and isinstance(res, CadastreInfo):
@@ -1541,8 +1612,6 @@ class CaseLombardiaOrchestrator:
                     comune = comune or res.comune
                 elif name == "seismic" and isinstance(res, SeismicHazard):
                     seismic_val = res
-                    degraded.extend(res.degraded_features)
-                    attributions.extend(res.attributions)
                     provincia = provincia or res.provincia
                     comune = comune or res.comune
                 elif name == "neighborhood" and isinstance(res, NeighborhoodAudit):
@@ -1557,7 +1626,48 @@ class CaseLombardiaOrchestrator:
                     commute = res
                     degraded.extend(res.degraded_features)
                     attributions.extend(res.attributions)
+
+            bridge_cod_istat = (
+                (hydro_val.cod_istat if hydro_val is not None else None)
+                or (omi_val.codice_istat if omi_val is not None else None)
+                or (
+                    next(
+                        (item.istat_code for item in cluster.listings if item.istat_code),
+                        None,
+                    )
+                    if cluster is not None
+                    else None
+                )
+            )
+            bridge_comune = (
+                (hydro_val.comune if hydro_val is not None else None)
+                or (omi_val.comune if omi_val is not None else None)
+                or comune
+                or (cluster.comune or None if cluster is not None else None)
+            )
+            bridge_provincia = (
+                provincia
+                or (omi_val.provincia if omi_val is not None else None)
+                or (cluster.provincia if cluster is not None else None)
+            )
+            if (bridge_cod_istat or bridge_comune) and hasattr(
+                self.territorial, "bridge_offline_seismic"
+            ):
+                seismic_val = await self.territorial.bridge_offline_seismic(
+                    seismic_val,
+                    cod_istat=bridge_cod_istat,
+                    comune=bridge_comune,
+                    provincia=bridge_provincia,
+                    lat=lat,
+                    lon=lon,
+                )
+            if seismic_val is not None:
+                degraded.extend(seismic_val.degraded_features)
+                attributions.extend(seismic_val.attributions)
+                provincia = provincia or seismic_val.provincia
+                comune = comune or seismic_val.comune
         else:
+            seismic_branch_err = None
             degraded.append("coordinates_unavailable")
 
         hazard_assessment: HazardAssessment | None = None
@@ -1569,6 +1679,8 @@ class CaseLombardiaOrchestrator:
                 h_attrs.extend(hydro_val.attributions)
             else:
                 h_degraded.append("hydro_unavailable")
+            if seismic_branch_err is not None:
+                h_degraded.append(seismic_branch_err)
             if seismic_val is not None:
                 h_degraded.extend(seismic_val.degraded_features)
                 h_attrs.extend(seismic_val.attributions)
@@ -1599,9 +1711,9 @@ class CaseLombardiaOrchestrator:
                 ape_class=ape_class,
                 provincia=provincia,
                 sqm=sqm,
-                floor_num=floor_num,
-                has_elevator=has_elevator,
-                heating_type=heating_type,
+                floor_num=caller_floor_num,
+                has_elevator=caller_has_elevator,
+                heating_type=caller_heating_type,
             )
             cluster.red_flags = list(risk_analysis.red_flags)
         else:
@@ -1614,6 +1726,7 @@ class CaseLombardiaOrchestrator:
                 floor_num=floor_num,
                 has_elevator=has_elevator,
                 heating_type=heating_type,
+                contract_type=contract_type,
             )
 
         tco_mortgage: TcoMortgageResult | None = None
@@ -1641,7 +1754,7 @@ class CaseLombardiaOrchestrator:
                     prima_casa=eff_prima_casa,
                     seller_type=eff_seller_type,
                     rendita_catastale=rendita_catastale,
-                    provincia=provincia or "MI",
+                    provincia=provincia,
                     comune=comune,
                     sqm=sqm,
                     ape_class=ape_class,
@@ -1779,6 +1892,9 @@ class CaseLombardiaOrchestrator:
             )
         if refresh_seismic:
             sync_results["seismic"] = await self.territorial.seismic.refresh_from_live()
+        if sync_omi_all or refresh_seismic or force_sync:
+            expired_purged = await self.db.clear_expired_cache()
+            sync_results["expired_cache_purged"] = expired_purged
 
         db_stats = await self.db.get_db_stats()
         idealista_official = bool(

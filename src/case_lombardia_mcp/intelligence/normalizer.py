@@ -146,10 +146,38 @@ _TOPONYM_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _SNC_RE = re.compile(r"(?:^|[\s,])s\.?\s*n\.?\s*c\.?(?=$|[\s,])", re.IGNORECASE)
-_CAP_CITY_TAIL_RE = re.compile(r"(?:\s*[-–]\s*|\s*,\s*|\s+)\b\d{5}\b.*$")
+_CAP_CITY_TAIL_RE = re.compile(
+    r"(?:(?<!\bn\.)(?<!\bn)(?<!\bn°)(?<!\bnr\.)(?<!\bnr)(?<!\bciv\.)(?<!\bciv)(?:\s*[-–—]\s*|\s*,\s*|\s+)|^)\b\d{5}\b.*$",
+    re.IGNORECASE,
+)
 _PROV_TAIL_RE = re.compile(r"\s*\([a-z]{2}\)\s*$")
+_STREET_TOPONYM_WORDS = (
+    r"via|viale|v\.le\.?|vle\.?|v\.|"
+    r"corso|c\.so\.?|cso\.?|"
+    r"piazza|p\.zza\.?|p\.za\.?|pzza\.?|pza\.?|"
+    r"piazzale|p\.le\.?|ple\.?|"
+    r"largo|l\.go\.?|lgo\.?|"
+    r"vicolo|vic\.|"
+    r"strada|str\.|stradone|"
+    r"ripa|alzaia|bastioni|foro|galleria|passaggio|salita|"
+    r"traversa|trav\.|borgo|contrada|"
+    r"localit[aà]|loc\.|frazione|fraz\.|"
+    r"circonvallazione|lungo\w*|"
+    r"s\.s\.|s\.p\."
+)
+_STREET_TOPONYM_START_RE = re.compile(
+    rf"^(?:{_STREET_TOPONYM_WORDS})(?=\s|$)",
+    re.IGNORECASE,
+)
+_DASH_CITY_TAIL_RE = re.compile(
+    rf"\s+[-–—]\s+(?!(?:bis|ter|quater|{ _STREET_TOPONYM_WORDS })\b)[a-z]{{2,}}(?:\s+[a-z']+)*$",
+    re.IGNORECASE,
+)
 _CIVIC_ONLY_RE = re.compile(
-    r"^(?:(?:n\.?|n°|nr\.?|civ\.?)\s*)?(\d{1,5}(?:\s*[-/]\s*(?:\d{1,5}|[a-z]{1,3})|\s*(?:bis|ter|quater|[a-z]))?)$",
+    r"^(?:"
+    r"(?:n\.?|n°|nr\.?|civ\.?)\s*(\d{1,5}(?:\s*[-/]\s*(?:\d{1,5}|[a-z]{1,3})|\s*(?:bis|ter|quater|[a-z]))?)"
+    r"|(?!\d{5}$)(\d{1,5}(?:\s*[-/]\s*(?:\d{1,5}|[a-z]{1,3})|\s*(?:bis|ter|quater|[a-z]))?)"
+    r")$",
     re.IGNORECASE,
 )
 _TRAILING_CIVIC_RE = re.compile(
@@ -187,6 +215,13 @@ def _clean_civic(raw_civic: str) -> str:
     return re.sub(r"[\s/]+", "", s)
 
 
+def _strip_addr_tails(segment: str) -> str:
+    cleaned = _CAP_CITY_TAIL_RE.sub("", segment)
+    cleaned = _PROV_TAIL_RE.sub("", cleaned).strip(" ,;-–—")
+    cleaned = _DASH_CITY_TAIL_RE.sub("", cleaned).strip(" ,;-–—")
+    return cleaned
+
+
 def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     """Normalize an Italian address string into canonical `(street_norm, civic_norm)`.
 
@@ -202,16 +237,26 @@ def normalize_address(raw: str | None) -> tuple[str | None, str | None]:
     if not text:
         return None, None
 
-    # Strip CAP + city tails (e.g. ", 20127 Milano (MI)" or "- 20123 Milano")
-    text = _CAP_CITY_TAIL_RE.sub("", text)
-    text = _PROV_TAIL_RE.sub("", text).strip(" ,;-")
-
-    # Handle comma-separated parts: distinguish "Via Torino, 21" from "Via Torino 21, Milano"
+    # Handle comma-separated parts: prefer the segment starting with an Italian street toponym
+    # (e.g. "Isola, Via Borsieri 12", "20127 Milano, Via Padova 124") + any immediate civic-only part
     parts = [p.strip() for p in text.split(",") if p.strip()]
     if len(parts) >= 2:
-        text = f"{parts[0]} {parts[1]}" if _CIVIC_ONLY_RE.fullmatch(parts[1]) else parts[0]
+        street_idx = next(
+            (i for i, seg in enumerate(parts) if _STREET_TOPONYM_START_RE.search(seg)),
+            0,
+        )
+        selected = _strip_addr_tails(parts[street_idx])
+        if (
+            street_idx + 1 < len(parts)
+            and not _SNC_RE.search(selected)
+            and not _TRAILING_CIVIC_RE.match(selected)
+        ):
+            next_seg = _strip_addr_tails(parts[street_idx + 1])
+            if next_seg and _CIVIC_ONLY_RE.fullmatch(next_seg):
+                selected = f"{selected} {next_seg}"
+        text = selected
     elif parts:
-        text = parts[0]
+        text = _strip_addr_tails(parts[0])
 
     # Strip "s.n.c." / "snc" BEFORE expanding "s." -> "san"
     has_snc = bool(_SNC_RE.search(text))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -29,10 +30,20 @@ PO_VALLEY_INVERSION_CAVEAT = (
 )
 
 
-def _eaqi_category(eaqi: float | int | None) -> str | None:
-    if eaqi is None:
+def _parse_finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
         return None
-    val = float(eaqi)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _eaqi_category(eaqi: Any) -> str | None:
+    val = _parse_finite_float(eaqi)
+    if val is None:
+        return None
     if val <= 20:
         return "Good"
     if val <= 40:
@@ -171,14 +182,16 @@ class OpenMeteoClient:
                 isinstance(d, dict)
                 and isinstance(d.get("elevation"), list)
                 and len(d["elevation"]) > 0
-                and d["elevation"][0] is not None
+                and _parse_finite_float(d["elevation"][0]) is not None
                 and not d.get("error")
             ),
         )
         elevations = data.get("elevation") if isinstance(data, Mapping) else None
-        if not isinstance(elevations, list) or not elevations or elevations[0] is None:
-            raise ValueError("Missing elevation value in Open-Meteo elevation response")
-        return round(float(elevations[0]), 1)
+        raw_elev = elevations[0] if isinstance(elevations, list) and elevations else None
+        elev = _parse_finite_float(raw_elev)
+        if elev is None:
+            raise ValueError("Missing or invalid elevation value in Open-Meteo elevation response")
+        return round(elev, 1)
 
     async def get_radon(
         self,
@@ -228,7 +241,15 @@ class OpenMeteoClient:
             )
             return None
         results = data.get("results")
-        if not isinstance(results, list) or not results:
+        if not isinstance(results, list):
+            logger.debug(
+                "RL PRIM radon identify returned non-list results at (%.5f, %.5f): %s",
+                lat,
+                lon,
+                type(results).__name__,
+            )
+            return None
+        if not results:
             return {
                 "provider": "rl_prim",
                 "layer_id": 12,
@@ -236,8 +257,9 @@ class OpenMeteoClient:
                 "attributes": {},
             }
 
-        first = results[0] if isinstance(results[0], Mapping) else {}
-        attrs = first.get("attributes") if isinstance(first.get("attributes"), Mapping) else {}
+        first: Mapping[str, Any] = results[0] if isinstance(results[0], Mapping) else {}
+        raw_attrs = first.get("attributes")
+        attrs: Mapping[str, Any] = raw_attrs if isinstance(raw_attrs, Mapping) else {}
         return {
             "provider": "rl_prim",
             "layer_id": first.get("layerId", 12),

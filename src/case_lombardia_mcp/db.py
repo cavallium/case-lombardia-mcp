@@ -12,13 +12,14 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from case_lombardia_mcp.config import API_CACHE_MAX_ROWS, DEFAULT_DB_PATH
-from case_lombardia_mcp.lombardia import resolve_province
+from case_lombardia_mcp.lombardia import normalize_province_code
 from case_lombardia_mcp.models import (
     BuyerProfile,
     Listing,
     PropertyCluster,
     RedFlag,
     ShortlistItem,
+    merge_red_flags,
 )
 from case_lombardia_mcp.shared_utils import fold_italian, normalize_istat_code
 
@@ -117,6 +118,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         comune                  TEXT,
         istat_code              TEXT,
         quartiere               TEXT,
+        cap                     TEXT,
         address_raw             TEXT,
         street_norm             TEXT,
         civic_norm              TEXT,
@@ -290,11 +292,14 @@ def _int_to_bool(value: int | None) -> bool | None:
     return bool(value)
 
 
+_REMOVED_LISTING_STATUSES: frozenset[str] = frozenset({"removed", "expired", "relisted"})
+
+
 def _validate_pagination(limit: int, offset: int = 0) -> None:
-    if isinstance(limit, bool) or limit < 1:
-        raise ValueError(f"limit must be >= 1, got {limit!r}")
-    if isinstance(offset, bool) or offset < 0:
-        raise ValueError(f"offset must be >= 0, got {offset!r}")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
 
 
 def _parse_red_flags(raw_json: str | None) -> list[RedFlag]:
@@ -348,6 +353,7 @@ def _row_to_listing(row: sqlite3.Row) -> Listing:
         comune=row["comune"],
         istat_code=row["istat_code"],
         quartiere=row["quartiere"],
+        cap=row["cap"],
         address_raw=row["address_raw"],
         lat=row["lat"],
         lon=row["lon"],
@@ -361,36 +367,15 @@ def _row_to_listing(row: sqlite3.Row) -> Listing:
     )
 
 
-_RED_FLAG_SEVERITY_RANK: dict[str, int] = {
-    "CRITICAL": 0,
-    "HIGH": 1,
-    "MEDIUM": 2,
-    "INFO": 3,
-}
-
-
 def _hydrate_cluster_red_flags(listings: Sequence[Listing] | None) -> list[RedFlag]:
     if not listings:
         return []
-    rf_by_code: dict[str, RedFlag] = {}
-    for listing in listings:
-        if listing.status != "active":
-            continue
-        for rf in listing.red_flags:
-            prev = rf_by_code.get(rf.code)
-            if prev is None or _RED_FLAG_SEVERITY_RANK.get(
-                rf.severity, 99
-            ) < _RED_FLAG_SEVERITY_RANK.get(prev.severity, 99):
-                rf_by_code[rf.code] = rf
-    return sorted(
-        rf_by_code.values(),
-        key=lambda rf: _RED_FLAG_SEVERITY_RANK.get(rf.severity, 99),
+    return merge_red_flags(
+        rf
+        for listing in listings
+        if listing.status == "active"
+        for rf in listing.red_flags
     )
-
-
-def _normalize_province_filter(provincia: str) -> str:
-    info = resolve_province(provincia)
-    return info.sigla if info is not None else provincia.strip().upper()
 
 
 def _row_to_cluster(row: sqlite3.Row, listings: list[Listing] | None = None) -> PropertyCluster:
@@ -496,6 +481,12 @@ class Database:
                     try:
                         for stmt in SCHEMA_STATEMENTS:
                             conn.execute(stmt)
+                        listing_cols = {
+                            row[1]
+                            for row in conn.execute("PRAGMA table_info(listings)").fetchall()
+                        }
+                        if "cap" not in listing_cols:
+                            conn.execute("ALTER TABLE listings ADD COLUMN cap TEXT")
                         conn.execute("COMMIT;")
                     except Exception:
                         if conn.in_transaction:
@@ -812,12 +803,13 @@ class Database:
             if comune and comune.strip():
                 clauses.append("py_fold(comune) = ?")
                 params.append(fold_italian(comune))
-            if provincia and provincia.strip():
+            prov_norm = normalize_province_code(provincia)
+            if prov_norm:
                 clauses.append("upper(provincia) = ?")
-                params.append(_normalize_province_filter(provincia))
-            if contract_type:
+                params.append(prov_norm)
+            if contract_type and contract_type.strip():
                 clauses.append("contract_type = ?")
-                params.append(contract_type)
+                params.append(contract_type.strip())
             if min_price is not None:
                 clauses.append("min_price_eur >= ?")
                 params.append(min_price)
@@ -830,7 +822,7 @@ class Database:
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.extend((limit, offset))
             rows = conn.execute(
-                f"SELECT * FROM property_clusters {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM property_clusters {where} ORDER BY updated_at DESC, cluster_id ASC LIMIT ? OFFSET ?",
                 params,
             ).fetchall()
 
@@ -905,13 +897,13 @@ class Database:
                     sqm, rooms, bathrooms, floor_raw, floor_num, is_top_floor, has_elevator,
                     ape_class, condition, heating_type, has_balcony, has_terrace, has_garden,
                     has_parking, has_ac, is_furnished, provincia, comune, istat_code, quartiere,
-                    address_raw, street_norm, civic_norm, lat, lon, coord_precision,
+                    cap, address_raw, street_norm, civic_norm, lat, lon, coord_precision,
                     is_private_seller, agency_name, portal_published_at, photos_json,
                     red_flags_json, raw_payload_json, first_seen_at, last_seen_at, removed_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(portal, portal_listing_id) DO UPDATE SET
                     url = excluded.url,
@@ -950,6 +942,7 @@ class Database:
                     comune = COALESCE(excluded.comune, listings.comune),
                     istat_code = COALESCE(excluded.istat_code, listings.istat_code),
                     quartiere = COALESCE(excluded.quartiere, listings.quartiere),
+                    cap = COALESCE(excluded.cap, listings.cap),
                     address_raw = COALESCE(excluded.address_raw, listings.address_raw),
                     street_norm = COALESCE(excluded.street_norm, listings.street_norm),
                     civic_norm = COALESCE(excluded.civic_norm, listings.civic_norm),
@@ -1007,6 +1000,7 @@ class Database:
                     listing.comune,
                     listing.istat_code,
                     listing.quartiere,
+                    listing.cap,
                     listing.address_raw,
                     street_norm,
                     civic_norm,
@@ -1077,28 +1071,30 @@ class Database:
             clauses: list[str] = []
             params: list[Any] = []
             if statuses:
-                placeholders = ", ".join("?" for _ in statuses)
-                clauses.append(f"status IN ({placeholders})")
-                params.extend(statuses)
-            elif status:
+                clean_statuses = [s.strip() for s in statuses if s and s.strip()]
+                if clean_statuses:
+                    placeholders = ", ".join("?" for _ in clean_statuses)
+                    clauses.append(f"status IN ({placeholders})")
+                    params.extend(clean_statuses)
+            elif status and status.strip():
                 clauses.append("status = ?")
-                params.append(status)
-            if contract_type:
+                params.append(status.strip())
+            if contract_type and contract_type.strip():
                 clauses.append("contract_type = ?")
-                params.append(contract_type)
-            if cluster_id:
+                params.append(contract_type.strip())
+            if cluster_id and cluster_id.strip():
                 clauses.append("cluster_id = ?")
-                params.append(cluster_id)
-            if portal:
+                params.append(cluster_id.strip())
+            if portal and portal.strip():
                 clauses.append("portal = ?")
-                params.append(portal)
+                params.append(portal.strip().lower())
             if comune and comune.strip():
                 clauses.append("py_fold(comune) = ?")
                 params.append(fold_italian(comune))
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             params.extend((limit, offset))
             rows = conn.execute(
-                f"SELECT * FROM listings {where} ORDER BY last_seen_at DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM listings {where} ORDER BY last_seen_at DESC, listing_id ASC LIMIT ? OFFSET ?",
                 params,
             ).fetchall()
             return [_row_to_listing(r) for r in rows]
@@ -1122,6 +1118,10 @@ class Database:
         portal_listing_id: str | None = None,
         status: str = "removed",
     ) -> bool:
+        if status not in _REMOVED_LISTING_STATUSES:
+            raise ValueError(
+                f"mark_listing_removed status must be one of ('removed', 'expired', 'relisted'), got {status!r}"
+            )
         now_iso = _utc_now_iso()
 
         def _write(conn: sqlite3.Connection) -> bool:
@@ -1183,7 +1183,10 @@ class Database:
                     content_hash,
                 ),
             )
-            return int(cur.lastrowid)
+            lastrowid = cur.lastrowid
+            if lastrowid is None:
+                raise RuntimeError("Failed to retrieve snapshot_id after inserting listing_snapshot")
+            return int(lastrowid)
 
         return await self._run_write(_write)
 
@@ -1216,9 +1219,10 @@ class Database:
             if comune and comune.strip():
                 clauses.append("py_fold(l.comune) = ?")
                 params.append(fold_italian(comune))
-            if provincia and provincia.strip():
+            prov_norm = normalize_province_code(provincia)
+            if prov_norm:
                 clauses.append("upper(l.provincia) = ?")
-                params.append(_normalize_province_filter(provincia))
+                params.append(prov_norm)
             if contract_type and contract_type.strip():
                 clauses.append("l.contract_type = ?")
                 params.append(contract_type.strip())
@@ -1308,8 +1312,17 @@ class Database:
     async def get_cluster_matches(self, cluster_id: str) -> list[dict[str, Any]]:
         def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = conn.execute(
-                "SELECT * FROM cluster_matches WHERE cluster_id = ? ORDER BY confidence DESC",
-                (cluster_id,),
+                """
+                SELECT DISTINCT cm.*
+                FROM cluster_matches cm
+                LEFT JOIN listings la ON la.listing_id = cm.listing_id_a
+                LEFT JOIN listings lb ON lb.listing_id = cm.listing_id_b
+                WHERE cm.cluster_id = ?
+                   OR la.cluster_id = ?
+                   OR lb.cluster_id = ?
+                ORDER BY cm.confidence DESC, cm.match_id ASC
+                """,
+                (cluster_id, cluster_id, cluster_id),
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -1429,10 +1442,10 @@ class Database:
 
     async def get_default_buyer_profile(self, contract_type: str | None = None) -> BuyerProfile | None:
         def _read(conn: sqlite3.Connection) -> BuyerProfile | None:
-            if contract_type:
+            if contract_type and contract_type.strip():
                 row = conn.execute(
                     "SELECT * FROM buyer_profiles WHERE is_default = 1 AND contract_type = ? LIMIT 1",
-                    (contract_type,),
+                    (contract_type.strip(),),
                 ).fetchone()
             else:
                 row = conn.execute(
@@ -1531,24 +1544,24 @@ class Database:
     ) -> list[ShortlistItem]:
         if limit is not None:
             _validate_pagination(limit, offset)
-        elif isinstance(offset, bool) or offset < 0:
-            raise ValueError(f"offset must be >= 0, got {offset!r}")
+        elif not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+            raise ValueError(f"offset must be an integer >= 0, got {offset!r}")
 
         def _read(conn: sqlite3.Connection) -> list[ShortlistItem]:
             clauses: list[str] = []
             params: list[Any] = []
-            if status:
+            if status and status.strip():
                 clauses.append("status = ?")
-                params.append(status)
+                params.append(status.strip())
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             if limit is not None:
-                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC LIMIT ? OFFSET ?"
+                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC, cluster_id ASC LIMIT ? OFFSET ?"
                 params.extend((limit, offset))
             elif offset > 0:
-                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC LIMIT -1 OFFSET ?"
+                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC, cluster_id ASC LIMIT -1 OFFSET ?"
                 params.append(offset)
             else:
-                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC"
+                sql = f"SELECT * FROM shortlist_items {where} ORDER BY updated_at DESC, cluster_id ASC"
             rows = conn.execute(sql, params).fetchall()
             return [self._row_to_shortlist(r) for r in rows]
 
@@ -1626,7 +1639,7 @@ class Database:
             conn.execute("DELETE FROM seismic_comuni")
             conn.executemany(
                 """
-                INSERT INTO seismic_comuni (
+                INSERT OR REPLACE INTO seismic_comuni (
                     cod_istat, comune, provincia, zona_sismica, ag_max, source_version
                 ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
@@ -1667,12 +1680,13 @@ class Database:
         if not name:
             return None
         folded_name = fold_italian(name)
+        prov_norm = normalize_province_code(provincia)
 
         def _read(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            if provincia and provincia.strip():
+            if prov_norm:
                 row = conn.execute(
                     "SELECT * FROM seismic_comuni WHERE py_fold(comune) = ? AND upper(provincia) = ? LIMIT 1",
-                    (folded_name, _normalize_province_filter(provincia)),
+                    (folded_name, prov_norm),
                 ).fetchone()
             else:
                 row = conn.execute(
@@ -1820,7 +1834,7 @@ class Database:
         prov_omi: str | None = None,
     ) -> list[dict[str, Any]]:
         def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            if prov_omi:
+            if prov_omi and prov_omi.strip():
                 rows = conn.execute(
                     """
                     SELECT * FROM omi_zones
@@ -1873,6 +1887,20 @@ class Database:
             row = conn.execute(
                 "SELECT 1 FROM omi_zones WHERE prov_omi = ? LIMIT 1",
                 (prov_omi.strip().upper(),),
+            ).fetchone()
+            return row is not None
+
+        return await self._run_read(_read)
+
+    async def has_omi_zones_for_comune(self, codice_catastale: str) -> bool:
+        cod_cat = codice_catastale.strip().upper()
+        if not cod_cat:
+            return False
+
+        def _read(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM omi_zones WHERE codice_catastale = ? LIMIT 1",
+                (cod_cat,),
             ).fetchone()
             return row is not None
 
@@ -2036,19 +2064,19 @@ class Database:
         def _read(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             clauses: list[str] = []
             params: list[Any] = []
-            if codice_catastale:
+            if codice_catastale and codice_catastale.strip():
                 clauses.append("codice_catastale = ?")
                 params.append(codice_catastale.strip().upper())
-            if comune:
+            if comune and comune.strip():
                 clauses.append("py_fold(comune) = ?")
                 params.append(fold_italian(comune))
-            if zona:
+            if zona and zona.strip():
                 clauses.append("zona = ?")
                 params.append(zona.strip().upper())
-            if semestre:
+            if semestre and semestre.strip():
                 clauses.append("semestre = ?")
                 params.append(semestre.strip())
-            if destinazione:
+            if destinazione and destinazione.strip():
                 clauses.append("py_fold(destinazione) = ?")
                 params.append(fold_italian(destinazione))
 

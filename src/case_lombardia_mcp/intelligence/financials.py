@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any, Literal
 
 from case_lombardia_mcp.intelligence.red_flags import assess_ape_epbd
+from case_lombardia_mcp.lombardia import lookup_lombardia_comune, normalize_province_code
 from case_lombardia_mcp.models import ContractType, TcoMortgageResult
+from case_lombardia_mcp.shared_utils import (
+    fold_italian,
+    validate_non_negative_float,
+    validate_positive_float,
+)
 
 STRESS_TEST_SHOCKS_BPS: tuple[int, ...] = (0, 50, 100, 200, 300)
 DTI_WARN_PCT = 30.0
@@ -19,10 +24,8 @@ IRPEF_AGENCY_CAP_EUR = 1_000.0
 
 def french_monthly_payment(principal: float, tan_pct: float, term_years: int) -> float:
     """Compute French mortgage amortization monthly payment (safe for `tan_pct == 0.0` & large terms)."""
-    if isinstance(principal, bool) or not math.isfinite(principal) or principal < 0:
-        raise ValueError(f"principal must be finite and >= 0, got {principal}")
-    if isinstance(tan_pct, bool) or not math.isfinite(tan_pct) or tan_pct < 0:
-        raise ValueError(f"tan_pct must be finite and >= 0, got {tan_pct}")
+    principal = validate_non_negative_float("principal", principal)
+    tan_pct = validate_non_negative_float("tan_pct", tan_pct)
     if isinstance(term_years, bool) or not isinstance(term_years, int) or term_years <= 0:
         raise ValueError(f"term_years must be a positive int, got {term_years!r}")
 
@@ -64,11 +67,9 @@ def _annual_interest_schedule(
     return yearly
 
 
-def _validate_finite_non_neg(name: str, value: float | None) -> None:
-    if value is None:
-        return
-    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and >= 0, got {value}")
+def _validate_optional_non_neg(name: str, value: float | None) -> None:
+    if value is not None:
+        validate_non_negative_float(name, value)
 
 
 def _notary_purchase_fee(price_eur: float) -> float:
@@ -174,7 +175,7 @@ def calculate_tco_mortgage(
     seller_type: Literal["private", "builder"] = "private",
     is_luxury: bool = False,
     rendita_catastale: float | None = None,
-    provincia: str | None = "MI",
+    provincia: str | None = None,
     comune: str | None = None,
     sqm: float | None = None,
     ape_class: str | None = None,
@@ -198,25 +199,24 @@ def calculate_tco_mortgage(
     cedolare_secca: bool = True,
 ) -> TcoMortgageResult:
     """Compute Italian closing costs, French mortgage stress test (+50..+300 bps), and 1/5/10-yr TCO."""
-    if isinstance(price_eur, bool) or not math.isfinite(price_eur) or price_eur <= 0:
-        raise ValueError(f"price_eur must be finite and > 0, got {price_eur}")
-    _validate_finite_non_neg("rendita_catastale", rendita_catastale)
-    _validate_finite_non_neg("sqm", sqm)
-    _validate_finite_non_neg("condo_fees_monthly", condo_fees_monthly)
-    _validate_finite_non_neg("annual_energy_cost_eur", annual_energy_cost_eur)
-    _validate_finite_non_neg("agency_fee_pct", agency_fee_pct)
-    _validate_finite_non_neg("down_payment_eur", down_payment_eur)
-    _validate_finite_non_neg("down_payment_pct", down_payment_pct)
-    _validate_finite_non_neg("base_tan_pct", base_tan_pct)
-    _validate_finite_non_neg("net_monthly_income", net_monthly_income)
-    _validate_finite_non_neg("istruttoria_eur", istruttoria_eur)
-    _validate_finite_non_neg("perizia_eur", perizia_eur)
-    _validate_finite_non_neg("scoppio_incendio_eur", scoppio_incendio_eur)
-    _validate_finite_non_neg("renovation_capex_eur", renovation_capex_eur)
-    _validate_finite_non_neg("maintenance_rate_pct", maintenance_rate_pct)
-    _validate_finite_non_neg("tari_annual_eur", tari_annual_eur)
-    _validate_finite_non_neg("imu_rate_pct", imu_rate_pct)
-    _validate_finite_non_neg("comparable_monthly_rent_eur", comparable_monthly_rent_eur)
+    price_eur = validate_positive_float("price_eur", price_eur)
+    _validate_optional_non_neg("rendita_catastale", rendita_catastale)
+    _validate_optional_non_neg("sqm", sqm)
+    _validate_optional_non_neg("condo_fees_monthly", condo_fees_monthly)
+    _validate_optional_non_neg("annual_energy_cost_eur", annual_energy_cost_eur)
+    _validate_optional_non_neg("agency_fee_pct", agency_fee_pct)
+    _validate_optional_non_neg("down_payment_eur", down_payment_eur)
+    _validate_optional_non_neg("down_payment_pct", down_payment_pct)
+    _validate_optional_non_neg("base_tan_pct", base_tan_pct)
+    _validate_optional_non_neg("net_monthly_income", net_monthly_income)
+    _validate_optional_non_neg("istruttoria_eur", istruttoria_eur)
+    _validate_optional_non_neg("perizia_eur", perizia_eur)
+    _validate_optional_non_neg("scoppio_incendio_eur", scoppio_incendio_eur)
+    _validate_optional_non_neg("renovation_capex_eur", renovation_capex_eur)
+    _validate_optional_non_neg("maintenance_rate_pct", maintenance_rate_pct)
+    _validate_optional_non_neg("tari_annual_eur", tari_annual_eur)
+    _validate_optional_non_neg("imu_rate_pct", imu_rate_pct)
+    _validate_optional_non_neg("comparable_monthly_rent_eur", comparable_monthly_rent_eur)
     if isinstance(term_years, bool) or not isinstance(term_years, int):
         raise ValueError(f"term_years must be an int, got {term_years!r}")
     if (
@@ -226,10 +226,19 @@ def calculate_tco_mortgage(
     ):
         raise ValueError(f"deposit_months must be an int between 0 and 24, got {deposit_months!r}")
 
+    comune_clean = comune.strip() if comune and comune.strip() else None
+    resolved_prov = normalize_province_code(provincia)
+    if resolved_prov is None and comune_clean is not None:
+        found_com = lookup_lombardia_comune(comune_clean)
+        if found_com is not None:
+            resolved_prov = found_com[0]
+    if resolved_prov is None:
+        resolved_prov = "MI"
+
     energy_yr = _estimate_annual_energy(
         annual_energy_cost_eur=annual_energy_cost_eur,
         ape_class=ape_class,
-        provincia=provincia,
+        provincia=resolved_prov,
         sqm=sqm,
     )
     tari_yr = (
@@ -246,19 +255,25 @@ def calculate_tco_mortgage(
     if contract_type == "rent":
         annual_rent = price_eur * 12.0
         eff_agency_pct = 12.0 if agency_fee_pct is None else agency_fee_pct
-        if eff_agency_pct < 0:
-            raise ValueError("agency_fee_pct must be >= 0")
         deposit = round(price_eur * max(0, deposit_months), 2)
         agency_total = round(annual_rent * (eff_agency_pct / 100.0) * 1.22, 2)
-        registro_rent = 0.0 if cedolare_secca else round(annual_rent * 0.01, 2)
+        registro_rent_annual = 0.0 if cedolare_secca else round(annual_rent * 0.01, 2)
+        registro_rent_y1 = 0.0 if cedolare_secca else max(33.5, registro_rent_annual)
+        if not cedolare_secca:
+            warnings.append(
+                f"Locazione senza cedolare secca (DPR 131/1986): quota conduttore imposta di "
+                f"registro Anno 1 = €{registro_rent_y1:.2f} (50% del 2% annuo, minimo €33,50 su €67) "
+                f"+ rinnovo annuo stimato €{registro_rent_annual:.2f}/anno negli anni 2..10 "
+                "(incluso in TCO 5 e 10 anni)."
+            )
 
-        upfront = {
+        rent_upfront: dict[str, float] = {
             "cauzione_refundable": deposit,
             "first_month_rent": round(price_eur, 2),
             "agency_fee_incl_iva": agency_total,
-            "imposta_registro_locazione": registro_rent,
+            "imposta_registro_locazione": registro_rent_y1,
         }
-        sunk_upfront = round(agency_total + registro_rent, 2)
+        sunk_upfront = round(agency_total + registro_rent_y1, 2)
         total_cash = round(deposit + price_eur + sunk_upfront, 2)
 
         monthly_breakdown = {
@@ -273,14 +288,16 @@ def calculate_tco_mortgage(
             price_eur=round(price_eur, 2),
             prima_casa=prima_casa,
             seller_type=seller_type,
-            upfront_breakdown=upfront,
+            upfront_breakdown=rent_upfront,
             total_upfront_costs_eur=sunk_upfront,
             total_cash_required_eur=total_cash,
             monthly_all_in_eur=monthly_all_in,
             monthly_breakdown=monthly_breakdown,
             tco_1yr_eur=round(sunk_upfront + monthly_all_in * 12.0, 2),
-            tco_5yr_eur=round(sunk_upfront + monthly_all_in * 60.0, 2),
-            tco_10yr_eur=round(sunk_upfront + monthly_all_in * 120.0, 2),
+            tco_5yr_eur=round(sunk_upfront + monthly_all_in * 60.0 + registro_rent_annual * 4.0, 2),
+            tco_10yr_eur=round(
+                sunk_upfront + monthly_all_in * 120.0 + registro_rent_annual * 9.0, 2
+            ),
             warnings=warnings,
         )
 
@@ -318,9 +335,9 @@ def calculate_tco_mortgage(
             valore_catastale = round(rendita_catastale * mult, 2)
             valore_catastale_estimated = False
         else:
-            is_milano = (provincia and provincia.strip().upper() == "MI") or (
-                comune and comune.strip().lower() == "milano"
-            )
+            is_milano = (
+                comune_clean is not None and fold_italian(comune_clean) == "milano"
+            ) or (comune_clean is None and resolved_prov == "MI")
             factor = 0.40 if is_milano else 0.50
             valore_catastale = round(price_eur * factor, 2)
             valore_catastale_estimated = True
@@ -341,8 +358,6 @@ def calculate_tco_mortgage(
 
     # Agency commission + 22% IVA
     eff_agency_pct = 3.5 if agency_fee_pct is None else agency_fee_pct
-    if eff_agency_pct < 0:
-        raise ValueError("agency_fee_pct must be >= 0")
     agency_total = round(price_eur * (eff_agency_pct / 100.0) * 1.22, 2)
     if agency_total > 0:
         upfront["agency_fee_incl_iva"] = agency_total

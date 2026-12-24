@@ -174,9 +174,16 @@ def _map_flood_code(raw: Any) -> str | None:
 
 
 def _map_landslide_code(raw: Any) -> str | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
-    s = str(raw).strip().upper()
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        s = str(int(raw))
+    else:
+        s = str(raw).strip().upper()
+        if re.fullmatch(r"[1-4]\.0+", s):
+            s = s.split(".", 1)[0]
     mapping = {
         "AA": "AA",
         "1": "P1",
@@ -325,9 +332,23 @@ class HydroService:
             params=params,
             allow_text_plain_json=True,
         )
-        if isinstance(data, dict) and isinstance(data.get("features"), list):
-            return data["features"]
-        return []
+        if not isinstance(data, dict):
+            raise RedactedHttpError(
+                f"ISPRA WMS fallback returned unexpected payload type: {type(data).__name__}",
+                url=IDROGEO_WMS_URL,
+            )
+        if data.get("exceptions"):
+            raise RedactedHttpError(
+                f"ISPRA WMS fallback returned ServiceException: {data.get('exceptions')}",
+                url=IDROGEO_WMS_URL,
+            )
+        features = data.get("features")
+        if not isinstance(features, list):
+            raise RedactedHttpError(
+                "ISPRA WMS fallback response missing 'features' list",
+                url=IDROGEO_WMS_URL,
+            )
+        return features
 
     async def assess_hydro(
         self,
@@ -537,7 +558,11 @@ class HydroService:
                     attributions.append(ATTRIBUTIONS["ispra_idrogeo"])
 
                 for feat in wms_features:
-                    props = feat.get("properties") or {}
+                    if not isinstance(feat, dict):
+                        continue
+                    props = feat.get("properties")
+                    if not isinstance(props, dict):
+                        continue
                     feat_id = str(feat.get("id") or "").lower()
                     for k, v in props.items():
                         if v in (None, "", 0, "0", False):
@@ -553,8 +578,14 @@ class HydroService:
                         elif "scenariop1" in kl or ("idraulica" in vl and "p1" in vl):
                             flood_levels.add("P1")
                         elif ("frane" in feat_id or "frana" in kl) and _WMS_LANDSLIDE_KEY_RE.search(kl):
+                            matched_ls = False
                             for match in _WMS_LANDSLIDE_LEVEL_RE.finditer(str(v)):
                                 landslide_levels.add(match.group(1).upper())
+                                matched_ls = True
+                            if not matched_ls:
+                                mapped_ls = _map_landslide_code(v)
+                                if mapped_ls:
+                                    landslide_levels.add(mapped_ls)
                         elif "valang" in feat_id or "valang" in kl:
                             has_avalanche = True
                             if "Pericolo valanghe" not in vincoli:

@@ -55,7 +55,14 @@ _AMMEZZATO_RE = re.compile(r"\b(?:ammezzato|mezzanino)\b|(?:^|\s)m(?:\s|$)")
 _TERRA_RE = re.compile(
     r"\b(?:terra|p\.?t\.?|piano\s+0|piano\s+zero)\b|(?:^|\s)t(?:\s|$)"
 )
-_FLOOR_OF_TOTAL_RE = re.compile(r"(?<!-)\b(\d{1,2})\s*[°º]?\s*(?:su|di|/)\s*(\d{1,2})\b")
+_FLOOR_OF_TOTAL_RE = re.compile(
+    r"(?<!-)\b(\d{1,2})\s*[°º]?(?:\s*piano)?\s*(?:su|di|/)\s*(\d{1,2})(?!\s*livell[oi]\b)\b"
+)
+_FLOOR_COUNT_PHRASE_RE = re.compile(
+    r"(?:\b(?:dispost[oaie]\s+)?su\s+\d+\s+livell[oi]\b"
+    r"|\b\d+\s+livell[oi]\b"
+    r"|\b(?:(?:edificio|palazzina|stabile|contesto|fabbricato)\s+)?(?:di\s+)?\d+\s+piani(?:\s+total[ei])?\b)"
+)
 _FLOOR_INT_RE = re.compile(r"(?<!-)(?<!- )\b(\d{1,3})\s*[°º]?\b")
 
 _ITALIAN_ORDINALS: dict[str, float] = {
@@ -111,6 +118,29 @@ _APE_MULTICHAR_RE = re.compile(
     r"(?<![A-Za-z0-9])(A4|A3|A2|A1|A\+)(?![A-Za-z0-9+])",
     re.IGNORECASE,
 )
+
+
+def validate_finite_float(name: str, value: Any) -> float:
+    """Validate that `value` is a finite non-bool real number and return it as `float`."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def validate_positive_float(name: str, value: Any) -> float:
+    """Validate that `value` is a finite positive (> 0) non-bool real number."""
+    val = validate_finite_float(name, value)
+    if val <= 0.0:
+        raise ValueError(f"{name} must be a positive finite number (> 0), got {value!r}")
+    return val
+
+
+def validate_non_negative_float(name: str, value: Any) -> float:
+    """Validate that `value` is a finite non-negative (>= 0) non-bool real number."""
+    val = validate_finite_float(name, value)
+    if val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return val
 
 
 def strip_accents(text: str) -> str:
@@ -227,8 +257,9 @@ def normalize_floor(raw: Any) -> tuple[float | None, bool]:
         if re.search(rf"\b{word}\b", text):
             return val, is_top
 
-    # Plain positive integer 0..40 (never matching digits preceded by '-')
-    int_m = _FLOOR_INT_RE.search(text)
+    # Plain positive integer 0..40 (never matching digits preceded by '-', nor bare level/story counts)
+    int_text = _FLOOR_COUNT_PHRASE_RE.sub(" ", text)
+    int_m = _FLOOR_INT_RE.search(int_text)
     if int_m:
         num = int(int_m.group(1))
         if 0 <= num <= 40:
@@ -286,16 +317,20 @@ def seismic_to_tier(zona: str | None) -> HazardRiskTier:
     return _SEISMIC_ZONE_MAP.get(z, "unknown")
 
 
+_TIER_BY_NAME: dict[str, tuple[HazardRiskTier, int]] = {
+    tier: (tier, rank) for tier, rank in TIER_RANK.items()
+}
+
+
 def combine_risk_tiers(*tiers: str) -> HazardRiskTier:
     """Combine one or more HazardRiskTier strings, returning the highest severity tier."""
     best: HazardRiskTier = "unknown"
     best_rank = 0
     for tier in tiers:
         t_norm = tier.strip().lower() if isinstance(tier, str) else "unknown"
-        rank = TIER_RANK.get(t_norm, 0)  # type: ignore[arg-type]
-        if rank > best_rank:
-            best = t_norm  # type: ignore[assignment]
-            best_rank = rank
+        matched = _TIER_BY_NAME.get(t_norm)
+        if matched is not None and matched[1] > best_rank:
+            best, best_rank = matched
     return best
 
 

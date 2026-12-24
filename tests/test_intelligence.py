@@ -2011,4 +2011,547 @@ class TestRound3AuditWave2Intelligence:
         assert row["status"] == "removed"
 
 
+# =====================================================================
+# 8. Round 4 Hardening Regression Tests (R4P-1, R4P-6..R4P-11, R4D-2/3/12)
+# =====================================================================
+
+
+class TestRound4Hardening:
+    def test_r4p1_normalize_address_toponym_comma_and_dash_city_tails(self) -> None:
+        assert normalize_address("Isola, Via Borsieri 12") == ("via borsieri", "12")
+        assert normalize_address("Milano, Via Torino 21") == ("via torino", "21")
+        assert normalize_address("20127 Milano, Via Padova 124") == ("via padova", "124")
+        assert normalize_address("Via Torino, 21 - Milano") == ("via torino", "21")
+        assert normalize_address("Via Torino 21 - Milano") == ("via torino", "21")
+        assert normalize_address("Milano, Via Torino, 21") == ("via torino", "21")
+        assert normalize_address("Isola, 20124 Milano, Via Borsieri 12") == ("via borsieri", "12")
+
+    async def test_r4p6_cross_cluster_auto_merged_recorded_and_same_cluster_skipped(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        # A and B have identical address/civic/floor/sqm/price -> auto-merge strongly.
+        # B has no civic, C has distinct civic from A -> A-C fails distinct_civic_veto,
+        # while B-C scores >= 0.82 (auto_merged), yet complete-linkage keeps {A, B} separate from {C}!
+        la = _make_listing(
+            portal="subito",
+            portal_listing_id="r4p6-a",
+            url="https://www.subito.it/appartamenti/r4p6-a.htm",
+            address_raw="Via Torino 10",
+            lat=45.4620,
+            lon=9.1850,
+            sqm=85.0,
+            price_eur=350_000.0,
+            rooms=3,
+            bathrooms=1,
+            floor_num=2.0,
+            title="Trilocale ristrutturato Via Torino luminoso",
+            description="Splendido trilocale ristrutturato con parquet e doppi vetri",
+        )
+        lb = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r4p6-b",
+            url="https://www.immobiliare.it/annunci/994602/",
+            address_raw="Via Torino",
+            lat=45.4620,
+            lon=9.1850,
+            sqm=85.0,
+            price_eur=350_000.0,
+            rooms=3,
+            bathrooms=1,
+            floor_num=2.0,
+            title="Trilocale ristrutturato Via Torino luminoso",
+            description="Splendido trilocale ristrutturato con parquet e doppi vetri",
+        )
+        lc = _make_listing(
+            portal="idealista",
+            portal_listing_id="r4p6-c",
+            url="https://www.idealista.it/immobile/994603/",
+            address_raw="Via Torino 22",
+            lat=45.4620,
+            lon=9.1850,
+            sqm=85.0,
+            price_eur=360_000.0,
+            rooms=3,
+            bathrooms=1,
+            floor_num=2.0,
+            title="Trilocale ristrutturato Via Torino luminoso",
+            description="Splendido trilocale ristrutturato con parquet e doppi vetri",
+        )
+        assert engine.score_pair(la, lb).can_auto_merge is True
+        assert engine.score_pair(lb, lc).match_type == "auto_merged"
+        assert "distinct_civic_veto" in engine.score_pair(la, lc).vetoes_applied
+
+        clusters = await engine.ingest_listings([la, lb, lc])
+        assert len(clusters) == 2
+
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        cid_a = by_pid["r4p6-a"].cluster_id
+        cid_b = by_pid["r4p6-b"].cluster_id
+        cid_c = by_pid["r4p6-c"].cluster_id
+        assert cid_a == cid_b
+        assert cid_c is not None
+        assert cid_c != cid_b
+
+        cl_ab = await db.get_cluster(cid_a, include_listings=False)
+        cl_c = await db.get_cluster(cid_c, include_listings=False)
+        assert cl_ab is not None
+        assert cl_c is not None
+        assert any(d["other_cluster_id"] == cid_c for d in cl_ab.possible_duplicates)
+        assert any(d["other_cluster_id"] == cid_a for d in cl_c.possible_duplicates)
+
+        # Cross-cluster auto_merged pair B-C persisted as 'possible_duplicate' in cluster_matches
+        matches_ab = await db.get_cluster_matches(cid_a)
+        id_b = by_pid["r4p6-b"].listing_id
+        id_c = by_pid["r4p6-c"].listing_id
+        assert any(
+            {m["listing_id_a"], m["listing_id_b"]} == {id_b, id_c}
+            and m["match_type"] == "possible_duplicate"
+            for m in matches_ab
+        )
+
+        # Confirm same-cluster pairs never appear in possible_duplicates
+        assert all(d["other_cluster_id"] != cid_a and d["other_cluster_id"] is not None for d in cl_ab.possible_duplicates)
+
+    async def test_r4p7_rent_skips_occupato_a_reddito_and_broadened_negations(
+        self, db: Database
+    ) -> None:
+        rent_flags = detect_red_flags(
+            title="Bilocale in affitto",
+            description="Appartamento locato con contratto di locazione 4+4.",
+            contract_type="rent",
+        )
+        assert "OCCUPATO_A_REDDITO" not in {f.code for f in rent_flags}
+
+        sale_flags = detect_red_flags(
+            title="Bilocale in vendita",
+            description="Appartamento locato con contratto di locazione 4+4.",
+            contract_type="sale",
+        )
+        assert "OCCUPATO_A_REDDITO" in {f.code for f in sale_flags}
+
+        # analyze_listing_risks inherits listing.contract_type
+        rent_listing = _make_listing(
+            portal="subito",
+            portal_listing_id="r4p7-rent-1",
+            url="https://www.subito.it/appartamenti/r4p7-rent-1.htm",
+            contract_type="rent",
+            price_eur=1_300.0,
+            title="Bilocale in affitto",
+            description="Immobile affittato con contratto di locazione transitorio.",
+        )
+        risk = analyze_listing_risks(listing=rent_listing)
+        assert "OCCUPATO_A_REDDITO" not in {f.code for f in risk.red_flags}
+
+        # DeduplicationEngine passes listing.contract_type
+        engine = DeduplicationEngine(db=db)
+        clusters = await engine.ingest_listings([rent_listing])
+        assert len(clusters) == 1
+        assert "OCCUPATO_A_REDDITO" not in {f.code for f in clusters[0].red_flags}
+
+        # Broadened feminine 'libera' and 'dalla proprietà' negations
+        for text in (
+            "Casa occupata e libera al rogito.",
+            "Unità occupata e libera subito.",
+            "Appartamento occupato dalla proprietà.",
+            "Casa occupata dalla proprietà.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=text, contract_type="sale")}
+            assert "OCCUPATO_A_REDDITO" not in codes, f"Unexpected flag for {text!r}"
+
+    def test_r4p8_scoped_blind_bath_reversed_seminterrato_common_area_and_new_build(self) -> None:
+        # 1. bagno finestrato ONLY negates bagno cieco, NOT dark/street-level exposure
+        for dark_text in (
+            "Appartamento piano terra su strada con bagno finestrato.",
+            "Bilocale con esposizione interna e bagno finestrato.",
+            "Trilocale con affaccio su cortile e bagno finestrato.",
+            "Monoesposizione nord con bagno finestrato.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=dark_text)}
+            assert "BLIND_BATH_OR_DARK" in codes, f"Expected BLIND_BATH_OR_DARK for {dark_text!r}"
+
+        assert "BLIND_BATH_OR_DARK" not in {
+            f.code for f in detect_red_flags(description="Non è un bagno cieco, bagno finestrato.")
+        }
+
+        # 2. Reversed-order and di proprietà / di pertinenza appurtenances in SEMINTERRATO_INTERRATO
+        for safe_basement in (
+            "Al piano seminterrato ampia cantina.",
+            "Al piano interrato troviamo un box doppio.",
+            "Completa la proprietà al piano interrato un posto auto.",
+            "Cantina di proprietà al piano seminterrato.",
+            "Box auto di pertinenza al piano interrato.",
+            "Locale deposito al piano seminterrato.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=safe_basement)}
+            assert "SEMINTERRATO_INTERRATO" not in codes, f"False positive for {safe_basement!r}"
+
+        for real_basement in (
+            "Appartamento al piano seminterrato con cantina.",
+            "Bilocale con taverna abitabile al piano seminterrato.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=real_basement)}
+            assert "SEMINTERRATO_INTERRATO" in codes, f"Expected flag for {real_basement!r}"
+
+        # 3. Common-area nouns before 'in comproprietà' excluded from QUOTA_INDIVISA
+        for common_area in (
+            "Ampio cortile in comproprietà.",
+            "Giardino condominiale in comproprietà.",
+            "Parti comuni in comproprietà.",
+            "Spazi comuni in comproprietà.",
+            "Lastrico solare in comproprietà.",
+            "Terrazzo condominiale in comproprietà.",
+            "Area comune in comproprietà.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=common_area)}
+            assert "QUOTA_INDIVISA" not in codes, f"False positive for {common_area!r}"
+
+        assert "QUOTA_INDIVISA" in {
+            f.code for f in detect_red_flags(description="Vendesi appartamento in comproprietà 50%.")
+        }
+        assert "QUOTA_INDIVISA" in {
+            f.code for f in detect_red_flags(description="Quota indivisa con cortile in comproprietà.")
+        }
+
+        # 4. nuova costruzione / capitolato / finiture da personalizzare guard
+        for new_build in (
+            "Nuova costruzione in classe A4, appartamento da personalizzare.",
+            "Ampia scelta di capitolato, interni da personalizzare.",
+            "Trilocale con finiture da personalizzare.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=new_build)}
+            assert "FULL_RENOVATION_EUPHEMISM" not in codes, f"False positive for {new_build!r}"
+
+        assert "FULL_RENOVATION_EUPHEMISM" in {
+            f.code
+            for f in detect_red_flags(description="Trilocale anni 60 da personalizzare internamente.")
+        }
+        assert "FULL_RENOVATION_EUPHEMISM" in {
+            f.code for f in detect_red_flags(description="Nuova costruzione accanto, immobile da ristrutturare.")
+        }
+
+    def test_r4p9_and_r4d2_financials_rent_registro_and_province_inference(self) -> None:
+        # Low rent (€250/mo -> €3,000/yr -> 1% = €30 < €33.50 minimum Year 1 tenant share)
+        low_rent = calculate_tco_mortgage(
+            price_eur=250.0,
+            contract_type="rent",
+            cedolare_secca=False,
+            agency_fee_pct=0.0,
+            tari_annual_eur=0.0,
+            annual_energy_cost_eur=0.0,
+        )
+        assert low_rent.upfront_breakdown["imposta_registro_locazione"] == pytest.approx(33.5)
+        assert low_rent.tco_1yr_eur == pytest.approx(33.5 + 250.0 * 12)
+        assert low_rent.tco_5yr_eur == pytest.approx(33.5 + 250.0 * 60 + 30.0 * 4)
+        assert low_rent.tco_10yr_eur == pytest.approx(33.5 + 250.0 * 120 + 30.0 * 9)
+        assert any("DPR 131/1986" in w for w in low_rent.warnings)
+
+        # Standard rent (€1,500/mo -> €18,000/yr -> 1% = €180/yr)
+        std_rent = calculate_tco_mortgage(
+            price_eur=1_500.0,
+            contract_type="rent",
+            cedolare_secca=False,
+            agency_fee_pct=0.0,
+            tari_annual_eur=0.0,
+            annual_energy_cost_eur=0.0,
+        )
+        assert std_rent.upfront_breakdown["imposta_registro_locazione"] == pytest.approx(180.0)
+        assert std_rent.tco_5yr_eur == pytest.approx(180.0 + 1_500.0 * 60 + 180.0 * 4)
+        assert std_rent.tco_10yr_eur == pytest.approx(180.0 + 1_500.0 * 120 + 180.0 * 9)
+
+        # R4D-2: Province inference when provincia is omitted
+        bg = calculate_tco_mortgage(
+            price_eur=200_000.0, comune="Bergamo", sqm=100.0, ape_class="F"
+        )
+        so = calculate_tco_mortgage(
+            price_eur=200_000.0, comune="Sondrio", sqm=100.0, ape_class="F"
+        )
+        mi_city = calculate_tco_mortgage(
+            price_eur=200_000.0, comune="Milano", sqm=100.0, ape_class="F"
+        )
+        rho_mi = calculate_tco_mortgage(
+            price_eur=200_000.0, provincia="MI", comune="Rho", sqm=100.0, ape_class="F"
+        )
+        default_mi = calculate_tco_mortgage(price_eur=200_000.0, sqm=100.0, ape_class="F")
+
+        # Bergamo, Sondrio, and Rho (MI hinterland) all use 50% factor; Milano city and default use 40%
+        assert bg.valore_catastale == pytest.approx(100_000.0)
+        assert so.valore_catastale == pytest.approx(100_000.0)
+        assert rho_mi.valore_catastale == pytest.approx(100_000.0)
+        assert mi_city.valore_catastale == pytest.approx(80_000.0)
+        assert default_mi.valore_catastale == pytest.approx(80_000.0)
+        # Sondrio inferred as Zone F -> +25% higher energy cost than Bergamo Zone E
+        assert so.monthly_breakdown["energy_monthly"] == pytest.approx(
+            bg.monthly_breakdown["energy_monthly"] * 1.25, rel=0.01
+        )
+
+    async def test_r4p11_scoring_no_elevator_flag_active_features_and_shortlist_bool(
+        self, db: Database
+    ) -> None:
+        from case_lombardia_mcp.intelligence.scoring import _APE_RANK
+        from case_lombardia_mcp.models import RedFlag
+        from case_lombardia_mcp.shared_utils import ENERGY_CLASS_ORDER
+
+        # R4D-12: _APE_RANK derived from ENERGY_CLASS_ORDER
+        assert set(_APE_RANK.keys()) == set(ENERGY_CLASS_ORDER.keys())
+        assert _APE_RANK["A4"] > _APE_RANK["B"] > _APE_RANK["G"]
+
+        svc = BuyerIntelligenceService(db)
+        profile = build_default_profile(profile_id="r4p11-prof", contract_type="sale")
+        profile.hard_rules["require_elevator_above_floor"] = 2
+
+        no_elev_med = RedFlag(
+            code="NO_ELEVATOR_HIGH_FLOOR",
+            category="building",
+            severity="MEDIUM",
+            matched_phrase="senza ascensore",
+            score_penalty=12.0,
+        )
+        no_elev_high = RedFlag(
+            code="NO_ELEVATOR_HIGH_FLOOR",
+            category="building",
+            severity="HIGH",
+            matched_phrase="senza ascensore",
+            score_penalty=22.0,
+        )
+
+        # Case 1: has_elevator=None + floor_num=3 > 2 + NO_ELEVATOR_HIGH_FLOOR -> FAILS
+        cl_floor3 = PropertyCluster(
+            cluster_id="clu-r4p11-1",
+            comune="Milano",
+            floor_num=3.0,
+            has_elevator=None,
+            red_flags=[no_elev_med],
+        )
+        sc1 = svc.evaluate_cluster(cl_floor3, profile)
+        assert sc1.passed_hard_rules is False
+        assert any("require_elevator_above_floor" in r for r in sc1.failed_rules)
+
+        # Case 2: has_elevator=None + floor_num=None + HIGH severity flag -> FAILS
+        cl_high_unknown_floor = PropertyCluster(
+            cluster_id="clu-r4p11-2",
+            comune="Milano",
+            floor_num=None,
+            has_elevator=None,
+            red_flags=[no_elev_high],
+        )
+        sc2 = svc.evaluate_cluster(cl_high_unknown_floor, profile)
+        assert sc2.passed_hard_rules is False
+        assert any("require_elevator_above_floor" in r for r in sc2.failed_rules)
+
+        # Case 3: has_elevator=True overrides flag -> PASSES
+        cl_has_elev = PropertyCluster(
+            cluster_id="clu-r4p11-3",
+            comune="Milano",
+            floor_num=4.0,
+            has_elevator=True,
+            red_flags=[no_elev_high],
+        )
+        sc3 = svc.evaluate_cluster(cl_has_elev, profile)
+        assert sc3.passed_hard_rules is True
+
+        # Building features ignore removed listings
+        removed_l = _make_listing(
+            portal="subito",
+            portal_listing_id="r4p11-rem",
+            url="https://www.subito.it/appartamenti/r4p11-rem.htm",
+            status="removed",
+            has_terrace=True,
+            has_parking=True,
+            has_garden=True,
+        )
+        active_l = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r4p11-act",
+            url="https://www.immobiliare.it/annunci/994110/",
+            status="active",
+            has_terrace=False,
+            has_parking=False,
+            has_garden=False,
+            has_balcony=False,
+            has_ac=False,
+        )
+        cl_bf = PropertyCluster(
+            cluster_id="clu-r4p11-bf",
+            comune="Milano",
+            listings=[removed_l, active_l],
+        )
+        sc_bf = svc.evaluate_cluster(cl_bf, profile)
+        assert "building_features" not in sc_bf.subscores
+
+        # save_to_shortlist safely parses string booleans for 'checked'
+        await db.upsert_cluster(cl_bf)
+        saved_false = await svc.save_to_shortlist(
+            "clu-r4p11-bf",
+            checklist_updates={
+                "ape_valido": {"checked": "false"},
+                "certificazioni_impianti": {"checked": "0"},
+                "provenienza_ipoteche": {"checked": "no"},
+                "verbali_assemblea_2_anni": {"checked": "true"},
+            },
+        )
+        assert saved_false.visit_checklist["ape_valido"]["checked"] is False
+        assert saved_false.visit_checklist["certificazioni_impianti"]["checked"] is False
+        assert saved_false.visit_checklist["provenienza_ipoteche"]["checked"] is False
+        assert saved_false.visit_checklist["verbali_assemblea_2_anni"]["checked"] is True
+
+    async def test_r4_cap_roundtrip_and_multi_listing_no_elevator_severity_merge(
+        self, db: Database
+    ) -> None:
+        engine = DeduplicationEngine(db=db)
+        # Listing 1: explicit cap='20124' (NOT in address_raw!), floor unknown -> MEDIUM NO_ELEVATOR_HIGH_FLOOR
+        # Listing 2: floor_num=4.0 -> HIGH NO_ELEVATOR_HIGH_FLOOR
+        l1 = _make_listing(
+            portal="subito",
+            portal_listing_id="r4-merge-1",
+            url="https://www.subito.it/appartamenti/r4-merge-1.htm",
+            address_raw="Via Borsieri 12",
+            cap="20124",
+            lat=45.4885,
+            lon=9.1885,
+            sqm=80.0,
+            price_eur=360_000.0,
+            rooms=3,
+            bathrooms=1,
+            floor_num=None,
+            floor_raw=None,
+            has_elevator=False,
+            title="Trilocale Isola Via Borsieri",
+            description="Luminoso trilocale senza ascensore in zona Isola.",
+        )
+        l2 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r4-merge-2",
+            url="https://www.immobiliare.it/annunci/994882/",
+            address_raw="Via Borsieri 12",
+            cap=None,
+            lat=45.4885,
+            lon=9.1885,
+            sqm=80.0,
+            price_eur=360_000.0,
+            rooms=3,
+            bathrooms=1,
+            floor_num=4.0,
+            floor_raw="4",
+            has_elevator=False,
+            title="Trilocale Isola Via Borsieri",
+            description="Luminoso trilocale senza ascensore in zona Isola.",
+        )
+        clusters = await engine.ingest_listings([l1, l2])
+        assert len(clusters) == 1
+        cl = clusters[0]
+        # CAP round-trips through DB even without CAP in address_raw
+        assert cl.cap == "20124"
+        reloaded = await db.get_cluster(cl.cluster_id, include_listings=True)
+        assert reloaded is not None
+        assert reloaded.cap == "20124"
+        # Multi-listing merge preserves HIGH severity (22.0) over MEDIUM (12.0)
+        elev_flags = [rf for rf in cl.red_flags if rf.code == "NO_ELEVATOR_HIGH_FLOOR"]
+        assert len(elev_flags) == 1
+        assert elev_flags[0].severity == "HIGH"
+        assert elev_flags[0].score_penalty == 22.0
+
+    def test_r4r1_normalize_address_rejects_cap_civic_and_double_civic(self) -> None:
+        """R4R-1: 5-digit CAP tokens and extra numeric segments must not corrupt civic numbers."""
+        assert normalize_address("Via Roma 12, 20121, Milano") == ("via roma", "12")
+        assert normalize_address("Via Roma, 20121, Milano") == ("via roma", None)
+        assert normalize_address("Via Roma 12, 15, Milano") == ("via roma", "12")
+        assert normalize_address("Via Roma, n. 12, 20121, Milano") == ("via roma", "12")
+        assert normalize_address("Via Roma, n. 20121, Milano") == ("via roma", "20121")
+
+    def test_r4r5_da_personalizzare_sentence_scoped_and_excludes_negated_or_adjacent_new_build(
+        self,
+    ) -> None:
+        """R4R-5: new-build/capitolato suppression for 'da personalizzare' is sentence-scoped & affirmative only."""
+        for should_fire in (
+            "Non è una nuova costruzione. Appartamento anni 70 da personalizzare.",
+            "Adiacente a nuova costruzione. Trilocale anni 60 da personalizzare.",
+            "Non si tratta di nuova costruzione, appartamento anni 70 da personalizzare.",
+            "Non è una nuova costruzione, interni da personalizzare.",
+            "Vicino a nuova costruzione, trilocale da personalizzare.",
+            "Di fronte alla nuova costruzione, bilocale da personalizzare.",
+            "Accanto a nuova costruzione, appartamento da personalizzare.",
+            "Nuova costruzione accanto, bilocale anni 70 da personalizzare.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=should_fire)}
+            assert "FULL_RENOVATION_EUPHEMISM" in codes, f"Missed FULL_RENOVATION_EUPHEMISM for {should_fire!r}"
+
+        for should_not_fire in (
+            "Nuova costruzione classe A4 con capitolato da personalizzare",
+            "Nuova costruzione in classe A4, appartamento da personalizzare.",
+            "Ampia scelta di capitolato, interni da personalizzare.",
+        ):
+            codes = {f.code for f in detect_red_flags(description=should_not_fire)}
+            assert "FULL_RENOVATION_EUPHEMISM" not in codes, f"False positive for {should_not_fire!r}"
+
+    async def test_r4r6_symmetric_cluster_matches_and_peer_possible_duplicates_pruning(
+        self, db: Database
+    ) -> None:
+        """R4R-6: get_cluster_matches is symmetric across cross-cluster pairs and mark_listing_removed prunes peer possible_duplicates."""
+        engine = DeduplicationEngine(db=db)
+        # Same portal + same agency triggers same_portal_same_agency_cap -> separate clusters linked as possible_duplicate
+        s1 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r4r6-1",
+            url="https://www.immobiliare.it/annunci/r4r6-1/",
+            agency_name="Casa Brera Srl",
+            address_raw="Via Moscova 25",
+            lat=45.4765,
+            lon=9.1865,
+        )
+        s2 = _make_listing(
+            portal="immobiliare",
+            portal_listing_id="r4r6-2",
+            url="https://www.immobiliare.it/annunci/r4r6-2/",
+            agency_name="Casa Brera Srl",
+            address_raw="Via Moscova 25",
+            lat=45.4765,
+            lon=9.1865,
+        )
+        clusters = await engine.ingest_listings([s1, s2])
+        assert len(clusters) == 2
+
+        by_pid = {x.portal_listing_id: x for x in await db.list_listings()}
+        cid_a = by_pid["r4r6-1"].cluster_id
+        cid_b = by_pid["r4r6-2"].cluster_id
+        lid_1 = by_pid["r4r6-1"].listing_id
+        lid_2 = by_pid["r4r6-2"].listing_id
+        assert cid_a is not None
+        assert cid_b is not None
+        assert cid_a != cid_b
+        assert lid_1 is not None
+        assert lid_2 is not None
+
+        # Symmetric get_cluster_matches: BOTH cid_a and cid_b MUST see the cross-cluster possible_duplicate record!
+        matches_a = await db.get_cluster_matches(cid_a)
+        matches_b = await db.get_cluster_matches(cid_b)
+        assert any(
+            {m["listing_id_a"], m["listing_id_b"]} == {lid_1, lid_2}
+            and m["match_type"] == "possible_duplicate"
+            for m in matches_a
+        )
+        assert any(
+            {m["listing_id_a"], m["listing_id_b"]} == {lid_1, lid_2}
+            and m["match_type"] == "possible_duplicate"
+            for m in matches_b
+        )
+
+        # Before removal, peer cid_b has possible_duplicates referencing cid_a / lid_1
+        cl_b_before = await db.get_cluster(cid_b, include_listings=False)
+        assert cl_b_before is not None
+        assert any(d.get("other_cluster_id") == cid_a for d in cl_b_before.possible_duplicates)
+
+        # mark_listing_removed on lid_1 prunes stale possible_duplicates from peer cid_b immediately
+        assert await engine.mark_listing_removed(listing_id=lid_1) is True
+        cl_a_after = await db.get_cluster(cid_a, include_listings=False)
+        cl_b_after = await db.get_cluster(cid_b, include_listings=False)
+        assert cl_a_after is not None
+        assert cl_b_after is not None
+        assert cl_a_after.active_listing_cnt == 0
+        assert cl_a_after.possible_duplicates == []
+        assert cl_b_after.possible_duplicates == []
+
+
+
+
 

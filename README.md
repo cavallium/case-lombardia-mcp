@@ -74,7 +74,7 @@ Per mantenere separazione netta tra server MCP dedicati, `case-lombardia-mcp` **
 | 15 | `pro_score_and_rank` | Intelligence | Valutazione deterministica on-demand (0–100) e ranking dei cluster attivi tracciati contro un profilo acquirente, con validazione incondizionata di `commute_mode`, motivazioni hard-rule e scomposizione dei subscore. |
 | 16 | `pro_shortlist` | Intelligence | Gestione shortlist (`shortlisted`, `contacted`, `visited`, `offer_made`, `rejected`, `archived`), valutazioni 1–5, note e checklist italiana di due diligence per la visita. |
 | 17 | `property_full_dossier` | Orchestrator | DAG concorrente a 3 stadi: risoluzione coordinate → 7 branch paralleli con timeout dedicati (`catasto` 12s, `omi` 12s, `hydro` 12s, `seismic` 10s, `neighborhood` 16s, `environment` 12s, `commute` 12s) → sintesi rischi multi-annuncio, TCO (con fallback a `profile.financial_ctx`), punteggio e degrado parziale controllato. |
-| 18 | `system_status_and_sync` | Operativo | Stato provider attivi, flag booleani per tutte le 10 env var (mai valori!), matrice capacità, statistiche SQLite/`api_cache` e sincronizzazione manuale OMI/sismica. |
+| 18 | `system_status_and_sync` | Operativo | Stato provider attivi, flag booleani per tutte le 10 env var (mai valori!), matrice capacità, statistiche SQLite/`api_cache` e sincronizzazione manuale OMI/sismica con pulizia cache scaduta (`expired_cache_purged`). |
 
 ---
 
@@ -140,6 +140,9 @@ uv sync
 ## Test e Qualità del Codice
 
 ```bash
+# Type check (Mypy)
+uv run mypy src
+
 # Lint (Ruff)
 uv run ruff check src tests
 

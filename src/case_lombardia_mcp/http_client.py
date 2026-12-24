@@ -238,6 +238,19 @@ def _response_url(resp: httpx.Response, fallback_url: str) -> str:
     return str(req.url) if req is not None else fallback_url
 
 
+def _with_default_header(
+    headers: Mapping[str, str] | None,
+    name: str,
+    value: str,
+) -> dict[str, str]:
+    """Return a copy of headers with `name: value` added only if `name` is absent case-insensitively."""
+    merged = dict(headers) if headers else {}
+    target = name.lower()
+    if not any(k.lower() == target for k in merged):
+        merged[name] = value
+    return merged
+
+
 class HttpClient:
     """Shared async HTTP client with honest User-Agent, rate limiting, redaction, and api_cache."""
 
@@ -307,9 +320,7 @@ class HttpClient:
         host = urlsplit(url).hostname
         await self._rate_limiter.acquire(host)
 
-        req_headers = {"User-Agent": USER_AGENT}
-        if headers:
-            req_headers.update(headers)
+        req_headers = _with_default_header(headers, "User-Agent", USER_AGENT)
 
         extra_secrets = self._extra_secrets()
         safe_url = redact_url(url, extra_secrets=extra_secrets)
@@ -352,9 +363,7 @@ class HttpClient:
         raise_for_status: bool = True,
     ) -> Any:
         """GET JSON with optional api_cache, secret redaction, and strict Content-Type validation."""
-        req_headers = {"Accept": "application/json"}
-        if headers:
-            req_headers.update(headers)
+        req_headers = _with_default_header(headers, "Accept", "application/json")
 
         cache_key: str | None = None
         if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:
@@ -418,9 +427,7 @@ class HttpClient:
         raise_for_status: bool = True,
     ) -> Any:
         """POST and parse JSON with optional api_cache, secret redaction, and Content-Type guard."""
-        req_headers = {"Accept": "application/json"}
-        if headers:
-            req_headers.update(headers)
+        req_headers = _with_default_header(headers, "Accept", "application/json")
 
         cache_key: str | None = None
         if self.db is not None and cache_provider and cache_operation and cache_ttl_seconds > 0:

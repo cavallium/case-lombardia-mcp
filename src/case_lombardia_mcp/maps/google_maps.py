@@ -94,8 +94,7 @@ def _cell_grpc_error_code(cell: Mapping[str, Any]) -> int | None:
 
 
 def _is_cell_grpc_error(cell: Mapping[str, Any]) -> bool:
-    st = cell.get("status")
-    return isinstance(st, Mapping) and bool(st.get("code"))
+    return _cell_grpc_error_code(cell) is not None
 
 
 def _is_cacheable_route_matrix(data: Any) -> bool:
@@ -107,7 +106,10 @@ def _is_cacheable_route_matrix(data: Any) -> bool:
             return False
         if item.get("error"):
             return False
-        if not _is_cell_grpc_error(item):
+        if _is_cell_grpc_error(item):
+            if _cell_grpc_error_code(item) in _ROUTE_MATRIX_FATAL_GRPC_CODES:
+                return False
+        else:
             has_non_error_cell = True
     return has_non_error_cell
 
@@ -329,6 +331,23 @@ class GoogleMapsClient:
             )
         return data
 
+    def _raise_if_all_fatal_grpc(self, cells: Sequence[Mapping[str, Any]]) -> None:
+        if not cells or not all(
+            _cell_grpc_error_code(c) in _ROUTE_MATRIX_FATAL_GRPC_CODES for c in cells
+        ):
+            return
+        first_cell = cells[0]
+        first_code = _cell_grpc_error_code(first_cell)
+        raw_st = first_cell.get("status")
+        st_map: Mapping[str, Any] = raw_st if isinstance(raw_st, Mapping) else {}
+        err_msg = str(st_map.get("message") or f"grpc_status_{first_code}")
+        raise GoogleMapsUnavailableError(
+            f"Google Routes Matrix failed for all cells (gRPC code {first_code}): {err_msg}",
+            reason=f"grpc_{first_code}" if first_code is not None else "grpc_error",
+            google_status=str(first_code) if first_code is not None else None,
+            extra_secrets=self.settings.secret_values(),
+        )
+
     # ------------------------------------------------------------------
     # Geocoding & Reverse Geocoding (Legacy ?key=, redacted by HttpClient)
     # ------------------------------------------------------------------
@@ -460,7 +479,7 @@ class GoogleMapsClient:
                 attributions=[ATTRIBUTIONS["google_maps"]],
             )
         first = results[0] if isinstance(results[0], Mapping) else {}
-        pt = _parse_google_geocode_result(first, allow_border_override=allow_border_override)
+        pt = _parse_google_geocode_result(first, allow_border_override=True)
         if pt is None:
             raise GoogleMapsUnavailableError(
                 "Google reverse geocode returned unparseable geometry",
@@ -638,35 +657,19 @@ class GoogleMapsClient:
                     reason="invalid_response",
                 )
 
-            if raw and all(
-                isinstance(item, Mapping)
-                and (
-                    bool(item.get("error"))
-                    or _cell_grpc_error_code(item) in _ROUTE_MATRIX_FATAL_GRPC_CODES
-                )
-                for item in raw
-            ):
-                first_item = raw[0]
-                if isinstance(first_item, Mapping) and first_item.get("error"):
-                    self._check_v1_error(first_item, "route_matrix")
-                first_code = _cell_grpc_error_code(first_item)
-                st_map = (
-                    first_item.get("status")
-                    if isinstance(first_item.get("status"), Mapping)
-                    else {}
-                )
-                err_msg = str(st_map.get("message") or f"grpc_status_{first_code}")
-                raise GoogleMapsUnavailableError(
-                    f"Google Routes Matrix failed for all cells (gRPC code {first_code}): {err_msg}",
-                    reason=f"grpc_{first_code}" if first_code is not None else "grpc_error",
-                    google_status=str(first_code) if first_code is not None else None,
-                    extra_secrets=self.settings.secret_values(),
-                )
-
-            by_dest_idx: dict[int, Mapping[str, Any]] = {}
+            mapping_items: list[Mapping[str, Any]] = []
             for item in raw:
                 if not isinstance(item, Mapping):
                     continue
+                if item.get("error"):
+                    self._check_v1_error(item, "route_matrix")
+                mapping_items.append(item)
+
+            if raw and len(mapping_items) == len(raw):
+                self._raise_if_all_fatal_grpc(mapping_items)
+
+            by_dest_idx: dict[int, Mapping[str, Any]] = {}
+            for item in mapping_items:
                 try:
                     raw_origin = item.get("originIndex", 0)
                     origin_idx = 0 if raw_origin is None else int(raw_origin)
@@ -678,26 +681,12 @@ class GoogleMapsClient:
                     continue
                 by_dest_idx[dest_idx] = item
 
-            batch_cells = [by_dest_idx.get(idx) for idx in range(len(batch_dests))]
-            present_cells = [c for c in batch_cells if c is not None]
-            if present_cells and all(
-                _cell_grpc_error_code(c) in _ROUTE_MATRIX_FATAL_GRPC_CODES
-                for c in present_cells
-            ):
-                first_cell = present_cells[0]
-                first_code = _cell_grpc_error_code(first_cell)
-                st_map = (
-                    first_cell.get("status")
-                    if isinstance(first_cell.get("status"), Mapping)
-                    else {}
-                )
-                err_msg = str(st_map.get("message") or f"grpc_status_{first_code}")
-                raise GoogleMapsUnavailableError(
-                    f"Google Routes Matrix failed for all cells (gRPC code {first_code}): {err_msg}",
-                    reason=f"grpc_{first_code}" if first_code is not None else "grpc_error",
-                    google_status=str(first_code) if first_code is not None else None,
-                    extra_secrets=self.settings.secret_values(),
-                )
+            present_cells = [
+                cell
+                for idx in range(len(batch_dests))
+                if (cell := by_dest_idx.get(idx)) is not None
+            ]
+            self._raise_if_all_fatal_grpc(present_cells)
 
             for idx, dest in enumerate(batch_dests):
                 cell = by_dest_idx.get(idx)
@@ -715,9 +704,11 @@ class GoogleMapsClient:
                     )
                     continue
 
-                st = cell.get("status")
-                if isinstance(st, Mapping) and st.get("code"):
-                    err_msg = str(st.get("message") or f"status_code_{st['code']}")
+                if _is_cell_grpc_error(cell):
+                    err_code = _cell_grpc_error_code(cell)
+                    raw_st = cell.get("status")
+                    st_map: Mapping[str, Any] = raw_st if isinstance(raw_st, Mapping) else {}
+                    err_msg = str(st_map.get("message") or f"status_code_{err_code}")
                     legs.append(
                         CommuteLeg(
                             destination_name=str(dest["name"]),
@@ -828,7 +819,8 @@ class GoogleMapsClient:
         pollutants: dict[str, Any] = {}
         for p in data.get("pollutants") or []:
             if isinstance(p, Mapping) and p.get("code"):
-                conc = p.get("concentration") if isinstance(p.get("concentration"), Mapping) else {}
+                raw_conc = p.get("concentration")
+                conc: Mapping[str, Any] = raw_conc if isinstance(raw_conc, Mapping) else {}
                 pollutants[str(p["code"])] = {
                     "value": conc.get("value"),
                     "units": conc.get("units"),
@@ -876,9 +868,11 @@ class GoogleMapsClient:
             raise self._handle_http_error(exc, "solar") from None
 
         data = self._check_v1_error(data, "solar")
-        pot = data.get("solarPotential") if isinstance(data.get("solarPotential"), Mapping) else {}
-        whole_roof = (
-            pot.get("wholeRoofStats") if isinstance(pot.get("wholeRoofStats"), Mapping) else {}
+        raw_pot = data.get("solarPotential")
+        pot: Mapping[str, Any] = raw_pot if isinstance(raw_pot, Mapping) else {}
+        raw_whole_roof = pot.get("wholeRoofStats")
+        whole_roof: Mapping[str, Any] = (
+            raw_whole_roof if isinstance(raw_whole_roof, Mapping) else {}
         )
         return {
             "provider": "google_maps",

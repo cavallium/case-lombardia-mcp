@@ -217,25 +217,26 @@ class MapsService:
     ) -> NeighborhoodAudit:
         """Audit amenities, street/rail/industrial nuisances, and static 5-airport corridors."""
         lat, lon = validate_lombardia_coords(lat, lon, allow_border_override=allow_border_override)
+        radius = max(150, min(1500, int(radius_m)))
 
         if not self.google.is_configured:
             return await self.osm.neighborhood_audit(
                 lat,
                 lon,
-                radius_m=radius_m,
+                radius_m=radius,
                 allow_border_override=allow_border_override,
             )
 
         overpass_task = self.osm.neighborhood_audit(
             lat,
             lon,
-            radius_m=radius_m,
+            radius_m=radius,
             allow_border_override=allow_border_override,
         )
         google_task = self.google.places_nearby(
             lat,
             lon,
-            radius_m=radius_m,
+            radius_m=radius,
             include_ratings=include_ratings,
             allow_border_override=allow_border_override,
         )

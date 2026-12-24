@@ -628,6 +628,19 @@ async def test_create_server_registers_exact_18_tools(test_settings: Settings, d
     assert len(tools) == 18
 
 
+async def _call_server_tool(server: Any, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    raw = await server.call_tool(tool_name, args)
+    if isinstance(raw, tuple):
+        if len(raw) >= 2 and isinstance(raw[1], dict):
+            return raw[1]
+        blocks = raw[0]
+        if blocks and hasattr(blocks[0], "text"):
+            return json.loads(blocks[0].text)
+    if isinstance(raw, list) and raw and hasattr(raw[0], "text"):
+        return json.loads(raw[0].text)
+    return _extract_tool_json_payload(raw)
+
+
 @pytest.mark.asyncio
 async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
     test_settings: Settings, db: Database, http_client: HttpClient
@@ -639,21 +652,9 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
     await orch.initialize()
     server, _ = create_server(orch)
 
-    async def _call(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-        raw = await server.call_tool(tool_name, args)
-        if isinstance(raw, tuple):
-            # FastMCP returns (content_blocks, structured_dict)
-            if len(raw) >= 2 and isinstance(raw[1], dict):
-                return raw[1]
-            blocks = raw[0]
-            if blocks and hasattr(blocks[0], "text"):
-                return json.loads(blocks[0].text)
-        if isinstance(raw, list) and raw and hasattr(raw[0], "text"):
-            return json.loads(raw[0].text)
-        return _extract_tool_json_payload(raw)
-
     # 1. Create a default 'rent' buyer profile
-    p1 = await _call(
+    p1 = await _call_server_tool(
+        server,
         "pro_buyer_profile",
         {
             "action": "save",
@@ -668,7 +669,8 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
     assert p1["profile"]["is_default"] is True
 
     # 2. Partial update omitting contract_type and is_default -> MUST preserve 'rent' and True!
-    p2 = await _call(
+    p2 = await _call_server_tool(
+        server,
         "pro_buyer_profile",
         {
             "action": "save",
@@ -681,7 +683,8 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
     assert p2["profile"]["hard_rules"]["max_price_eur"] == 1500
 
     # 3. Explicit is_default=False -> MUST unset is_default while preserving contract_type='rent'
-    p3 = await _call(
+    p3 = await _call_server_tool(
+        server,
         "pro_buyer_profile",
         {
             "action": "save",
@@ -694,13 +697,15 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
 
     # 4. pro_shortlist partial update preserves status='visited'
     await db.upsert_cluster(PropertyCluster(cluster_id="clu-mcp-sl", comune="Milano"))
-    sl1 = await _call(
+    sl1 = await _call_server_tool(
+        server,
         "pro_shortlist",
         {"action": "save", "cluster_id": "clu-mcp-sl", "status": "visited", "notes": "Vista ok"},
     )
     assert sl1["item"]["status"] == "visited"
 
-    sl2 = await _call(
+    sl2 = await _call_server_tool(
+        server,
         "pro_shortlist",
         {"action": "save", "cluster_id": "clu-mcp-sl", "user_rating": 5},
     )
@@ -710,7 +715,8 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
 
     # New shortlist item without status defaults to 'shortlisted'
     await db.upsert_cluster(PropertyCluster(cluster_id="clu-mcp-sl-new", comune="Milano"))
-    sl_new = await _call(
+    sl_new = await _call_server_tool(
+        server,
         "pro_shortlist",
         {"action": "save", "cluster_id": "clu-mcp-sl-new", "notes": "Nuovo"},
     )
@@ -720,19 +726,6 @@ async def test_cr7_pro_buyer_profile_and_pro_shortlist_partial_updates(
 # ---------------------------------------------------------------------------
 # 4. Full 18-Tool MCP Invocation Coverage & Wave 3 Regression Suite
 # ---------------------------------------------------------------------------
-
-
-async def _call_server_tool(server: Any, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
-    raw = await server.call_tool(tool_name, args)
-    if isinstance(raw, tuple):
-        if len(raw) >= 2 and isinstance(raw[1], dict):
-            return raw[1]
-        blocks = raw[0]
-        if blocks and hasattr(blocks[0], "text"):
-            return json.loads(blocks[0].text)
-    if isinstance(raw, list) and raw and hasattr(raw[0], "text"):
-        return json.loads(raw[0].text)
-    return _extract_tool_json_payload(raw)
 
 
 class _FullMockTerritorial:
@@ -2393,6 +2386,909 @@ async def test_r3d11_remaining_subactions_and_sync_flags_via_call_tool(
         server, "pro_shortlist", {"action": "remove", "cluster_id": json_cid}
     )
     assert sl_rem["removed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Round 4 Wave 3 Regression Tests (R4C-2..13, R4D-2..13, R4P-7)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r4c2_dossier_preserves_per_listing_floor_elevator_heating_attrs(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-2: property_full_dossier passes caller_* attrs to analyze_cluster_risks so cluster defaults don't clobber per-listing attrs."""
+    from case_lombardia_mcp.models import PropertyCluster
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    # Cluster canonical defaults say floor=2, has_elevator=True, heating='autonomo',
+    # while individual listing #2 reveals floor=5, has_elevator=False, heating='gasolio'.
+    cid = "clu-r4c2-attrs"
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id=cid,
+            canonical_title="Trilocale Via Torino 50",
+            comune="Milano",
+            provincia="MI",
+            lat=45.4642,
+            lon=9.1900,
+            coord_precision="exact",
+            sqm=80.0,
+            floor_num=2.0,
+            has_elevator=True,
+            heating_type="autonomo",
+            min_price_eur=350_000,
+            max_price_eur=360_000,
+            active_listing_cnt=2,
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            cluster_id=cid,
+            portal="subito",
+            portal_listing_id="r4c2-1",
+            url="https://www.subito.it/appartamenti/r4c2-1.htm",
+            title="Trilocale luminoso",
+            description="Secondo piano con ascensore.",
+            price_eur=350_000,
+            sqm=80.0,
+            floor_num=2.0,
+            has_elevator=True,
+            heating_type="autonomo",
+            comune="Milano",
+            provincia="MI",
+        )
+    )
+    await db.upsert_listing(
+        Listing(
+            cluster_id=cid,
+            portal="immobiliare",
+            portal_listing_id="r4c2-2",
+            url="https://www.immobiliare.it/annunci/r4c2-2/",
+            title="Trilocale quinto piano",
+            description="Luminoso appartamento in contesto tranquillo.",
+            price_eur=360_000,
+            sqm=80.0,
+            floor_num=5.0,
+            has_elevator=False,
+            heating_type="centralizzato a gasolio",
+            comune="Milano",
+            provincia="MI",
+        )
+    )
+
+    dossier = await orch.property_full_dossier(cluster_id=cid)
+    assert dossier.risk_analysis is not None
+    codes = {rf.code for rf in dossier.risk_analysis.red_flags}
+    assert "NO_ELEVATOR_HIGH_FLOOR" in codes
+    assert "CENTRAL_HEATING" in codes
+
+    # Explicit caller overrides still win when intentionally passed
+    dossier_override = await orch.property_full_dossier(
+        cluster_id=cid,
+        has_elevator=True,
+        heating_type="autonomo",
+    )
+    assert dossier_override.risk_analysis is not None
+    override_codes = {rf.code for rf in dossier_override.risk_analysis.red_flags}
+    assert "NO_ELEVATOR_HIGH_FLOOR" not in override_codes
+    assert "CENTRAL_HEATING" not in override_codes
+
+
+@pytest.mark.asyncio
+async def test_r4c3_score_and_rank_propagates_degraded_features_and_handles_missing_coords(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-3: score_and_rank(enrich_live=True) surfaces per-result degraded_features & runs municipality OMI/seismic without coords."""
+    from case_lombardia_mcp.intelligence import build_default_profile
+    from case_lombardia_mcp.models import PropertyCluster
+
+    class _DegradedTerritorial(_FullMockTerritorial):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seismic_calls: list[dict[str, Any]] = []
+
+        async def get_valuation(self, **kw: Any) -> OmiValuation:
+            res = await super().get_valuation(**kw)
+            return res.model_copy(
+                update={"degraded_features": ["omi_fallback_band", "shared_flag"]}
+            )
+
+        async def assess_hydro(self, lat: float, lon: float, **_kw: Any) -> HydroHazard:
+            return HydroHazard(
+                lat=lat,
+                lon=lon,
+                comune="Milano",
+                risk_tier="low",
+                degraded_features=["idrogeo_point_timeout", "shared_flag"],
+            )
+
+        async def assess_seismic(self, **kw: Any) -> SeismicHazard:
+            self.seismic_calls.append(dict(kw))
+            return SeismicHazard(
+                lat=kw.get("lat"),
+                lon=kw.get("lon"),
+                cod_istat="015146",
+                comune=kw.get("comune") or "Milano",
+                provincia=kw.get("provincia") or "MI",
+                zona_sismica="3",
+                ag_max_comune=0.056,
+                degraded_features=["rl_seismic_timeout"],
+            )
+
+    class _DegradedMaps(_FullMockMaps):
+        async def neighborhood_audit(self, lat: float, lon: float, **_kw: Any) -> NeighborhoodAudit:
+            res = await super().neighborhood_audit(lat, lon)
+            return res.model_copy(update={"degraded_features": ["overpass_partial"]})
+
+        async def commute_matrix(
+            self, origin_lat: float, origin_lon: float, destinations: list[dict[str, Any]], **kw: Any
+        ) -> CommuteMatrixResult:
+            res = await super().commute_matrix(origin_lat, origin_lon, destinations, **kw)
+            return res.model_copy(update={"degraded_features": ["valhalla_fallback_osrm"]})
+
+    terr = _DegradedTerritorial()
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=terr,  # type: ignore[arg-type]
+        maps=_DegradedMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+
+    prof = build_default_profile(profile_id="r4c3-prof", name="R4C3", contract_type="sale")
+    prof.commute_pois = [{"name": "Centrale", "lat": 45.4859, "lon": 9.2043, "max_min": 25}]
+    await orch.buyer_intel.save_profile(prof)
+
+    # Cluster 1: has coordinates -> all 5 branches propagate degraded_features deduplicated
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-r4c3-coords",
+            canonical_title="Con coordinate",
+            comune="Milano",
+            provincia="MI",
+            lat=45.4642,
+            lon=9.1900,
+            coord_precision="exact",
+            sqm=80.0,
+            min_price_eur=380_000,
+            max_price_eur=380_000,
+            active_listing_cnt=1,
+        )
+    )
+    # Cluster 2: missing coordinates -> coordinates_unavailable + municipality OMI & seismic still run
+    await db.upsert_cluster(
+        PropertyCluster(
+            cluster_id="clu-r4c3-nocoords",
+            canonical_title="Senza coordinate",
+            comune="Milano",
+            provincia="MI",
+            lat=None,
+            lon=None,
+            coord_precision="none",
+            sqm=80.0,
+            min_price_eur=380_000,
+            max_price_eur=380_000,
+            active_listing_cnt=1,
+        )
+    )
+
+    res = await orch.score_and_rank(
+        profile_id="r4c3-prof",
+        cluster_ids=["clu-r4c3-coords", "clu-r4c3-nocoords"],
+        enrich_live=True,
+    )
+    deg_coords = res["degraded"]["clu-r4c3-coords"]
+    assert deg_coords == [
+        "omi_fallback_band",
+        "shared_flag",
+        "idrogeo_point_timeout",
+        "rl_seismic_timeout",
+        "overpass_partial",
+        "valhalla_fallback_osrm",
+    ]
+    deg_nocoords = res["degraded"]["clu-r4c3-nocoords"]
+    assert deg_nocoords == [
+        "coordinates_unavailable",
+        "omi_fallback_band",
+        "shared_flag",
+        "rl_seismic_timeout",
+    ]
+    # Verify municipality-only OMI & seismic calls actually happened for clu-r4c3-nocoords
+    assert any(
+        c.get("lat") is None and c.get("comune") == "Milano" for c in terr.valuation_calls
+    )
+    assert any(
+        c.get("lat") is None and c.get("comune") == "Milano" for c in terr.seismic_calls
+    )
+
+
+@pytest.mark.asyncio
+async def test_r4c5_r4d3_r4p7_cluster_risks_inactive_fallback_rental_and_canonical_merge(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-5 / R4D-3 / R4P-7: inactive fallback control, rental contract_type forwarding, and canonical merge_red_flags ordering."""
+    from case_lombardia_mcp.models import PropertyCluster
+    from case_lombardia_mcp.orchestrator import analyze_cluster_risks
+
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    # 1. Removed listing cluster: list_clusters/hydration must NOT re-attach removed flags,
+    #    whereas explicit pro_analyze_listing_risks(cluster_id=...) still falls back to inactive listings.
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "idealista",
+            "portal_listing_id": "r4c5-rem-1",
+            "url": "https://www.idealista.it/immobile/r4c5-rem-1/",
+            "title": "Bilocale nuda proprietà Milano",
+            "description": "Vendita di nuda proprietà, immobile all'asta.",
+            "price_eur": 200_000,
+            "sqm": 55,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+    rem_cid = imp["clusters"][0]["cluster_id"]
+    await orch.inspect_tracked_properties(
+        action="mark_removed", portal="idealista", portal_listing_id="r4c5-rem-1"
+    )
+
+    listed = await _call_server_tool(
+        server, "inspect_tracked_properties", {"action": "list_clusters"}
+    )
+    rem_row = next(c for c in listed["clusters"] if c["cluster_id"] == rem_cid)
+    assert rem_row["active_listing_cnt"] == 0
+    assert rem_row["red_flags"] == []
+
+    explicit_risk = await _call_server_tool(
+        server, "pro_analyze_listing_risks", {"cluster_id": rem_cid}
+    )
+    explicit_codes = {rf["code"] for rf in explicit_risk["red_flags"]}
+    assert "NUDA_PROPRIETA" in explicit_codes
+
+    # 2. Rental listing must NOT trigger OCCUPATO_A_REDDITO in analyze_cluster_risks
+    rent_imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r4d3-rent-1",
+            "url": "https://www.subito.it/affitti/r4d3-rent-1.htm",
+            "contract_type": "rent",
+            "title": "Bilocale in affitto contratto 4+4",
+            "description": "Attualmente locato con contratto 4+4, libero dal mese prossimo.",
+            "price_eur": 1200,
+            "sqm": 55,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+    rent_cid = rent_imp["clusters"][0]["cluster_id"]
+    rent_risk = await _call_server_tool(
+        server, "pro_analyze_listing_risks", {"cluster_id": rent_cid}
+    )
+    assert "OCCUPATO_A_REDDITO" not in {rf["code"] for rf in rent_risk["red_flags"]}
+
+    # 3. Canonical merge_red_flags ordering (CRITICAL before MEDIUM/INFO regardless of listing order)
+    cl_order = PropertyCluster(
+        cluster_id="clu-r4p7-order",
+        comune="Milano",
+        provincia="MI",
+        listings=[
+            Listing(
+                portal="subito",
+                portal_listing_id="ord-1",
+                url="https://www.subito.it/a/ord-1.htm",
+                title="Trilocale piano rialzato",
+                description="Bagno cieco, da personalizzare.",
+                floor_num=1.0,
+                has_elevator=False,
+            ),
+            Listing(
+                portal="immobiliare",
+                portal_listing_id="ord-2",
+                url="https://www.immobiliare.it/annunci/ord-2/",
+                title="Trilocale nuda proprietà",
+                description="Vendita nuda proprietà.",
+            ),
+        ],
+    )
+    merged_res = analyze_cluster_risks(cl_order)
+    severities = [rf.severity for rf in merged_res.red_flags]
+    assert severities[0] == "CRITICAL"
+    rank_map = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
+    assert [rank_map[s] for s in severities] == sorted(rank_map[s] for s in severities)
+
+
+@pytest.mark.asyncio
+async def test_r4c6_r4d6_inspect_tracked_validation_and_mark_removed_normalization(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-6 / R4D-6: inspect_tracked_properties validates removed_status, min/max price, listing_id, and normalizes mark_removed echo."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r4c6-id",
+            "url": "https://www.subito.it/appartamenti/r4c6-id.htm",
+            "title": "Bilocale Milano",
+            "price_eur": 250_000,
+            "sqm": 60,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+
+    # Invalid removed_status rejected (including 'active' and 'relisted')
+    for bad_status in ("active", "relisted", "deleted"):
+        with pytest.raises(ValueError, match="removed_status"):
+            await orch.inspect_tracked_properties(
+                action="mark_removed",
+                portal="subito",
+                portal_listing_id="r4c6-id",
+                removed_status=bad_status,  # type: ignore[arg-type]
+            )
+
+    # mark_removed normalizes echoed portal & portal_listing_id
+    marked = await _call_server_tool(
+        server,
+        "inspect_tracked_properties",
+        {
+            "action": "mark_removed",
+            "portal": "  SuBiTo  ",
+            "portal_listing_id": "  r4c6-id  ",
+            "removed_status": "expired",
+        },
+    )
+    assert marked["updated"] is True
+    assert marked["status"] == "expired"
+    assert marked["portal"] == "subito"
+    assert marked["portal_listing_id"] == "r4c6-id"
+
+    # min_price / max_price validation (negative, NaN, Inf, bool, min > max)
+    for bad_val in (-1, float("nan"), float("inf")):
+        with pytest.raises(_ToolError, match="min_price"):
+            await server.call_tool(
+                "inspect_tracked_properties", {"action": "list_clusters", "min_price": bad_val}
+            )
+        with pytest.raises(_ToolError, match="max_price"):
+            await server.call_tool(
+                "inspect_tracked_properties", {"action": "list_clusters", "max_price": bad_val}
+            )
+    with pytest.raises(ValueError, match="min_price"):
+        await orch.inspect_tracked_properties(action="list_clusters", min_price=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_price"):
+        await orch.inspect_tracked_properties(action="list_clusters", max_price=False)  # type: ignore[arg-type]
+    with pytest.raises(_ToolError, match="min_price"):
+        await server.call_tool(
+            "inspect_tracked_properties",
+            {"action": "list_clusters", "min_price": 400_000, "max_price": 200_000},
+        )
+
+    # bool / non-int listing_id rejected
+    for bad_lid in (True, False, 1.5, "42"):
+        with pytest.raises(ValueError, match="listing_id"):
+            await orch.inspect_tracked_properties(
+                action="inspect",
+                listing_id=bad_lid,  # type: ignore[arg-type]
+            )
+
+
+@pytest.mark.asyncio
+async def test_r4c7_maps_geocode_rejects_bool_and_non_int_limit(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-7: maps_geocode rejects bool, float, and < 1 limit values cleanly via ToolError."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    # Direct MCP calls for invalid limit types
+    for bad_limit in (0, -2, True, False, 1.5):
+        with pytest.raises(_ToolError):
+            await server.call_tool("maps_geocode", {"query": "Milano", "limit": bad_limit})
+
+
+@pytest.mark.asyncio
+async def test_r4c9_import_listings_subito_urn_strips_url_before_content_fallback(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-9: import_listings(source_type='subito_urn') strips whitespace-only url before falling back to content."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+    )
+    server, _ = create_server(orch)
+
+    res = await _call_server_tool(
+        server,
+        "import_listings",
+        {
+            "source_type": "subito_urn",
+            "url": "   ",
+            "content": "  id:ad:123456:list:654321  ",
+            "ingest": False,
+        },
+    )
+    assert res["imported_count"] == 1
+    assert res["listings"][0]["portal_listing_id"] == "id:ad:123456:list:654321"
+
+
+@pytest.mark.asyncio
+async def test_r4c11_buyer_profile_name_strip_bool_soft_weights_and_shortlist_action_first(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4C-11: pro_buyer_profile strips whitespace name & rejects bool soft_weights before BuyerProfile(); pro_shortlist checks action first."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    server, _ = create_server(orch)
+
+    # Whitespace-only name falls back cleanly on create_default and save
+    d_prof = await _call_server_tool(
+        server, "pro_buyer_profile", {"action": "create_default", "name": "   "}
+    )
+    assert d_prof["profile"]["name"].strip() != ""
+
+    s_prof = await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {"action": "save", "profile_id": "ws-name-prof", "name": "   "},
+    )
+    assert s_prof["profile"]["name"] == "ws-name-prof"
+
+    # Partial update with whitespace-only name preserves existing name
+    await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {"action": "save", "profile_id": "ws-name-prof", "name": "  Nome Valido  "},
+    )
+    s_prof2 = await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {"action": "save", "profile_id": "ws-name-prof", "name": "   "},
+    )
+    assert s_prof2["profile"]["name"] == "Nome Valido"
+
+    # bool and non-finite soft_weights rejected BEFORE BuyerProfile coercion (nothing persisted)
+    for bad_weights in (
+        {"price_vs_omi": True},
+        {"price_vs_omi": False},
+        {"price_vs_omi": float("nan")},
+        {"price_vs_omi": -0.5},
+    ):
+        with pytest.raises(_ToolError, match="soft_weights"):
+            await server.call_tool(
+                "pro_buyer_profile",
+                {
+                    "action": "save",
+                    "profile_id": "bad-bool-weights",
+                    "soft_weights": bad_weights,
+                },
+            )
+    assert await orch.buyer_intel.get_profile("bad-bool-weights") is None
+
+    # pro_shortlist validates action BEFORE checking cluster_id
+    # Invoke underlying wrapped tool directly to bypass FastMCP Literal schema pre-check as well
+    tool_obj = server._tool_manager.get_tool("pro_shortlist") if hasattr(server, "_tool_manager") else None
+    if tool_obj is not None and hasattr(tool_obj, "fn"):
+        with pytest.raises(_ToolError, match="Unsupported pro_shortlist action"):
+            await tool_obj.fn(action="bogus_action")
+    else:
+        with pytest.raises(_ToolError):
+            await server.call_tool("pro_shortlist", {"action": "bogus_action"})
+
+
+@pytest.mark.asyncio
+async def test_r4d2_tco_mortgage_defaults_provincia_none_and_infers_from_comune(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4D-2: pro_calculate_tco_mortgage defaults provincia=None so comune='Sondrio' infers SO (Zone F)."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    server, _ = create_server(orch)
+
+    tco_sondrio = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {"price_eur": 250_000, "comune": "Sondrio", "ape_class": "G", "sqm": 80.0},
+    )
+    tco_milano = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {"price_eur": 250_000, "comune": "Milano", "ape_class": "G", "sqm": 80.0},
+    )
+    tco_default = await _call_server_tool(
+        server,
+        "pro_calculate_tco_mortgage",
+        {"price_eur": 250_000, "ape_class": "G", "sqm": 80.0},
+    )
+    # Sondrio (SO, Zone F) MUST have strictly higher estimated energy cost than Milano (MI, Zone E)
+    assert (
+        tco_sondrio["monthly_breakdown"]["energy_monthly"]
+        > tco_milano["monthly_breakdown"]["energy_monthly"]
+    )
+    # Omitting both provincia and comune falls back to MI (same energy estimate as Milano)
+    assert (
+        tco_default["monthly_breakdown"]["energy_monthly"]
+        == tco_milano["monthly_breakdown"]["energy_monthly"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_r4d4_dossier_bridges_offline_seismic_for_indicative_and_outage_cases(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4D-4: property_full_dossier invokes territorial.bridge_offline_seismic for indicative fallback and RL outages."""
+
+    class _BridgingTerritorial(_FullMockTerritorial):
+        def __init__(self, *, mode: str) -> None:
+            super().__init__()
+            self.mode = mode
+            self.bridge_calls: list[dict[str, Any]] = []
+
+        async def assess_hydro(self, lat: float, lon: float, **_kw: Any) -> HydroHazard:
+            return HydroHazard(
+                lat=lat,
+                lon=lon,
+                comune="Salò",
+                cod_istat="017170",
+                risk_tier="low",
+            )
+
+        async def assess_seismic(self, lat: float | None = None, lon: float | None = None, **_kw: Any) -> SeismicHazard:
+            if self.mode == "outage":
+                raise RuntimeError("RL seismic upstream outage")
+            return SeismicHazard(
+                lat=lat,
+                lon=lon,
+                zona_sismica="3",
+                ag_point=0.145,
+                degraded_features=["zona_derived_from_point_ag", "rl_attestato_timeout"],
+                attributions=["Regione Lombardia"],
+            )
+
+        async def bridge_offline_seismic(
+            self,
+            seismic_res: SeismicHazard | None,
+            *,
+            cod_istat: str | None = None,
+            comune: str | None = None,
+            provincia: str | None = None,
+            lat: float | None = None,
+            lon: float | None = None,
+        ) -> SeismicHazard | None:
+            self.bridge_calls.append(
+                {
+                    "seismic_res": seismic_res,
+                    "cod_istat": cod_istat,
+                    "comune": comune,
+                    "provincia": provincia,
+                }
+            )
+            if seismic_res is None:
+                return SeismicHazard(
+                    lat=lat,
+                    lon=lon,
+                    cod_istat=cod_istat or "017170",
+                    comune=comune or "Salò",
+                    provincia=provincia or "BS",
+                    zona_sismica="2",
+                    ag_max_comune=0.172,
+                    degraded_features=["offline_dpc_bridged"],
+                    attributions=["DPC May 2025"],
+                )
+            merged_deg = [
+                f for f in seismic_res.degraded_features if f != "zona_derived_from_point_ag"
+            ]
+            return seismic_res.model_copy(
+                update={
+                    "cod_istat": cod_istat or "017170",
+                    "comune": comune or "Salò",
+                    "provincia": "BS",
+                    "zona_sismica": "2",
+                    "ag_max_comune": 0.172,
+                    "degraded_features": merged_deg,
+                    "attributions": [*seismic_res.attributions, "DPC May 2025"],
+                }
+            )
+
+    # Case A: indicative zona_derived_from_point_ag -> bridged to official Zona 2 & flag cleared in dossier.degraded_features
+    terr_indic = _BridgingTerritorial(mode="indicative")
+    orch_a = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=terr_indic,  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    d_a = await orch_a.property_full_dossier(lat=45.606, lon=10.523)
+    assert len(terr_indic.bridge_calls) == 1
+    assert terr_indic.bridge_calls[0]["cod_istat"] == "017170"
+    assert d_a.hazard_assessment is not None
+    assert d_a.hazard_assessment.seismic is not None
+    assert d_a.hazard_assessment.seismic.zona_sismica == "2"
+    assert "zona_derived_from_point_ag" not in d_a.degraded_features
+    assert "zona_derived_from_point_ag" not in d_a.hazard_assessment.degraded_features
+    assert "rl_attestato_timeout" in d_a.degraded_features
+    assert "DPC May 2025" in d_a.attributions
+
+    # Case B: RL seismic outage -> bridged from None to offline DPC Zona 2
+    terr_out = _BridgingTerritorial(mode="outage")
+    orch_b = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=terr_out,  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    d_b = await orch_b.property_full_dossier(lat=45.606, lon=10.523)
+    assert len(terr_out.bridge_calls) == 1
+    assert terr_out.bridge_calls[0]["seismic_res"] is None
+    assert d_b.hazard_assessment is not None
+    assert d_b.hazard_assessment.seismic is not None
+    assert d_b.hazard_assessment.seismic.zona_sismica == "2"
+    assert "seismic_failed:RuntimeError" in d_b.degraded_features
+    assert "offline_dpc_bridged" in d_b.degraded_features
+    assert "seismic_unavailable" not in d_b.hazard_assessment.degraded_features
+
+
+@pytest.mark.asyncio
+async def test_r4d7_dossier_explicit_empty_commute_pois_disables_profile_fallback(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4D-7: property_full_dossier(commute_pois=[]) disables commute routing even when profile has commute_pois."""
+    from case_lombardia_mcp.intelligence import build_default_profile
+
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+    prof = build_default_profile(profile_id="r4d7-prof", name="R4D7", contract_type="sale")
+    prof.commute_pois = [{"name": "Centrale", "lat": 45.4859, "lon": 9.2043, "max_min": 25}]
+    await orch.buyer_intel.save_profile(prof)
+
+    # Omitted commute_pois=None -> uses profile.commute_pois
+    d_default = await orch.property_full_dossier(
+        lat=45.4642, lon=9.1900, profile_id="r4d7-prof"
+    )
+    assert d_default.commute_matrix is not None
+    assert len(d_default.commute_matrix.legs) == 1
+
+    # Explicit commute_pois=[] -> skips commute routing
+    d_empty = await orch.property_full_dossier(
+        lat=45.4642, lon=9.1900, profile_id="r4d7-prof", commute_pois=[]
+    )
+    assert d_empty.commute_matrix is None
+
+
+@pytest.mark.asyncio
+async def test_r4d13_system_status_and_sync_purges_expired_cache(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4D-13: system_status_and_sync purges expired api_cache entries on sync and reports expired_cache_purged."""
+    import sqlite3
+
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    # Seed one live cache row and two already-expired cache rows
+    await db.set_cache("r4d13-fresh", "test", "op", {"v": 3}, ttl_seconds=3600)
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute(
+            "INSERT INTO api_cache (cache_key, provider, operation, response_json, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("r4d13-expired-1", "test", "op", '{"v":1}', "2020-01-01T00:00:00+00:00", "2020-01-01T00:01:00+00:00"),
+        )
+        conn.execute(
+            "INSERT INTO api_cache (cache_key, provider, operation, response_json, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("r4d13-expired-2", "test", "op", '{"v":2}', "2020-01-01T00:00:00+00:00", "2020-01-01T00:02:00+00:00"),
+        )
+        conn.commit()
+
+    # Read-only status call does not mutate cache or emit sync_results["expired_cache_purged"]
+    st_readonly = await _call_server_tool(server, "system_status_and_sync", {})
+    assert "expired_cache_purged" not in st_readonly["sync_results"]
+
+    # Sync call purges expired rows and reports exact purged count
+    st_sync = await _call_server_tool(server, "system_status_and_sync", {"force_sync": True})
+    assert st_sync["sync_results"]["expired_cache_purged"] == 2
+    assert await db.get_cache("r4d13-fresh") == {"v": 3}
+
+    # Second sync call finds 0 expired rows remaining
+    st_sync2 = await _call_server_tool(server, "system_status_and_sync", {"force_sync": True})
+    assert st_sync2["sync_results"]["expired_cache_purged"] == 0
+
+
+def test_r4d11_docs_tools_contract_completeness() -> None:
+    """R4D-5 / R4D-6 / R4D-11 / R4D-13: Every tool in docs/tools.md has ### Errors and accurate contracts."""
+    tools_doc = (REPO_ROOT / "docs" / "tools.md").read_text(encoding="utf-8")
+    sections = re.split(r"(?m)^## \d+\.\s+", tools_doc)[1:]
+    assert len(sections) == 18
+    for idx, section in enumerate(sections, start=1):
+        assert "### Errors" in section, f"Tool #{idx} in docs/tools.md is missing ### Errors"
+    assert "imu_rate_pct" not in tools_doc
+    assert "expired_cache_purged" in tools_doc
+
+
+@pytest.mark.asyncio
+async def test_r4r2_r4dr2_mcp_boundary_rejects_booleans_and_accepts_json_numbers(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4R-2 / R4DR-2: NonBoolInt/NonBoolFloat reject JSON booleans on all numeric MCP params while accepting whole floats & ints."""
+    orch = CaseLombardiaOrchestrator(
+        settings=test_settings,
+        db=db,
+        http_client=http_client,
+        portals=_FullMockPortals(),  # type: ignore[arg-type]
+        territorial=_FullMockTerritorial(),  # type: ignore[arg-type]
+        maps=_FullMockMaps(),  # type: ignore[arg-type]
+    )
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    # Seed one tracked cluster for pro_shortlist test
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "subito",
+            "portal_listing_id": "r4r2-seed-1",
+            "url": "https://www.subito.it/appartamenti/r4r2-seed-1.htm",
+            "title": "Bilocale Milano",
+            "price_eur": 250_000,
+            "sqm": 60,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+    seed_cid = imp["clusters"][0]["cluster_id"]
+
+    # 1. Booleans MUST be rejected with ToolError at the MCP boundary across all tools
+    bool_rejection_cases: list[tuple[str, dict[str, Any]]] = [
+        ("maps_geocode", {"query": "Milano", "limit": True}),
+        ("maps_geocode", {"query": "Milano", "limit": False}),
+        ("inspect_tracked_properties", {"action": "inspect", "listing_id": True}),
+        ("inspect_tracked_properties", {"action": "list_clusters", "min_price": True}),
+        ("inspect_tracked_properties", {"action": "list_clusters", "max_price": False}),
+        ("inspect_tracked_properties", {"action": "price_spreads", "min_spread_pct": True}),
+        ("omi_get_valuation", {"comune": "Milano", "asking_price_eur": True}),
+        ("omi_get_valuation", {"comune": "Milano", "sqm": False}),
+        ("pro_calculate_tco_mortgage", {"price_eur": True, "term_years": True}),
+        ("pro_calculate_tco_mortgage", {"price_eur": 250_000, "term_years": True}),
+        (
+            "pro_calculate_tco_mortgage",
+            {"price_eur": 1_200, "contract_type": "rent", "deposit_months": True},
+        ),
+        ("pro_shortlist", {"action": "save", "cluster_id": seed_cid, "user_rating": True}),
+        (
+            "pro_buyer_profile",
+            {
+                "action": "save",
+                "profile_id": "r4r2-bad-bool",
+                "soft_weights": {"quietness": True},
+            },
+        ),
+        (
+            "property_full_dossier",
+            {"lat": 45.4642, "lon": 9.1900, "asking_price_eur": True},
+        ),
+        ("search_listings", {"comune": "Milano", "limit": True}),
+        ("search_listings", {"comune": "Milano", "radius_m": True}),
+    ]
+    for tool_name, args in bool_rejection_cases:
+        with pytest.raises(_ToolError):
+            await server.call_tool(tool_name, args)
+
+    # 2. Valid JSON whole-number float for int param & int for float param MUST succeed cleanly
+    geo_res = await _call_server_tool(
+        server, "maps_geocode", {"query": "Milano", "limit": 3.0}
+    )
+    assert geo_res["mode"] == "forward"
+    assert geo_res["count"] >= 1
+
+    prof_res = await _call_server_tool(
+        server,
+        "pro_buyer_profile",
+        {
+            "action": "save",
+            "profile_id": "r4r2-int-weight",
+            "soft_weights": {"quietness": 1},
+        },
+    )
+    assert prof_res["profile"]["soft_weights"]["quietness"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_r4r4_score_and_rank_inactive_cluster_does_not_reinject_removed_red_flags(
+    test_settings: Settings,
+    db: Database,
+    http_client: HttpClient,
+) -> None:
+    """R4R-4: score_and_rank(cluster_ids=[inactive_cid]) passes include_inactive_fallback=False so removed listings' red flags are not re-injected."""
+    orch = CaseLombardiaOrchestrator(settings=test_settings, db=db, http_client=http_client)
+    await orch.initialize()
+    server, _ = create_server(orch)
+
+    imp = await orch.import_listings(
+        source_type="manual",
+        content={
+            "portal": "idealista",
+            "portal_listing_id": "r4r4-rem-1",
+            "url": "https://www.idealista.it/immobile/r4r4-rem-1/",
+            "title": "Bilocale nuda proprietà Milano",
+            "description": "Vendita di nuda proprietà, immobile all'asta giudiziaria.",
+            "price_eur": 200_000,
+            "sqm": 55,
+            "comune": "Milano",
+            "provincia": "MI",
+        },
+    )
+    inactive_cid = imp["clusters"][0]["cluster_id"]
+    await orch.inspect_tracked_properties(
+        action="mark_removed", portal="idealista", portal_listing_id="r4r4-rem-1"
+    )
+
+    ranked = await _call_server_tool(
+        server,
+        "pro_score_and_rank",
+        {"cluster_ids": [inactive_cid], "include_failed": True},
+    )
+    assert ranked["total_evaluated"] == 1
+    entry = ranked["ranked"][0]
+    assert entry["cluster_id"] == inactive_cid
+    assert entry["passed_hard_rules"] is True
+    assert not any("NUDA_PROPRIETA" in r or "ASTA_GIUDIZIARIA" in r for r in entry["failed_rules"])
+    assert entry["subscores"]["red_flags"] == 100.0
+
+
 
 
 

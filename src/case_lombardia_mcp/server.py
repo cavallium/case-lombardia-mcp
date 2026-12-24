@@ -7,13 +7,15 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import Any, Literal, TypeVar, overload
+from typing import Annotated, Any, Literal, TypeVar, overload
+
+from pydantic import BeforeValidator
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServerBase
     from mcp.server.mcpserver.exceptions import ToolError as _ToolError
 except ImportError:  # pragma: no cover - fallback for mcp 1.x
-    from mcp.server.fastmcp import FastMCP as _MCPServerBase  # type: ignore[no-redef]
+    from mcp.server.fastmcp import FastMCP as _MCPServerBase  # type: ignore[attr-defined,no-redef]
     from mcp.server.fastmcp.exceptions import ToolError as _ToolError  # type: ignore[no-redef]
 
 from case_lombardia_mcp import __version__
@@ -22,6 +24,7 @@ from case_lombardia_mcp.http_client import RedactedHttpError, redact_secrets
 from case_lombardia_mcp.intelligence import (
     build_default_profile,
     calculate_tco_mortgage,
+    validate_soft_weights,
 )
 from case_lombardia_mcp.models import (
     BuyerProfile,
@@ -41,11 +44,21 @@ logger = logging.getLogger(__name__)
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
+
+def _reject_bool(v: Any) -> Any:
+    """Reject JSON/Python booleans on numeric MCP parameters while preserving whole-float/int coercion."""
+    if isinstance(v, bool):
+        raise ValueError(f"Boolean value {v!r} is not allowed for numeric parameter")
+    return v
+
+
+NonBoolInt = Annotated[int, BeforeValidator(_reject_bool)]
+NonBoolFloat = Annotated[float, BeforeValidator(_reject_bool)]
+
 _ANTICIPATED_TOOL_ERRORS = (
     ValueError,
     KeyError,
     TypeError,
-    sqlite3.IntegrityError,
     CoordinateValidationError,
     ImportSecurityError,
     ImportParseError,
@@ -153,23 +166,23 @@ def create_server(
         istat_code: str | None = None,
         zone: str | None = None,
         keywords: str | None = None,
-        min_price: int | None = None,
-        max_price: int | None = None,
-        min_sqm: int | None = None,
-        max_sqm: int | None = None,
-        min_rooms: int | None = None,
-        max_rooms: int | None = None,
-        min_bathrooms: int | None = None,
+        min_price: NonBoolInt | None = None,
+        max_price: NonBoolInt | None = None,
+        min_sqm: NonBoolInt | None = None,
+        max_sqm: NonBoolInt | None = None,
+        min_rooms: NonBoolInt | None = None,
+        max_rooms: NonBoolInt | None = None,
+        min_bathrooms: NonBoolInt | None = None,
         energy_class: str | None = None,
         is_furnished: bool | None = None,
         seller_type: Literal["all", "private", "agency"] = "all",
-        lat: float | None = None,
-        lon: float | None = None,
-        radius_m: int | None = None,
+        lat: NonBoolFloat | None = None,
+        lon: NonBoolFloat | None = None,
+        radius_m: NonBoolInt | None = None,
         portals: list[str] | None = None,
         sort: Literal["date_desc", "price_asc", "price_desc", "relevance"] = "date_desc",
-        limit: int = 30,
-        offset: int = 0,
+        limit: NonBoolInt = 30,
+        offset: NonBoolInt = 0,
         ingest: bool = True,
     ) -> dict[str, Any]:
         """Search Lombardia real-estate listings across Subito, Immobiliare, Idealista, and Casa.
@@ -222,17 +235,17 @@ def create_server(
         ] = "inspect",
         subito_urn: str | None = None,
         cluster_id: str | None = None,
-        listing_id: int | None = None,
+        listing_id: NonBoolInt | None = None,
         portal: str | None = None,
         portal_listing_id: str | None = None,
         comune: str | None = None,
         provincia: str | None = None,
         contract_type: ContractType | None = None,
-        min_price: float | None = None,
-        max_price: float | None = None,
-        min_spread_pct: float = 0.0,
+        min_price: NonBoolFloat | None = None,
+        max_price: NonBoolFloat | None = None,
+        min_spread_pct: NonBoolFloat = 0.0,
         removed_status: Literal["removed", "expired"] = "removed",
-        limit: int = 50,
+        limit: NonBoolInt = 50,
     ) -> dict[str, Any]:
         """Inspect a live Subito URN or tracked listing/cluster, list price drops/spreads, or mark removed.
 
@@ -311,8 +324,8 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def catasto_lookup_parcel(
-        lat: float,
-        lon: float,
+        lat: NonBoolFloat,
+        lon: NonBoolFloat,
         provincia: str | None = None,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
@@ -336,8 +349,8 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def omi_get_valuation(
-        lat: float | None = None,
-        lon: float | None = None,
+        lat: NonBoolFloat | None = None,
+        lon: NonBoolFloat | None = None,
         comune: str | None = None,
         codice_catastale: str | None = None,
         provincia: str | None = None,
@@ -345,8 +358,8 @@ def create_server(
         contract_type: ContractType = "sale",
         destinazione: str = "Residenziale",
         tipologia: str | None = None,
-        asking_price_eur: float | None = None,
-        sqm: float | None = None,
+        asking_price_eur: NonBoolFloat | None = None,
+        sqm: NonBoolFloat | None = None,
         semestre: str | None = None,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
@@ -375,10 +388,10 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def hazard_assessment(
-        lat: float,
-        lon: float,
+        lat: NonBoolFloat,
+        lon: NonBoolFloat,
         scope: Literal["all", "hydro", "seismic"] = "all",
-        radius_meter: int = 50,
+        radius_meter: NonBoolInt = 50,
         cod_istat: str | None = None,
         comune: str | None = None,
         provincia: str | None = None,
@@ -405,14 +418,14 @@ def create_server(
     @_tool_error_guard
     async def maps_geocode(
         query: str | None = None,
-        lat: float | None = None,
-        lon: float | None = None,
+        lat: NonBoolFloat | None = None,
+        lon: NonBoolFloat | None = None,
         structured: dict[str, str] | None = None,
-        limit: int = 3,
+        limit: NonBoolInt = 3,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
         """Forward or reverse geocode an address or coordinate in Lombardia (Google Maps -> Nominatim fallback)."""
-        if isinstance(limit, bool) or limit < 1:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError(f"limit must be an integer >= 1, got {limit!r}")
         await orch.initialize()
         if (query and query.strip()) or structured:
@@ -446,9 +459,9 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def maps_neighborhood_audit(
-        lat: float,
-        lon: float,
-        radius_m: int = 700,
+        lat: NonBoolFloat,
+        lon: NonBoolFloat,
+        radius_m: NonBoolInt = 700,
         include_ratings: bool = False,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
@@ -469,8 +482,8 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def maps_commute_matrix(
-        origin_lat: float,
-        origin_lon: float,
+        origin_lat: NonBoolFloat,
+        origin_lon: NonBoolFloat,
         destinations: list[dict[str, Any]],
         mode: str = "drive",
         departure_time: str | None = None,
@@ -499,8 +512,8 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def maps_environment_check(
-        lat: float,
-        lon: float,
+        lat: NonBoolFloat,
+        lon: NonBoolFloat,
         include_radon: bool = True,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
@@ -525,8 +538,8 @@ def create_server(
         cluster_id: str | None = None,
         ape_class: str | None = None,
         provincia: str | None = None,
-        sqm: float | None = None,
-        floor_num: float | None = None,
+        sqm: NonBoolFloat | None = None,
+        floor_num: NonBoolFloat | None = None,
         has_elevator: bool | None = None,
         heating_type: str | None = None,
     ) -> dict[str, Any]:
@@ -550,27 +563,27 @@ def create_server(
     @mcp.tool()
     @_tool_error_guard
     async def pro_calculate_tco_mortgage(
-        price_eur: float,
+        price_eur: NonBoolFloat,
         contract_type: ContractType = "sale",
         prima_casa: bool = True,
         seller_type: Literal["private", "builder"] = "private",
         is_luxury: bool = False,
-        rendita_catastale: float | None = None,
-        provincia: str | None = "MI",
+        rendita_catastale: NonBoolFloat | None = None,
+        provincia: str | None = None,
         comune: str | None = None,
-        sqm: float | None = None,
+        sqm: NonBoolFloat | None = None,
         ape_class: str | None = None,
-        condo_fees_monthly: float = 0.0,
-        annual_energy_cost_eur: float | None = None,
-        agency_fee_pct: float | None = None,
-        down_payment_eur: float | None = None,
-        down_payment_pct: float = 20.0,
-        base_tan_pct: float = 3.0,
-        term_years: int = 25,
-        net_monthly_income: float | None = None,
-        renovation_capex_eur: float = 0.0,
-        comparable_monthly_rent_eur: float | None = None,
-        deposit_months: int = 3,
+        condo_fees_monthly: NonBoolFloat = 0.0,
+        annual_energy_cost_eur: NonBoolFloat | None = None,
+        agency_fee_pct: NonBoolFloat | None = None,
+        down_payment_eur: NonBoolFloat | None = None,
+        down_payment_pct: NonBoolFloat = 20.0,
+        base_tan_pct: NonBoolFloat = 3.0,
+        term_years: NonBoolInt = 25,
+        net_monthly_income: NonBoolFloat | None = None,
+        renovation_capex_eur: NonBoolFloat = 0.0,
+        comparable_monthly_rent_eur: NonBoolFloat | None = None,
+        deposit_months: NonBoolInt = 3,
         cedolare_secca: bool = True,
     ) -> dict[str, Any]:
         """Compute Italian closing costs (Registro vs IVA), French mortgage stress tests (+50..+300 bps), and 1/5/10-yr TCO."""
@@ -612,13 +625,14 @@ def create_server(
         contract_type: ContractType | None = None,
         is_default: bool | None = None,
         hard_rules: dict[str, Any] | None = None,
-        soft_weights: dict[str, float] | None = None,
+        soft_weights: dict[str, NonBoolFloat] | None = None,
         commute_pois: list[dict[str, Any]] | None = None,
         financial_ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create, update, inspect, list, or delete named picky-buyer profiles stored in SQLite."""
         await orch.initialize()
         pid = profile_id.strip() if profile_id is not None else None
+        clean_name = name.strip() if isinstance(name, str) and name.strip() else None
 
         if action == "list":
             profiles = await orch.buyer_intel.list_profiles()
@@ -668,7 +682,7 @@ def create_server(
                 raise ValueError("Provide a non-empty 'profile_id' when specified.")
             base = build_default_profile(
                 profile_id=pid,
-                name=name,
+                name=clean_name,
                 contract_type=contract_type or "sale",
                 is_default=True,
             )
@@ -683,6 +697,7 @@ def create_server(
             raise ValueError("Provide a non-empty 'profile_id' when action='save'.")
         if commute_pois:
             validate_commute_destinations(commute_pois)
+        validated_weights = validate_soft_weights(soft_weights) if soft_weights is not None else None
         existing = await orch.buyer_intel.get_profile(pid)
         eff_contract_type: ContractType = (
             contract_type
@@ -696,7 +711,7 @@ def create_server(
         )
         base = existing or build_default_profile(
             profile_id=pid,
-            name=name or pid,
+            name=clean_name or pid,
             contract_type=eff_contract_type,
             is_default=eff_is_default,
         )
@@ -704,15 +719,15 @@ def create_server(
         if hard_rules is not None:
             merged_rules.update(hard_rules)
         merged_weights = dict(base.soft_weights)
-        if soft_weights is not None:
-            merged_weights.update(soft_weights)
+        if validated_weights is not None:
+            merged_weights.update(validated_weights)
         merged_fin = dict(base.financial_ctx)
         if financial_ctx is not None:
             merged_fin.update(financial_ctx)
 
         prof = BuyerProfile(
             profile_id=pid,
-            name=name or base.name,
+            name=clean_name or base.name,
             contract_type=eff_contract_type,
             is_default=eff_is_default,
             hard_rules=merged_rules,
@@ -738,7 +753,7 @@ def create_server(
         include_failed: bool = True,
         enrich_live: bool = False,
         commute_mode: str = "drive",
-        limit: int = 50,
+        limit: NonBoolInt = 50,
     ) -> dict[str, Any]:
         """Evaluate and rank tracked property clusters (0-100) on-demand against a buyer profile."""
         return await orch.score_and_rank(
@@ -762,12 +777,15 @@ def create_server(
         action: Literal["save", "get", "list", "remove"] = "list",
         cluster_id: str | None = None,
         status: ShortlistStatus | None = None,
-        user_rating: int | None = None,
+        user_rating: NonBoolInt | None = None,
         rejection_reason: str | None = None,
         notes: str | None = None,
         checklist_updates: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Manage saved property shortlist statuses, ratings, notes, and Italian due-diligence visit checklists."""
+        if action not in ("save", "get", "list", "remove"):
+            raise ValueError(f"Unsupported pro_shortlist action: {action!r}")
+
         await orch.initialize()
 
         if action == "list":
@@ -794,9 +812,6 @@ def create_server(
             removed = await orch.buyer_intel.remove_from_shortlist(cid)
             return {"action": "remove", "cluster_id": cid, "removed": removed}
 
-        if action != "save":
-            raise ValueError(f"Unsupported pro_shortlist action: {action!r}")
-
         # action == "save"
         saved = await orch.buyer_intel.save_to_shortlist(
             cid,
@@ -815,34 +830,34 @@ def create_server(
     @_tool_error_guard
     async def property_full_dossier(
         cluster_id: str | None = None,
-        lat: float | None = None,
-        lon: float | None = None,
+        lat: NonBoolFloat | None = None,
+        lon: NonBoolFloat | None = None,
         address: str | None = None,
         comune: str | None = None,
         provincia: str | None = None,
-        asking_price_eur: float | None = None,
-        sqm: float | None = None,
+        asking_price_eur: NonBoolFloat | None = None,
+        sqm: NonBoolFloat | None = None,
         ape_class: str | None = None,
         title: str = "",
         description: str = "",
         contract_type: ContractType = "sale",
-        floor_num: float | None = None,
+        floor_num: NonBoolFloat | None = None,
         has_elevator: bool | None = None,
         heating_type: str | None = None,
-        condo_fees_monthly: float | None = None,
+        condo_fees_monthly: NonBoolFloat | None = None,
         profile_id: str | None = None,
         commute_pois: list[dict[str, Any]] | None = None,
         commute_mode: str = "drive",
-        radius_m: int = 700,
-        hydro_radius_m: int = 50,
+        radius_m: NonBoolInt = 700,
+        hydro_radius_m: NonBoolInt = 50,
         include_radon: bool = True,
         prima_casa: bool | None = None,
         seller_type: Literal["private", "builder"] | None = None,
-        rendita_catastale: float | None = None,
-        down_payment_pct: float | None = None,
-        base_tan_pct: float | None = None,
-        term_years: int | None = None,
-        net_monthly_income: float | None = None,
+        rendita_catastale: NonBoolFloat | None = None,
+        down_payment_pct: NonBoolFloat | None = None,
+        base_tan_pct: NonBoolFloat | None = None,
+        term_years: NonBoolInt | None = None,
+        net_monthly_income: NonBoolFloat | None = None,
         allow_border_override: bool = False,
     ) -> dict[str, Any]:
         """Generate a complete 3-stage concurrent due-diligence dossier for a Lombardia property.

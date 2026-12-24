@@ -20,7 +20,9 @@ from case_lombardia_mcp.models import (
     RedFlag,
     ShortlistItem,
     ShortlistStatus,
+    merge_red_flags,
 )
+from case_lombardia_mcp.shared_utils import ENERGY_CLASS_ORDER, validate_non_negative_float
 
 DEFAULT_SOFT_WEIGHTS: dict[str, float] = {
     "price_vs_omi": 22.0,
@@ -106,17 +108,9 @@ DEFAULT_ITALIAN_VISIT_CHECKLIST: dict[str, dict[str, Any]] = {
     },
 }
 
+_MAX_APE_IDX = max(ENERGY_CLASS_ORDER.values())
 _APE_RANK: dict[str, int] = {
-    "G": 1,
-    "F": 2,
-    "E": 3,
-    "D": 4,
-    "C": 5,
-    "B": 6,
-    "A1": 7,
-    "A2": 8,
-    "A3": 9,
-    "A4": 10,
+    cls: (_MAX_APE_IDX - idx + 1) for cls, idx in ENERGY_CLASS_ORDER.items()
 }
 
 _APE_SCORE: dict[str, float] = {
@@ -179,7 +173,6 @@ def build_default_profile(
     )
 
 
-_RF_SEVERITY_RANK: dict[str, int] = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "INFO": 3}
 _ZONA_PREFIX_RE = re.compile(r"^ZONA\s+", re.IGNORECASE)
 
 
@@ -193,26 +186,29 @@ def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
-def _validate_soft_weights(weights: Mapping[str, Any]) -> dict[str, float]:
-    validated: dict[str, float] = {}
-    for dim, raw_w in weights.items():
-        if not _is_finite_number(raw_w) or float(raw_w) < 0.0:
-            raise ValueError(
-                f"soft_weights[{dim!r}] must be a finite non-negative number, got {raw_w!r}"
-            )
-        validated[dim] = float(raw_w)
-    return validated
+def validate_soft_weights(weights: Mapping[str, Any]) -> dict[str, float]:
+    """Validate that every soft weight is a finite non-negative non-bool float."""
+    return {
+        dim: validate_non_negative_float(f"soft_weights[{dim!r}]", raw_w)
+        for dim, raw_w in weights.items()
+    }
 
 
-def _merge_red_flag(rf_map: dict[str, RedFlag], rf: RedFlag) -> None:
-    prev = rf_map.get(rf.code)
-    if prev is None:
-        rf_map[rf.code] = rf
-        return
-    prev_rank = (_RF_SEVERITY_RANK.get(prev.severity, 99), -prev.score_penalty)
-    curr_rank = (_RF_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty)
-    if curr_rank < prev_rank:
-        rf_map[rf.code] = rf
+def _parse_checklist_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return False
+    if isinstance(val, (int, float)):
+        return bool(val) if math.isfinite(val) else False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"1", "true", "yes", "si", "sì", "y", "on"}:
+            return True
+        if low in {"0", "false", "no", "n", "off", "", "none", "null"}:
+            return False
+        return False
+    return bool(val)
 
 
 def _score_price_vs_omi(fair_price_ratio: float) -> float:
@@ -267,7 +263,7 @@ class BuyerIntelligenceService:
 
     async def save_profile(self, profile: BuyerProfile) -> BuyerProfile:
         if profile.soft_weights:
-            _validate_soft_weights(profile.soft_weights)
+            validate_soft_weights(profile.soft_weights)
         return await self.db.upsert_buyer_profile(profile)
 
     async def get_profile(self, profile_id: str) -> BuyerProfile | None:
@@ -302,27 +298,19 @@ class BuyerIntelligenceService:
 
         # Validate soft_weights upfront so non-finite / negative weights never corrupt scoring
         weights = (
-            _validate_soft_weights(profile.soft_weights)
+            validate_soft_weights(profile.soft_weights)
             if profile.soft_weights
             else dict(DEFAULT_SOFT_WEIGHTS)
         )
 
         # Collect deduplicated red flags from cluster + active member listings + evaluation context
-        rf_map: dict[str, RedFlag] = {}
-        for rf in cluster.red_flags:
-            _merge_red_flag(rf_map, rf)
+        collected_flags: list[RedFlag] = list(cluster.red_flags)
         for item in cluster.listings:
-            if item.status != "active":
-                continue
-            for rf in item.red_flags:
-                _merge_red_flag(rf_map, rf)
+            if item.status == "active":
+                collected_flags.extend(item.red_flags)
         if ctx.red_flag_report is not None:
-            for rf in ctx.red_flag_report.red_flags:
-                _merge_red_flag(rf_map, rf)
-        all_flags = sorted(
-            rf_map.values(),
-            key=lambda rf: (_RF_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty, rf.code),
-        )
+            collected_flags.extend(ctx.red_flag_report.red_flags)
+        all_flags = merge_red_flags(collected_flags)
 
         # Determine effective APE class
         eff_ape = normalize_ape_class(
@@ -374,15 +362,33 @@ class BuyerIntelligenceService:
             )
 
         elev_above = rules.get("require_elevator_above_floor")
-        if (
-            elev_above is not None
-            and cluster.floor_num is not None
-            and cluster.floor_num > float(elev_above)
-            and cluster.has_elevator is False
-        ):
-            failed_rules.append(
-                f"require_elevator_above_floor: floor {cluster.floor_num:g} without elevator (limit > {elev_above})"
+        if elev_above is not None:
+            req_floor = float(elev_above)
+            no_elev_flag = next(
+                (rf for rf in all_flags if rf.code == "NO_ELEVATOR_HIGH_FLOOR"),
+                None,
             )
+            if (
+                cluster.floor_num is not None
+                and cluster.floor_num > req_floor
+                and (
+                    cluster.has_elevator is False
+                    or (cluster.has_elevator is not True and no_elev_flag is not None)
+                )
+            ):
+                failed_rules.append(
+                    f"require_elevator_above_floor: floor {cluster.floor_num:g} without elevator (limit > {elev_above})"
+                )
+            elif (
+                cluster.floor_num is None
+                and cluster.has_elevator is not True
+                and no_elev_flag is not None
+                and no_elev_flag.severity == "HIGH"
+            ):
+                failed_rules.append(
+                    f"require_elevator_above_floor: high-floor listing without elevator "
+                    f"({no_elev_flag.matched_phrase}, limit > {elev_above})"
+                )
 
         # Red-flag hard dealbreakers
         forbidden_codes: set[str] = {str(c).upper() for c in rules.get("forbid_red_flags") or []}
@@ -524,20 +530,21 @@ class BuyerIntelligenceService:
                 bf_score += 10.0
             elif "central" in ht:
                 bf_score -= 3.0
-        if cluster.listings:
-            if any(x.has_terrace for x in cluster.listings):
+        active_listings = [x for x in cluster.listings if x.status == "active"]
+        if active_listings:
+            if any(x.has_terrace for x in active_listings):
                 bf_score += 12.0
                 has_bf_signal = True
-            if any(x.has_balcony for x in cluster.listings):
+            if any(x.has_balcony for x in active_listings):
                 bf_score += 8.0
                 has_bf_signal = True
-            if any(x.has_parking for x in cluster.listings):
+            if any(x.has_parking for x in active_listings):
                 bf_score += 10.0
                 has_bf_signal = True
-            if any(x.has_ac for x in cluster.listings):
+            if any(x.has_ac for x in active_listings):
                 bf_score += 5.0
                 has_bf_signal = True
-            if any(x.has_garden for x in cluster.listings):
+            if any(x.has_garden for x in active_listings):
                 bf_score += 8.0
                 has_bf_signal = True
         if has_bf_signal:
@@ -637,7 +644,7 @@ class BuyerIntelligenceService:
                         if k2 == "note":
                             entry["note"] = "" if v2 is None else str(v2)
                         elif k2 == "checked":
-                            entry["checked"] = bool(v2)
+                            entry["checked"] = _parse_checklist_bool(v2)
                         else:
                             entry[k2] = v2
                 elif val is None:

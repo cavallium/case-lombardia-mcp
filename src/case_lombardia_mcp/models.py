@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -69,6 +70,32 @@ class RedFlag(BaseModel):
     context_snippet: str = ""
     buyer_advice: str = ""
     score_penalty: float = 0.0
+
+
+RED_FLAG_SEVERITY_RANK: dict[str, int] = {
+    "CRITICAL": 0,
+    "HIGH": 1,
+    "MEDIUM": 2,
+    "INFO": 3,
+}
+
+
+def merge_red_flags(flags: Iterable[RedFlag]) -> list[RedFlag]:
+    """Deduplicate red flags by code (highest severity, then highest penalty) and sort deterministically."""
+    merged: dict[str, RedFlag] = {}
+    for rf in flags:
+        prev = merged.get(rf.code)
+        if prev is None:
+            merged[rf.code] = rf
+            continue
+        curr_rank = (RED_FLAG_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty)
+        prev_rank = (RED_FLAG_SEVERITY_RANK.get(prev.severity, 99), -prev.score_penalty)
+        if curr_rank < prev_rank:
+            merged[rf.code] = rf
+    return sorted(
+        merged.values(),
+        key=lambda rf: (RED_FLAG_SEVERITY_RANK.get(rf.severity, 99), -rf.score_penalty, rf.code),
+    )
 
 
 class Listing(BaseModel):

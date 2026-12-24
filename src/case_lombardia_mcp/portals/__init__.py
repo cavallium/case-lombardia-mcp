@@ -26,6 +26,7 @@ from case_lombardia_mcp.portals.base import (
     PortalSearchOutput,
     apply_post_filters,
     parse_coord,
+    parse_monthly_condo_fees,
     slugify_location,
 )
 from case_lombardia_mcp.portals.casa import (
@@ -260,6 +261,7 @@ __all__ = [
     "parse_idealista_json",
     "parse_immobiliare_html",
     "parse_immobiliare_json",
+    "parse_monthly_condo_fees",
     "parse_portal_url",
     "parse_subito_ad",
     "parse_subito_json",

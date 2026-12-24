@@ -29,6 +29,7 @@ from case_lombardia_mcp.intelligence.scoring import (
     BuyerIntelligenceService,
     build_default_profile,
     default_visit_checklist,
+    validate_soft_weights,
 )
 
 __all__ = [
@@ -53,4 +54,5 @@ __all__ = [
     "normalize_text",
     "strip_accents",
     "tokenize_italian",
+    "validate_soft_weights",
 ]

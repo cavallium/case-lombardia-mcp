@@ -22,6 +22,8 @@ from case_lombardia_mcp.portals.base import (
     ApifyActorClient,
     PortalSearchOutput,
     apply_post_filters,
+    as_dict,
+    first_present,
     has_explicit_civic,
     normalize_contract_type,
     normalize_energy_class,
@@ -33,6 +35,7 @@ from case_lombardia_mcp.portals.base import (
     parse_italian_int,
     parse_json_ld_listings,
     parse_json_ld_payload,
+    parse_monthly_condo_fees,
     parse_positive_number,
     slugify_location,
 )
@@ -139,7 +142,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
     if not url:
         url = f"https://www.idealista.it/immobile/{prop_code}/"
 
-    detailed = elem.get("detailedType") if isinstance(elem.get("detailedType"), dict) else {}
+    detailed = as_dict(elem.get("detailedType"))
     prop_raw = detailed.get("subTypology") or detailed.get("typology") or elem.get("propertyType")
     contract_type = normalize_contract_type(elem.get("operation"), default="sale")
     property_type = normalize_property_type(prop_raw, default="apartment")
@@ -175,12 +178,31 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
             if isinstance(img, dict) and isinstance(img.get("url"), str):
                 photos.append(img["url"])
 
-    suggested = elem.get("suggestedTexts") if isinstance(elem.get("suggestedTexts"), dict) else {}
+    suggested = as_dict(elem.get("suggestedTexts"))
     title = str(
         suggested.get("title")
         or elem.get("title")
         or f"{str(prop_raw or 'Immobile').capitalize()} - {elem.get('address') or elem.get('municipality') or ''}"
     ).strip(" -")
+
+    energy_raw: Any = elem.get("energyCertification")
+    if isinstance(energy_raw, dict):
+        ec_cons = as_dict(energy_raw.get("energyConsumption"))
+        ec_emiss = as_dict(energy_raw.get("emissions"))
+        energy_raw = first_present(
+            energy_raw.get("type"),
+            energy_raw.get("class"),
+            energy_raw.get("name"),
+            energy_raw.get("value"),
+            ec_cons.get("type"),
+            ec_cons.get("class"),
+            ec_cons.get("value"),
+            ec_emiss.get("type"),
+        )
+    ape_class = normalize_energy_class(energy_raw) or normalize_energy_class(elem.get("energyClass"))
+    condo_fees = parse_monthly_condo_fees(
+        first_present(elem.get("communityFees"), elem.get("condoFees"))
+    )
 
     return Listing(
         portal="idealista",
@@ -192,6 +214,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         title=title,
         description=str(elem.get("description") or "").strip(),
         price_eur=parse_positive_number(elem.get("price")),
+        condo_fees_monthly=condo_fees,
         sqm=parse_positive_number(elem.get("size")),
         rooms=parse_italian_int(elem.get("rooms")),
         bathrooms=parse_italian_int(elem.get("bathrooms")),
@@ -199,7 +222,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         floor_num=floor_num,
         is_top_floor=is_top_floor,
         has_elevator=parse_bool_flag(elem.get("hasLift")),
-        ape_class=normalize_energy_class(elem.get("energyCertification") or elem.get("energyClass")),
+        ape_class=ape_class,
         condition=str(elem.get("status") or "") or None,
         has_balcony=parse_bool_flag(elem.get("hasBalcony")),
         has_terrace=parse_bool_flag(elem.get("hasTerrace")),
@@ -214,7 +237,7 @@ def parse_idealista_element(elem: dict[str, Any]) -> Listing | None:
         lat=lat,
         lon=lon,
         coord_precision=coord_precision,
-        is_private_seller=bool(elem.get("isPrivate", False)),
+        is_private_seller=bool(parse_bool_flag(elem.get("isPrivate"))),
         agency_name=str(elem.get("agencyName") or "") or None,
         portal_published_at=str(elem.get("publicationDate") or "") or None,
         photos=list(dict.fromkeys(photos)),
@@ -244,6 +267,9 @@ def parse_idealista_json(payload: Any, *, default_url: str | None = None) -> lis
     if isinstance(payload, list):
         for item in payload:
             if not isinstance(item, dict):
+                continue
+            if "@type" in item or "@graph" in item:
+                listings.extend(_parse_idealista_ld_node(item, default_url=default_url))
                 continue
             parsed = (
                 parse_idealista_element(item)
@@ -282,13 +308,15 @@ def parse_idealista_html(html: str, *, default_url: str | None = None) -> list[L
     price_el = soup.select_one(".info-data-price")
     desc_el = soup.select_one(".comment")
     if m and (title_el or price_el):
+        title_text = title_el.get_text(strip=True) if title_el else ""
+        contract_hint = f"{title_text} {url}".strip()
         return [
             Listing(
                 portal="idealista",
                 portal_listing_id=m.group(1),
                 url=url,
-                contract_type=normalize_contract_type(url, default="sale"),
-                title=title_el.get_text(strip=True) if title_el else "",
+                contract_type=normalize_contract_type(contract_hint, default="sale"),
+                title=title_text,
                 description=desc_el.get_text(" ", strip=True) if desc_el else "",
                 price_eur=parse_positive_number(price_el.get_text(strip=True)) if price_el else None,
             )
@@ -379,10 +407,6 @@ class IdealistaAdapter:
             )
         return lat, lon, warning
 
-    def _resolve_center(self, query: SearchQuery) -> tuple[float, float]:
-        lat, lon, _warning = self._resolve_center_with_fallback(query)
-        return lat, lon
-
     def _build_v35_form(
         self, query: SearchQuery, *, center_override: tuple[float, float, str | None] | None = None
     ) -> dict[str, str]:
@@ -470,7 +494,7 @@ class IdealistaAdapter:
         total_available = parse_italian_int(data.get("total")) if isinstance(data, dict) else None
         parsed = parse_idealista_json(data)
         matched = apply_post_filters(parsed, query, include_core_filters=True)
-        if center_warning is not None and query.comune:
+        if query.comune and query.lat is None:
             target_comune = fold_italian(query.comune)
             matched = [
                 item
